@@ -42,8 +42,12 @@ def name(common_name, country="IN"):
 
 
 def certificate(subject_key, subject, issuer=None, issuer_key=None, ca=False, eku=None, digital_signature=True,
-                serial=None, not_before=None, not_after=None):
-    """A certificate; `ca` adds basicConstraints CA and keyCertSign, `eku` the extended key usage."""
+                serial=None, not_before=None, not_after=None, path_length=None, key_cert_sign=True,
+                basic_constraints_ca=None):
+    """A certificate; `ca` adds basicConstraints CA and keyCertSign, `eku` the extended key usage.
+
+    `basic_constraints_ca` adds a basicConstraints extension with that cA value next to the default (an explicit
+    cA=FALSE), `path_length` the RFC 5280 4.2.1.9 constraint on a CA, and `key_cert_sign` the key usage bit."""
     issuer = issuer or subject
     issuer_key = issuer_key or subject_key
     builder = (x509.CertificateBuilder()
@@ -52,11 +56,14 @@ def certificate(subject_key, subject, issuer=None, issuer_key=None, ca=False, ek
                .serial_number(serial if serial is not None else x509.random_serial_number())
                .not_valid_before(not_before or NOW - timedelta(days=1))
                .not_valid_after(not_after or NOW + timedelta(days=365)))
+    if ca or basic_constraints_ca is not None:
+        builder = builder.add_extension(x509.BasicConstraints(ca=ca if basic_constraints_ca is None
+                                                             else basic_constraints_ca, path_length=path_length),
+                                        critical=True)
     if ca:
-        builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         builder = builder.add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False,
                                                       key_encipherment=False, data_encipherment=False,
-                                                      key_agreement=False, key_cert_sign=True, crl_sign=True,
+                                                      key_agreement=False, key_cert_sign=key_cert_sign, crl_sign=True,
                                                       encipher_only=False, decipher_only=False), critical=True)
     else:
         builder = builder.add_extension(x509.KeyUsage(digital_signature=digital_signature, content_commitment=False,
@@ -222,6 +229,14 @@ class Case(unittest.TestCase):
         # certificate whose serial breaks it (positive and at most 159 bits), so the code is decided by the check and
         # only the Java harness, whose fixtures sign raw DER, has a negative one.
 
+    def test_an_empty_x5chain_array_is_a_malformed_chain(self):
+        # `33: []` names no signer and no chain: accepted, the x5chain check then read certificates[0] and raised
+        # IndexError out of the tool instead of failing the run with a code a .gaps sidecar can name
+        report = self.report(self.f.token(protected={1: -7, 16: v.TYP, 33: []}))
+        self.assertEqual(["missing"], report.problem_codes("statusList.x5chain"))
+        self.assertIn("empty array", report.problems["statusList.x5chain"][0][1])
+        self.assertIn("statusList.signature", report.unchecked, "nothing below it had a signer to check")
+
     # ---- statusList.signature, statusList.chain -----------------------------------------------------------------
 
     def test_a_bad_signature_names_both_oracles(self):
@@ -262,6 +277,65 @@ class Case(unittest.TestCase):
         report = self.report(body)
         self.assertIn("untrusted", report.problem_codes("statusList.chain"))
 
+    def test_a_non_ca_certificate_cannot_issue_another_in_the_path(self):
+        # RFC 5280 6.1.4 (k): a Document Signer is not a CA (the fixture's DSCs carry no basicConstraints at all), so a
+        # certificate it signed may not stand in the path as its intermediate. verify_directly_issued_by checks the
+        # name and the signature only, and used to accept it
+        rogue_key = key()
+        rogue = certificate(rogue_key, name("A Document Signer That Signs Certificates"), issuer=self.f.iaca.subject,
+                            issuer_key=self.f.iaca_key, eku=[EKU_MDL_DS])
+        below_key = key()
+        below = certificate(below_key, name("A Certificate Under A Document Signer"), issuer=rogue.subject,
+                            issuer_key=rogue_key, eku=[EKU_MDL_DS])
+        body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(below), der(rogue)]}, key_for_signature=below_key)
+        messages = [message for _, message in self.report(body).problems["statusList.chain"]]
+        self.assertTrue(any("basicConstraints" in message and "cA=TRUE" in message for message in messages), messages)
+
+    def test_a_certificate_whose_basic_constraints_say_ca_false_cannot_issue_another(self):
+        rogue_key = key()
+        rogue = certificate(rogue_key, name("Not A CA"), issuer=self.f.iaca.subject, issuer_key=self.f.iaca_key,
+                            eku=[EKU_MDL_DS], basic_constraints_ca=False)
+        below_key = key()
+        below = certificate(below_key, name("A Certificate Under Not A CA"), issuer=rogue.subject,
+                            issuer_key=rogue_key, eku=[EKU_MDL_DS])
+        body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(below), der(rogue)]}, key_for_signature=below_key)
+        messages = [message for _, message in self.report(body).problems["statusList.chain"]]
+        self.assertTrue(any("cA=FALSE" in message for message in messages), messages)
+
+    def test_a_ca_without_key_cert_sign_cannot_issue_another(self):
+        # RFC 5280 6.1.4 (n): where keyUsage is present it must carry keyCertSign
+        root_key, intermediate_key, leaf_key = key(), key(), key()
+        root = certificate(root_key, name("An IACA"), ca=True)
+        intermediate = certificate(intermediate_key, name("A CA Without keyCertSign"), issuer=root.subject,
+                                   issuer_key=root_key, ca=True, key_cert_sign=False)
+        leaf = certificate(leaf_key, name("A Leaf Under It"), issuer=intermediate.subject,
+                           issuer_key=intermediate_key, eku=[EKU_MDL_DS])
+        root_path = self.directory / "another-iaca.pem"
+        root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+        body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(leaf), der(intermediate)]},
+                            key_for_signature=leaf_key)
+        report = v.verify(body, v.MEDIA_TYPE, URI, IDX, root_path, self.mdoc_path, 0, NOW)
+        messages = [message for _, message in report.problems["statusList.chain"]]
+        self.assertTrue(any("keyCertSign" in message for message in messages), messages)
+
+    def test_the_path_length_constraint_is_respected(self):
+        # RFC 5280 4.2.1.9: an IACA with pathLenConstraint 0 may issue Document Signers, never an intermediate CA
+        root_key, intermediate_key, leaf_key = key(), key(), key()
+        root = certificate(root_key, name("A Path Length Zero IACA"), ca=True, path_length=0)
+        intermediate = certificate(intermediate_key, name("An Intermediate CA"), issuer=root.subject,
+                                   issuer_key=root_key, ca=True)
+        leaf = certificate(leaf_key, name("A Leaf Two Levels Below"), issuer=intermediate.subject,
+                           issuer_key=intermediate_key, eku=[EKU_MDL_DS])
+        root_path = self.directory / "path-length-zero-iaca.pem"
+        root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+        body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(leaf), der(intermediate)]},
+                            key_for_signature=leaf_key)
+        report = v.verify(body, v.MEDIA_TYPE, URI, IDX, root_path, self.mdoc_path, 0, NOW)
+        messages = [message for _, message in report.problems["statusList.chain"]]
+        self.assertTrue(any("pathLenConstraint 0" in message for message in messages), messages)
+        # the same IACA issuing the Document Signer directly is what pathLen 0 allows: the fixture's chain passes
+        self.assertEqual([], self.report(self.f.token()).problem_codes("statusList.chain"))
+
     # ---- statusList.issuanceChain, statusList.mso, statusList.signerPurpose -------------------------------------
 
     def test_a_list_signed_by_another_key_than_the_mdls_is_refused(self):
@@ -273,6 +347,18 @@ class Case(unittest.TestCase):
         self.assertEqual(["differs"], report.problem_codes("statusList.issuanceChain"))
         # Credo's rule is the reason: the list's validated chain is not the mDL's issuance chain
         self.assertIn("Credo", report.problems["statusList.issuanceChain"][0][1])
+
+    def test_an_mdoc_that_was_supplied_but_cannot_be_read_is_a_fail_not_a_skip(self):
+        # M-01 owns whether the credential is valid; a credential this run was handed and cannot read still leaves the
+        # status reference unestablished, so the run may not report a list as checked against it (nor exit 0)
+        for blob in (b"not cbor", b"\xa1\x64name\xa0"):
+            self.mdoc_path.write_bytes(blob)
+            report = self.report(self.f.token(), uri=None, idx=None)
+            self.assertEqual(["malformed"], report.problem_codes("statusList.mso"), blob)
+            self.assertNotIn("statusList.mso", report.unchecked, "it was decided (and refused), not left unchecked")
+            self.assertNotIn("statusList.list", report.ran, "no index was established, so nothing judged one")
+            self.assertIn("statusList.list", report.unchecked)
+            self.assertEqual([], report.problem_codes("statusList.list"))
 
     def test_a_malformed_or_missing_status_reference_is_reported(self):
         for status, expected in (({"status_list": {"idx": "3", "uri": URI}}, ["malformed"]),
@@ -349,6 +435,13 @@ class Case(unittest.TestCase):
             report = self.report(body, idx=IDX)
             self.assertEqual([code], report.problem_codes("statusList.list"), code)
 
+    def test_bits_true_and_one_point_zero_are_not_one(self):
+        # type(bits) is int, not isinstance: TSL 4.3 makes it an integer, and True (a bool) and 1.0 are not one, though
+        # both compare equal to 1 and used to pass
+        for bits in (True, 1.0):
+            body = self.f.token(claims=self.f.claims({65533: {"lst": zlib.compress(bytes(16)), "bits": bits}}))
+            self.assertEqual(["bitsNotOne"], self.report(body).problem_codes("statusList.list"), bits)
+
     def test_raw_deflate_without_the_zlib_wrapper_is_refused(self):
         compressor = zlib.compressobj(wbits=-15)
         raw = compressor.compress(bytes(16)) + compressor.flush()
@@ -369,6 +462,19 @@ class Case(unittest.TestCase):
         bad.write_bytes(self.f.token(protected={1: -7, 16: "wrong", 33: der(self.f.dsc)}))
         self.assertEqual(1, v.main(["--list", str(bad), "--content-type", v.MEDIA_TYPE, "--mdoc",
                                     str(self.mdoc_path), "--iaca", str(self.iaca_path), "--at", NOW.isoformat()]))
+
+    def test_the_command_line_fails_an_mdoc_it_was_given_but_cannot_read(self):
+        good = self.directory / "unreadable-mdoc.cwt"
+        good.write_bytes(self.f.token())
+        self.mdoc_path.write_bytes(b"not an IssuerSigned")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = v.main(["--list", str(good), "--content-type", v.MEDIA_TYPE, "--mdoc", str(self.mdoc_path),
+                             "--iaca", str(self.iaca_path), "--at", NOW.isoformat()])
+        printed = output.getvalue()
+        self.assertEqual(1, status, printed)
+        self.assertIn("FAIL statusList.mso:malformed", printed)
+        self.assertNotIn("PASS statusList.list", printed, "no index was established, so the list is not a pass")
 
     # ---- what the run did not give the tool to decide ------------------------------------------------------------
 

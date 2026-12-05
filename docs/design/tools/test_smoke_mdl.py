@@ -470,8 +470,20 @@ class StatusListCwtParser(unittest.TestCase):
                             (tags, problems))
 
     def test_bits_must_be_one(self):
-        body = self.cwt.token(claims=self.cwt.claims({65533: {"lst": zlib.compress(bytes(16)), "bits": 2}}))
-        self.assertTrue(any("is not 1" in problem for problem in self.problems(body)), self.problems(body))
+        # type(bits) is int, not isinstance: TSL 4.3 makes it an integer, and True (a bool) and 1.0 are not one, though
+        # both compare equal to 1
+        for bits in (2, True, 1.0):
+            body = self.cwt.token(claims=self.cwt.claims({65533: {"lst": zlib.compress(bytes(16)), "bits": bits}}))
+            self.assertTrue(any("is not 1" in problem for problem in self.problems(body)), (bits, self.problems(body)))
+
+    def test_an_unprotected_header_with_a_text_or_a_large_integer_label_is_read(self):
+        # RFC 9052 3: labels of the unprotected header are int or tstr. Re-encoding the map as bytes (the decoder used
+        # to return one) raised on a tstr label and on an int above 255
+        for unprotected in ({"kid": b"a-kid"}, {300: b"a-value"}):
+            body = self.cwt.token(unprotected=unprotected)
+            token = s.decode_status_list_cwt(body)
+            self.assertEqual(unprotected, token["unprotected_header"], unprotected)
+            self.assertEqual([], self.problems(body), unprotected)
 
     def test_an_expired_exp_is_refused(self):
         body = self.cwt.token(claims=self.cwt.claims({4: self.cwt.NOW - 10}))

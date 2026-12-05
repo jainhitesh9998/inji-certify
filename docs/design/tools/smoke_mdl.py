@@ -461,7 +461,9 @@ def decode_status_list_cwt(body):
     chain = header[33] if isinstance(header[33], list) else [header[33]]
     if not chain or not all(isinstance(cert, (bytes, bytearray)) and cert for cert in chain):
         raise ValueError("the protected x5chain (33) is not one or more certificates")
-    return {"protected": bytes(protected), "unprotected": bytes(unprotected or b""), "payload": bytes(payload),
+    # the parsed maps only: the wire bytes of the unprotected header are not needed, and re-encoding its map as bytes
+    # crashed on a tstr label (RFC 9052 3: `kid` is a label this token may carry) or an int label above 255
+    return {"protected": bytes(protected), "payload": bytes(payload),
             "signature": bytes(signature), "header": header, "unprotected_header": unprotected_header,
             "claims": claims, "x5chain": [bytes(cert) for cert in chain]}
 
@@ -539,8 +541,10 @@ def status_list_cwt_problems(body, content_type, uri, index, issuer_auth_chain, 
     if not isinstance(status_list, dict):
         problems.append(f"claim 65533 (status_list) {status_list!r} is not a map")
     else:
-        if status_list.get("bits") != 1:
-            problems.append(f"bits {status_list.get('bits')!r} is not 1 (ISO2 12.3.6.5)")
+        if type(status_list.get("bits")) is not int or status_list.get("bits") != 1:
+            # `type(...) is int`, not `isinstance`: TSL 4.3 makes `bits` an integer, and True (bool) and 1.0 are not one
+            problems.append(f"bits {status_list.get('bits')!r} is not 1 (TSL 4.3 makes it an integer, so not True or "
+                            f"1.0 either; ISO2 12.3.6.5)")
         lst = status_list.get("lst")
         if not isinstance(lst, (bytes, bytearray)) or not lst:
             problems.append(f"lst {lst!r} is not a bstr")

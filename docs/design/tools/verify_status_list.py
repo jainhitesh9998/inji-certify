@@ -21,7 +21,9 @@ check over COSE's Sig_structure (RFC 9052 section 4.4), which is the verificatio
 
 Which parts of the M-11b table are decided:
 
-  statusList.mso             the MSO's status.status_list: present, {uri: tstr, idx: uint}, and equal to --uri/--idx
+  statusList.mso             the MSO's status.status_list: present, {uri: tstr, idx: uint}, and equal to --uri/--idx;
+                             an --mdoc that was given but cannot be read is malformed, never a skip (M-01 owns the
+                             credential, but a status reference that cannot be established is this list's finding)
   statusList.http            Content-Type is application/statuslist+cwt (parameters ignored; TSL 8.2)
   statusList.envelope        exactly tag 18 (not 61, not 17/MAC0), a COSE_Sign1 of four elements, a payload present,
                              a protected header, an unprotected header and a payload that are maps
@@ -29,7 +31,9 @@ Which parts of the M-11b table are decided:
   statusList.x5chain         the protected x5chain (33): present, no self-signed certificate, RFC 5280 serials
   statusList.signature       pycose and the raw Sig_structure check
   statusList.chain           each certificate issued by the next, the top by the IACA (cryptography
-                             verify_directly_issued_by), every certificate valid at the evaluation time
+                             verify_directly_issued_by), every certificate that issues another one in the path a CA
+                             (RFC 5280 6.1.4: basicConstraints cA=TRUE, keyUsage keyCertSign when keyUsage is
+                             present, pathLenConstraint respected), every certificate valid at the evaluation time
   statusList.issuanceChain   the token's x5chain is the mDL's IssuerAuth x5chain, certificate for certificate
   statusList.claims          sub = the uri, iat, exp, ttl, exp not after the signer's notAfter
   statusList.list            bits 1, the zlib lst, idx in range, the status at idx
@@ -38,7 +42,8 @@ Which parts of the M-11b table are decided:
 Printed SKIP, with the reason, and never counted as a pass: the `duplicateKey` walk, and everything that needs the mdoc
 (`statusList.mso`, `statusList.issuanceChain`, `statusList.signerPurpose`) without `--mdoc`. `statusList.chain` without
 `--iaca` is not skipped: with no trust point supplied the signer cannot be judged, which is a FAIL (`noAnchorSupplied`,
-the Java harness's code).
+the Java harness's code). An `--mdoc` this run was given and cannot read is neither: `statusList.mso:malformed` fails,
+and no index is defaulted, so `statusList.list` is skipped rather than judged at an index nothing named.
 """
 import argparse
 import io
@@ -272,6 +277,11 @@ def verify_x5chain(token, report):
     raw = header[33] if isinstance(header[33], list) else [header[33]]
     if 33 in unprotected:
         report.failed("statusList.x5chain", "unprotectedOnly", "the x5chain (33) is in both headers (RFC 9052 3)")
+    if not raw:
+        report.failed("statusList.x5chain", "missing", "the protected x5chain (33) is an empty array: a chain of no "
+                                                       "certificate names no signer and no chain to trust (RFC "
+                                                       "9360 2: the end-entity certificate first)")
+        return
     certificates = []
     for der in raw:
         if not isinstance(der, (bytes, bytearray)) or not der:
@@ -337,9 +347,37 @@ def verify_signature(token, report):
     report.done("statusList.signature", f"{algorithm} over the leaf of the x5chain")
 
 
+def issuer_problems(certificate, below):
+    """RFC 5280 6.1.4 over a certificate that issues another one in the path: (k) basicConstraints with cA=TRUE,
+    (n) keyUsage keyCertSign when the extension is present, (l)/(m) pathLenConstraint, counted in the non-self-issued
+    intermediate certificates that follow it (`below`). [problem, ...]."""
+    subject = certificate.subject.rfc4514_string()
+    try:
+        constraints = certificate.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except x509.ExtensionNotFound:
+        return [f"{subject} issues another certificate in the path but carries no basicConstraints; RFC 5280 6.1.4 (k) "
+                f"requires cA=TRUE for every certificate that issues another"]
+    if not constraints.ca:
+        return [f"{subject} issues another certificate in the path but its basicConstraints is cA=FALSE; a certificate "
+                f"that issues another must be a CA (RFC 5280 6.1.4 (k))"]
+    problems = []
+    try:
+        usage = certificate.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound:
+        usage = None  # 6.1.4 (n) applies only when the extension is present
+    if usage is not None and not usage.key_cert_sign:
+        problems.append(f"{subject} is a CA whose keyUsage lacks keyCertSign; RFC 5280 6.1.4 (n) requires it for a "
+                        f"certificate that signs another")
+    if constraints.path_length is not None and below > constraints.path_length:
+        problems.append(f"{subject} carries pathLenConstraint {constraints.path_length} but {below} intermediate "
+                        f"certificate(s) follow it (RFC 5280 6.1.4 (l), (m); 4.2.1.9 defines what it counts)")
+    return problems
+
+
 def verify_chain(token, iaca, at, report):
     """The signer's chain to the IACA the mdoc trusts (ISO2 12.3.6.2): each certificate issued by the next, the top by
-    the configured IACA, every certificate valid at the evaluation time."""
+    the configured IACA, every certificate that issues another one in the path a CA (RFC 5280 6.1.4), every certificate
+    valid at the evaluation time."""
     if iaca is None:
         report.failed("statusList.chain", "noAnchorSupplied",
                       "no --iaca was given, so there is no trust point to judge the signer against (D16)")
@@ -356,6 +394,9 @@ def verify_chain(token, iaca, at, report):
         except Exception as e:  # noqa: BLE001 - a name or a signature that does not match
             untrusted.append(f"{certificate.subject.rfc4514_string()} is not issued by "
                              f"{issuer.subject.rfc4514_string()}: {e}")
+        # the issuer signs a certificate in the path, so it must be one: `below` counts the intermediate certificates
+        # between it and the leaf, which is what pathLenConstraint limits (RFC 5280 4.2.1.9)
+        untrusted.extend(issuer_problems(issuer, below=index))
     for certificate in certificates + [iaca]:
         if not (certificate.not_valid_before_utc <= at <= certificate.not_valid_after_utc):
             # cryptography normalises the deprecated naive accessors to the new UTC ones; the checks read the new ones
@@ -423,6 +464,10 @@ def verify_claims(token, uri, at, report):
 
 
 def verify_list(token, uri, idx, expected_status, report):
+    if idx is None:
+        report.skipped("statusList.list", "no status reference names an index: the credential's status.status_list "
+                                           "could not be read and no --idx was given")
+        return
     claims = token.claims or {}
     status_list = claims.get(65533)
     if not isinstance(status_list, dict):
@@ -430,8 +475,11 @@ def verify_list(token, uri, idx, expected_status, report):
                       f"claim 65533 (status_list) {status_list!r} is missing or not a map (TSL 4.3)")
         return
     bits = status_list.get("bits")
-    if bits != 1:
-        report.failed("statusList.list", "bitsNotOne", f"bits {bits!r} is not 1 (ISO2 12.3.6.5)")
+    # `type(bits) is int` and not `isinstance`: TSL 4.3 makes `bits` an integer, and True (bool) and 1.0 are not one
+    if type(bits) is not int or bits != 1:
+        report.failed("statusList.list", "bitsNotOne",
+                      f"bits {bits!r} is not 1 (TSL 4.3 makes it an integer, so not True or 1.0 either; ISO2 "
+                      f"12.3.6.5)")
         return
     lst = status_list.get("lst")
     if not isinstance(lst, (bytes, bytearray)) or not lst:
@@ -548,8 +596,13 @@ def read_mdoc(blob, uri, idx, report):
     here so the token checks can use what it read."""
     try:
         chain, mso = mdoc_issuer_auth(mdoc_issuer_signed(blob))
-    except Exception as e:  # noqa: BLE001 - an unreadable credential is M-01's finding, not a status-list one
-        report.skipped("statusList.mso", f"the credential's IssuerAuth or MSO cannot be read ({e})")
+    except Exception as e:  # noqa: BLE001 - one finding whatever the decoder's exception is
+        # M-01 decides whether the credential is valid, but a credential this run was handed and cannot read leaves the
+        # status reference unestablished: a FAIL, because a SKIP here would let the CLI exit 0 for a list it never tied
+        # to the mDL it belongs to
+        report.failed("statusList.mso", "malformed",
+                      f"the credential's IssuerAuth or MSO cannot be read ({e}), so nothing establishes the status "
+                      f"reference this list is checked against")
         return None, None
     reference, problem = mso_status_reference(mso)
     if problem:
@@ -597,11 +650,13 @@ def verify(body, content_type, uri=None, idx=None, iaca_pem=None, mdoc=None, exp
         if reference is not None:
             uri = reference["uri"] if uri is None else uri
             idx = reference["idx"] if idx is None else idx
+        # with an --mdoc the index comes from the credential; when it cannot be read it stays unset and
+        # statusList.list is skipped rather than judged at a defaulted 0 (read_mdoc has already failed the run)
     else:
         for check in MDOC_CHECKS:
             report.skipped(check, "no --mdoc was given")
-    if idx is None:
-        idx = 0
+        if idx is None:
+            idx = 0  # no --mdoc and no --idx: nothing supplied a reference, so index 0 is the one this run assumed
     verify_http(content_type, report)
     token, shape = read_token(body)
     if token is None:

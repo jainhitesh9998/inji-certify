@@ -1406,6 +1406,41 @@ the nits are closed: `decode_status_list_cwt` no longer returns an unused `unpro
 venv's requirements a second time, and G49's "extra decoding per allocation" is recorded as partial in
 `20-mdl-issuer.md` rather than claimed fixed.
 
+**Review round 3 (GPT-6.1 Sol: one major, four minors and a nit; all fixed in `wp/m-11f-smoke-docs`).** Each fix carries a
+test that fails without it, each negative control run by reverting the fix in the tree.
+
+- **(a, major)** `verify_status_list.py` skipped `statusList.mso` when the `--mdoc` it was handed could not be read, so
+the index defaulted to 0, the expected uri stayed unset, the issuance-chain comparison was skipped and the CLI could exit
+0 for a list it had never tied to a credential. An explicitly supplied `--mdoc` that cannot be parsed is now
+`statusList.mso:malformed`, and an index the credential did not name is never defaulted: with an `--mdoc` the index comes
+from its `status.status_list`, so when nothing readable names one `statusList.list` is SKIPped rather than judged at 0
+(only a run with neither `--mdoc` nor `--idx` still assumes 0, since nothing was supplied to contradict it). Tests:
+`Case.test_an_mdoc_that_was_supplied_but_cannot_be_read_is_a_fail_not_a_skip` and, on the command line,
+`Case.test_the_command_line_fails_an_mdoc_it_was_given_but_cannot_read` (exit 1, a `FAIL statusList.mso:malformed` line,
+no `PASS statusList.list`). Reverting the FAIL to the SKIP fails both (`['malformed'] != []`, exit 0).
+- **(b)** `33: []` was accepted and `certificates[0]` then raised `IndexError` out of the tool. An empty array is now
+`statusList.x5chain:missing` - no registry entry is added, because an empty array names no chain and a `.gaps` sidecar
+already has a code for it - with the rest of the token's checks SKIPped. Test:
+`Case.test_an_empty_x5chain_array_is_a_malformed_chain`; without the guard it is the old traceback.
+- **(c)** `smoke_mdl.py`'s `decode_status_list_cwt` returned `bytes(unprotected)`, which iterates a map's keys: a `tstr`
+label (RFC 9052 section 3's `kid`) was a `TypeError` and a label above 255 a `ValueError`. The unused entry is gone and
+the parsed map is kept. Test:
+`StatusListCwtParser.test_an_unprotected_header_with_a_text_or_a_large_integer_label_is_read` (`{"kid": ...}` and
+`{300: ...}`), which is the old `TypeError: 'str' object cannot be interpreted as an integer` without the fix.
+- **(d)** `bits != 1` accepted `true` and `1.0` (`bool` is a subclass of `int`, and both compare equal to 1). Both tools
+now require `type(bits) is int and bits == 1`. Tests: `Case.test_bits_true_and_one_point_zero_are_not_one` and
+`StatusListCwtParser.test_bits_must_be_one` (now over 2, `true` and `1.0`); with `bits != 1` restored, `true` passes.
+- **(e)** The chain check accepted each link on `verify_directly_issued_by` plus validity alone, so a Document Signer
+(`cA=FALSE`) could stand in the path as an intermediate. RFC 5280 section 6.1.4 now applies to every certificate that
+issues another one in the path: `basicConstraints` present with `cA=TRUE`, `keyUsage` carrying `keyCertSign` when the
+extension is present, and `pathLenConstraint` counted in the non-self-issued intermediate certificates that follow it
+(the IACA included, as M-11c's signer policy already does). Tests:
+`test_a_non_ca_certificate_cannot_issue_another_in_the_path`, `test_a_certificate_whose_basic_constraints_say_ca_false_cannot_issue_another`,
+`test_a_ca_without_key_cert_sign_cannot_issue_another` and `test_the_path_length_constraint_is_respected`; all four fail
+with the CA walk removed. The fixtures gained `path_length`, `key_cert_sign` and `basic_constraints_ca` to build them.
+- **(f, nit)** The six committed `docs/design/tools/__pycache__/*.pyc` files are removed, and `__pycache__/` and `*.pyc`
+are in `.gitignore`.
+
 ### M-11g (optional) Status-list signer profile and CLI (certify-pki, certify-cli)
 
 Branch `wp/m-11g-status-signer-pki`. Depends on nothing (can run beside M-11c-f); only with D-M11-1 (b) or (c). About
