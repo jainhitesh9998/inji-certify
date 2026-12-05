@@ -355,12 +355,12 @@ class WalletPresentationConformanceTest {
                 + "; node docs/design/tools/check-offer-wallet.mjs writes them (plan 4.14)";
     }
 
-    /** `[[namespace, elementIdentifier], …]` as `namespace/elementIdentifier` strings. */
+    /** `[[namespace, elementIdentifier], …]` as {@link IndependentDeviceResponseVerifier#pairKey} strings. */
     static Set<String> elements(JsonArray pairs) {
         Set<String> elements = new TreeSet<>();
         for (JsonElement pair : pairs) {
-            elements.add(pair.getAsJsonArray().get(0).getAsString() + "/"
-                    + pair.getAsJsonArray().get(1).getAsString());
+            elements.add(IndependentDeviceResponseVerifier.pairKey(pair.getAsJsonArray().get(0).getAsString(),
+                    pair.getAsJsonArray().get(1).getAsString()));
         }
         return new LinkedHashSet<>(elements);
     }

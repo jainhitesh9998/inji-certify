@@ -90,12 +90,38 @@ public final class IndependentDeviceResponseVerifier {
             disclosed = Map.copyOf(disclosed);
         }
 
-        /** The disclosed elements as {@code namespace/element} strings, the same spelling the samples use. */
+        /** The disclosed elements as {@link #pairKey} strings, the spelling the samples' expectations use. */
         public Set<String> disclosedElements() {
             Set<String> elements = new LinkedHashSet<>();
-            disclosed.forEach((namespace, identifiers) -> identifiers.forEach(id -> elements.add(namespace + "/" + id)));
+            disclosed.forEach((namespace, identifiers) -> identifiers.forEach(id -> elements.add(pairKey(namespace, id))));
             return elements;
         }
+    }
+
+    /**
+     * One {@code (namespace, elementIdentifier)} pair as a string no other pair can spell: the JSON array
+     * {@code ["namespace","element"]}. A plain {@code namespace + "/" + element} is ambiguous, since both are arbitrary
+     * text ({@code ("a/b", "c")} and {@code ("a", "b/c")} both read {@code a/b/c}), so a response disclosing the wrong
+     * pair could match the expected set (P5-03b GPT review, minor).
+     */
+    public static String pairKey(String namespace, String elementIdentifier) {
+        return "[" + jsonString(namespace) + "," + jsonString(elementIdentifier) + "]";
+    }
+
+    private static String jsonString(String value) {
+        StringBuilder out = new StringBuilder("\"");
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                default -> {
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+            }
+        }
+        return out.append('"').toString();
     }
 
     /**
@@ -107,7 +133,8 @@ public final class IndependentDeviceResponseVerifier {
      * @param iacaPem            the trust anchor the document signer is expected to chain to
      * @param at                 the instant the response is verified at (the sample's clock)
      * @param expectedDocType    the docType the query asked for, or null to accept the response's own
-     * @param expectedElements   the {@code namespace/element} pairs that must be disclosed, or null to accept any set
+     * @param expectedElements   the pairs that must be disclosed, each spelled by {@link #pairKey}, or null to accept any
+     *                           set
      */
     public Result verify(byte[] deviceResponse, byte[] sessionTranscript, String iacaPem, java.time.Instant at,
                          String expectedDocType, Set<String> expectedElements) {
@@ -206,7 +233,7 @@ public final class IndependentDeviceResponseVerifier {
             Map<String, Set<String>> read = disclosedElements(document);
             if (expectedElements != null) {
                 Set<String> actual = new LinkedHashSet<>();
-                read.forEach((namespace, identifiers) -> identifiers.forEach(id -> actual.add(namespace + "/" + id)));
+                read.forEach((namespace, identifiers) -> identifiers.forEach(id -> actual.add(pairKey(namespace, id))));
                 Set<String> unexpected = new LinkedHashSet<>(actual);
                 unexpected.removeAll(expectedElements);
                 Set<String> missing = new LinkedHashSet<>(expectedElements);

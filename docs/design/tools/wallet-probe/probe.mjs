@@ -227,13 +227,20 @@ async function transcriptFor(verifier) {
     return transcript.encode();
 }
 
-/** The disclosed `(namespace, element)` set of every document, as "namespace/element" strings. */
+/**
+ * One `(namespace, element)` pair as a string no other pair can spell, the JSON array `["namespace","element"]`:
+ * "namespace/element" is ambiguous (`("a/b", "c")` and `("a", "b/c")` both read `a/b/c`), so a response disclosing the
+ * wrong pair could match the expected set (P5-03b GPT review, minor).
+ */
+const pairKey = (namespace, identifier) => JSON.stringify([namespace, identifier]);
+
+/** The disclosed `(namespace, element)` set of every document, as `pairKey` strings. */
 function disclosedFrom(result) {
     const disclosed = [];
     for (const { document } of result.documents) {
         // a query without claims carries the IssuerAuth and no nameSpaces at all (OpenID4VP 1.0 6.4.1)
         for (const [namespace, items] of document.issuerSigned.issuerNamespaces?.issuerNamespaces ?? new Map()) {
-            for (const item of items) disclosed.push(`${namespace}/${item.elementIdentifier}`);
+            for (const item of items) disclosed.push(pairKey(namespace, item.elementIdentifier));
         }
     }
     return disclosed.sort();
@@ -273,7 +280,7 @@ async function probeSample(name) {
         }
         const disclosed = disclosedFrom(result);
         if (JSON.stringify(disclosed) !== JSON.stringify([...expected.elements].map(([namespace, identifier]) =>
-            `${namespace}/${identifier}`).sort())) {
+            pairKey(namespace, identifier)).sort())) {
             throw new Error(`${name}: disclosed ${JSON.stringify(disclosed)}, not ${JSON.stringify(expected.elements)}`);
         }
         // the device signature really is a signature: it must be the page's key, over the verifier's transcript
