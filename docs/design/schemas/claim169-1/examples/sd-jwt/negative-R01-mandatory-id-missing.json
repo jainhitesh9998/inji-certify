@@ -1,0 +1,33 @@
+{
+  "iss": "https://issuer.example.org/oid4vci",
+  "vct": "https://vct.example.org/national-id/v1.json",
+  "vct#integrity": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+  "cnf": {
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "TCAER19Zvu3OHF4j4W4vfSVoHIP1ILilDls7vCeGemc",
+      "y": "ZxjiWWbZMQGHVWKVQ4hbSIirsVfuecCE6t4jT9F2HZQ"
+    }
+  },
+  "iat": 1764892800,
+  "exp": 1767484800,
+  "status": {
+    "status_list": {
+      "idx": 7,
+      "uri": "https://issuer.example.org/status/1"
+    }
+  },
+  "language": "eng",
+  "fullName": "Ravi Kumar Example",
+  "dateOfBirth": "1985-11-30",
+  "countryOfIssuance": "IN",
+  "face": [
+    {
+      "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
+      "format": 0,
+      "subFormat": 1
+    }
+  ],
+  "issuingAuthority": "Lorem Ipsum Demo National ID Authority (TEST ONLY)"
+}

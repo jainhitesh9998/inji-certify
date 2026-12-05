@@ -1,0 +1,39 @@
+file	encodings	case
+positive-full	both	valid
+positive-minimal	both	valid
+negative-R01-mandatory-id-missing	both	mandatory id missing
+negative-R02-mandatory-language-missing	both	mandatory language missing
+negative-R03-mandatory-fullname-missing	both	mandatory fullName missing
+negative-R04-mandatory-dateofbirth-missing	both	mandatory dateOfBirth missing
+negative-R05-mandatory-countryofissuance-missing	both	mandatory countryOfIssuance missing
+negative-R06-mandatory-face-missing	both	mandatory face missing
+negative-R07-mandatory-issuingauthority-missing	both	mandatory issuingAuthority missing
+negative-R08-mandatory-string-empty-fullname	both	mandatory string empty (fullName "")
+negative-R09-unknown-element-fullname-wrong-case	both	unknown element (fullname, wrong case)
+negative-R10-dateofbirth-in-the-claim-169-qr-form-yyyymmdd-tag-1004-kept-	both	dateOfBirth in the Claim 169 QR form YYYYMMDD (tag 1004 kept in mdoc)
+negative-R11-dateofbirth-with-a-time-part	both	dateOfBirth with a time part
+negative-R12-dateofbirth-in-mosip-source-form-yyyy-mm-dd	both	dateOfBirth in MOSIP source form YYYY/MM/DD
+negative-R13-gender-outside-1-2-3	both	gender outside {1,2,3}
+negative-R14-gender-as-text-mosip-code-mle	both	gender as text (MOSIP code MLE)
+negative-R15-maritalstatus-outside-1-2-3	both	maritalStatus outside {1,2,3}
+negative-R16-language-not-iso-639-3-two-letters	both	language not ISO 639-3 (two letters)
+negative-R17-secondarylanguage-upper-case-as-the-claim-169-example-s-ar	both	secondaryLanguage upper case (as the Claim 169 example's AR)
+negative-R18-nationality-alpha-3-profile-takes-alpha-2	both	nationality alpha-3 (profile takes alpha-2)
+negative-R19-countryofissuance-lower-case	both	countryOfIssuance lower case
+negative-R20-phone-without-plus-sign-mosip-sandbox-form	both	phone without plus sign (MOSIP sandbox form)
+negative-R21-phone-with-hyphens-not-e-123-international-notation	both	phone with hyphens (not E.123 international notation)
+negative-R22-secondaryfullname-without-secondarylanguage	both	secondaryFullName without secondaryLanguage
+negative-R23-photo-without-photoformat	both	photo without photoFormat
+negative-R24-photoformat-2-jpeg-2000-under-the-jpeg-only-rule	both	photoFormat 2 (JPEG 2000) under the JPEG-only rule
+negative-R25-face-is-a-single-map-not-an-array-as-the-claim-169-example-c	both	face is a single map, not an array (as the Claim 169 example CWT)
+negative-R26-face-is-an-empty-array	both	face is an empty array
+negative-R27-face-format-1-template	both	face format 1 (Template)
+negative-R28-face-subformat-4-webp	both	face subFormat 4 (WEBP)
+negative-R29-face-entry-without-subformat	both	face entry without subFormat
+negative-R30-face-entry-with-an-unknown-key-dataformat-as-the-claim-169-j	both	face entry with an unknown key (dataFormat, as the Claim 169 JSON example)
+negative-M01-dateofbirth-untagged-text-no-tag-1004	mdoc	dateOfBirth untagged text (no tag 1004)
+negative-M02-face-data-as-text-instead-of-bstr	mdoc	face data as text instead of bstr
+negative-J01-face-data-in-base64url-rfc-4648-section-5	sd-jwt	face data in base64url (RFC 4648 section 5)
+negative-J02-face-data-unpadded-base64	sd-jwt	face data unpadded base64
+negative-J03-vct-missing-draft-28-section-2-2-2-3-required	sd-jwt	vct missing (draft -28 section 2.2.2.3: REQUIRED)
+negative-J04-undisclosed-structure-leftovers-sd-present-after-processing	sd-jwt	undisclosed-structure leftovers (_sd present after processing)
