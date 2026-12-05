@@ -1,0 +1,1049 @@
+# 21. National ID (MOSIP Claim 169) in two encodings, biometric face data, and published trust samples
+
+> Part of the Inji Certify extensibility design. Index: [README.md](./README.md). Programme document, 2026-12-05, written against `design/extensibility` `e8496df6` (M-11e merged; M-11f, P5-03b and P5-03c on branches awaiting review). Issuer work packages are `N-NN` and are branched `wp/n-NN-<slug>` from `design/extensibility`. Samples-repository packages are `S-NN` and live in the new Pages repository `jainhitesh9998/vc-trust-samples`. The decisions in section 3 were taken by the owner on 2026-12-05 and are recorded in [12-risks-and-decisions.md](./12-risks-and-decisions.md) (CLAUDE.md rule 8).
+>
+> On the name: it is numbered after [20-mdl-issuer.md](./20-mdl-issuer.md), which this programme extends (same issuer, PKI, gate and demo host). It covers the issuer features (a national ID on MOSIP Claim 169) and their publication (trust samples). Like doc 20, it is a programme document with its packages inline.
+
+## Status (2026-12-05, integration branch `design/extensibility` at `e8496df6`)
+
+- **Decisions taken.** The owner answered D-N1 to D-N34 on 2026-12-05: D-N1 (b), the MOSIP ID schema, with Claim 169 as the normative vocabulary and the MOSIP identity-schema shape as the source data; every other row as recommended in section 3 ("accept all"). All are in the decision log.
+- **N-00 partly done.**
+  - The live IACA CRL was renewed on 2026-12-05: cRLNumber 2, `thisUpdate` 2026-12-05T11:32:30Z, `nextUpdate` 2027-03-05T11:32:30Z, sha256 `ead6b33e3207b4235d7682df9d06b43b747d84bda955687254cff85f3c265fbb`. The issuer serves it at its CRL distribution point, and `openssl crl -CAfile` verifies it against the IACA.
+  - Next CRL reminder: 2027-02-12 (21 days before `nextUpdate`; S-05 automates the warning).
+  - Still pending: the M-11f merge and deploy, and the restored mDL `status` block.
+  - The DNS record `pki.loremipsum.co.in CNAME jainhitesh9998.github.io` (DNS-only, not proxied) will be added by the owner before S-01.
+- **Open gaps recorded in doc 20:** G50 (no independent SD-JWT VC verifier in the merge gate; N-02a, N-02b) and G51 (wrong biometric identifiers in `MdocElementTypes`; N-07).
+- **Not started:** every other package in section 5.
+
+## 0. Summary
+
+**The ask (owner, verbatim intent).**
+
+1. A proper mDL and a proper SD-JWT VC signed under X.509 (`x5c`), both issued by this issuer.
+2. Everything a verifier needs hosted on GitHub Pages (account `jainhitesh9998`).
+3. A synthetic face in ISO-standard form as the credentials' biometric part.
+4. Real issuer features, not a one-off script.
+5. A national-ID credential from a real scheme, issued as both SD-JWT VC and `mso_mdoc`.
+6. Verification by independent third-party libraries.
+7. A default verification system that scans a credential's QR code and verifies it.
+
+**Design (detail in sections 2 to 4).**
+
+- **Scheme (D-N1).**
+  - The national ID uses the **MOSIP ID schema, with MOSIP Claim 169 as its normative attribute vocabulary**: Claim 169's attribute set, meanings and value codes, carried in both `mso_mdoc` and `dc+sd-jwt`.
+  - Why Claim 169 rather than the MOSIP identity schema itself: each country configures its own identity schema, so there is no single one to cite. Claim 169 is MOSIP-published, IANA-registered (CWT claim 169, confirm) and already in Certify.
+  - Holder data is kept in the shape a MOSIP ID data source returns: multilingual arrays, `YYYY/MM/DD`, gender codes. The templates map it to Claim 169, which shows the real integration path.
+- **Names (D-N25 to D-N27).**
+  - mdoc docType and namespace: `in.co.loremipsum.demo.nationalid.1`.
+  - SD-JWT `vct`: `https://pki.loremipsum.co.in/vct/demo-national-id/v1.json`. It serves SD-JWT VC Type Metadata from Pages, alongside a JSON Schema and a CDDL schema.
+  - Configuration ids: `in.co.loremipsum.demo.nationalid.1` (mdoc) and `in.co.loremipsum.demo.nationalid.1.dc_sd_jwt`.
+  - Element and claim names are Claim 169's camelCase names, identical in both encodings.
+  - Everything says TEST ONLY. Nothing claims to be MOSIP or a government.
+- **Value encodings (D-N29).**
+  - Dates are ISO `full-date`: tag 1004 in mdoc, `YYYY-MM-DD` in JSON.
+  - `gender`, `maritalStatus`, `photoFormat` and the biometric `format`/`subFormat` use Claim 169's integer codes.
+  - Country codes are ISO 3166-1 alpha-2. Languages are ISO 639-3.
+  - The Claim 169 mapping (N-11a) converts to the specification's QR encodings where they differ.
+  - No second ISO 18013-5 or EU PID namespace (D-N30).
+- **Data model as a product feature (D-N24).**
+  - A built-in, named profile `claim169-1` that a configuration opts into with `formatConfig.dataModel`, for both formats. When declared, it is checked strictly before signing.
+  - The product never contains our demo docType or `vct`.
+- **mDL PKI:** keep the live IACA and its issuer-hosted CRL distribution point; mirror them on Pages. The national-ID mdoc gets its own Document Signer, `nid-dsc`, under the same offline IACA.
+- **SD-JWT PKI:** a new offline SD-JWT issuer CA and a signer certificate, `nid-sdjwt`.
+  - The signer carries a dNSName SAN equal to the `iss` host and a URI SAN equal to `iss` (`https://credentials.loremipsum.co.in/v1/certify/oid4vci`).
+  - The CA's CRL distribution point is on Pages under the custom domain `pki.loremipsum.co.in`, not a `github.io` URL.
+- **Status lists:** stay on the issuer, which signs and refreshes them. Pages carries dated snapshots only.
+- **Biometrics (D-N12).**
+  - The portrait is a JPEG (ISO/IEC 10918-1) in every credential.
+  - The mDL keeps a JPEG `portrait` plus `biometric_template_face`, the element ISO/IEC 18013-5 Table 5 defines, as an ISO/IEC 19794-5:2005 face record. It is built at issuance by a template helper and checked before signing.
+  - The national ID carries **one JPEG face, as the Claim 169 `face` biometric entry** (format 0 Image, sub-format 1 JPEG): what MOSIP's own credentials and Certify's documented face QR carry. It carries no 19794-5 record and no CBEFF (section 2.6).
+- **Typing oracles** (no Multipaz type exists for the national ID).
+  - mdoc: the published CDDL, validated by a third-party CDDL validator.
+  - SD-JWT: the published JSON Schema, validated by third-party JSON Schema validators (networknt, `jsonschema`, `ajv`).
+  - Both: a Claim 169 round trip decoded by a MOSIP Claim 169 decoder that Certify does not ship (N-11a).
+- **Claim 169 (D-N31).** N-11a, the mapping and its independent decode, is in phase 1. N-11b, the signed QR delivered by `certify-cli` with a Pages-hosted JWKS, is the optional phase 4 (D-N16 (b), D-N20 (a), D-N33).
+- **QR verification:** a static verifier page on Pages scans a reference QR, then verifies the published credential in the browser with third-party JS libraries and live status. It also checks the SD-JWT payload against the Type Metadata and JSON Schema.
+
+**Things to act on now.**
+
+- **IACA CRL: renewed** (Status block). Next reminder 2027-02-12; S-05 automates it.
+- **M-11f:** review, merge and deploy; restore the mDL `status` block (N-00).
+- **DNS:** the owner adds `pki.loremipsum.co.in` before S-01.
+- **SD-JWT VC has no independent verifier in the merge gate today.** No test-only module, no CI step. This is non-negotiable 2, recorded as G50. N-02a closes it before any SD-JWT change.
+
+## 1. Findings from the code and the live host (grounding)
+
+| # | Finding | Evidence | Consequence |
+| --- | --- | --- | --- |
+| F1 | The Credential Issuer Identifier is `https://credentials.loremipsum.co.in/v1/certify/oid4vci`, not the bare origin | `Oid4vciIssuer.derive` (identifier + servlet path + `/oid4vci`), D14, live metadata | SD-JWT `iss` is this URL. The signer certificate's URI SAN must equal it exactly; the dNSName SAN is `credentials.loremipsum.co.in` |
+| F2 | Live IACA CRL as found on 2026-12-05: `lastUpdate` 2026-11-13, `nextUpdate` 2026-12-13, CRL number 1. IACA `C=IN, ST=Karnataka, O=Lorem Ipsum Demo`, pathLen 0, CRLDP `…/v1/certify/mdoc/iaca/lorem-ipsum-demo.crl`, valid to 2036-11-13 | `openssl crl`/`x509` on the live downloads | Renewed the same day by N-00 (Status block). Any CRL distribution point baked into a certificate lives as long as the certificate |
+| F3 | `SdJwtFormatter.build` writes `cnf: {"kid": <holder DID>}`, no `iat`/`exp`, no `_sd_alg` (SHA-256 by default) | `SdJwtFormatter.java:85-87`; golden `oid4vci-1.0/oid4vci/dc+sd-jwt-payload.json` | Independent SD-JWT libraries verify a KB-JWT against `cnf.jwk`; a DID in `cnf.kid` needs DID resolution. Fix as opt-in (N-03) |
+| F4 | SD-JWT `x5c` comes from `JwsHeaderPolicy.sdJwtVc()` (FULL), overridden by `signing.x5c`. `CertificateChainPolicy` checks validity and links only | `SdJwtFormatter.java:122-130` | No SAN-versus-`iss` check, no self-signed-leaf refusal, no trust-anchor or CRL check for SD-JWT (06a listed `SdJwtX5cPolicy`; never built). N-03 |
+| F5 | There is no independent SD-JWT verification in the test suite or CI. `PkiSdJwtIssuanceTest` checks with nimbus only; `rebuild-ci.yml` runs only `verify_mdoc.py` | grep over tests and CI | G50, N-02a, N-02b |
+| F6 | The JWT status list is signed by one global `certify.status.token-status-list.key-ref` (keymanager's EC key when unset). Only `mso_mdoc` lists are bound to their signer (M-11e) | `TokenStatusListProperties`, `TokenStatusListProvider.java:72,109` | A national-ID SD-JWT's list would chain to keymanager's root, not to the SD-JWT CA. Interim: `key-ref` set to the SD-JWT signer (D-N7); product fix N-06 |
+| F7 | Element typing is built in only for `org.iso.18013.5.1`. Other namespaces fall back to the date heuristic. `MdocDataModelValidator` runs only for `org.iso.18013.5.1.mDL` | `MdocElementTypes.java:51-56,147-153`; `MdocDataModelValidator.java:81` | A national-ID mdoc today falls back to the date heuristic and is not validated. N-08a |
+| F8 | The biometric identifiers in `MdocElementTypes` are `biometric_template_{face,finger,iris,signature,retina}`. Multipaz 0.102.0 `DrivingLicense` (Table 5) has `face`, `finger`, `iris`, `signature_sign`, and no `retina` | `MdocElementTypes.java:192-194`; Multipaz jar strings | Two wrong identifiers (G51), fixed in N-07. Input typing only, no golden uses them |
+| F9 | The code says only "biometric templates travel as bstr (18013-5 7.2.3)". Nothing in the repository says which biometric standard 7.2.3 names | `MdocElementTypes.java:192` | N-01 must read the purchased text before the encoder is written (section 2.6) |
+| F10 | The file data source delivers a binary field as **base64url without padding** (D10) | `FileCredentialDataSource`, D10 | The national-ID face `data` in SD-JWT JSON is standard base64 (`contentEncoding: base64`), not a data URL, so a template helper (`$_bio.base64`) is needed (N-07) |
+| F11 | Demo portraits are 160x200 baseline JFIF, about 2.5 KB, drawn procedurally | `generate_mdl_portraits.java:37-39`, `file portrait-1.jpg` | A 240x320 face is a data change on the live demo (D-N13) |
+| F12 | Velocity helpers are put into the context in two places: `VelocityRenderer` (the new path) and the legacy `VelocityTemplatingEngineImpl` | `VelocityRenderer.java:33-34`; `VelocityTemplatingEngineImpl.java:221-223,272` | A new helper goes into `VelocityRenderer` only, so the legacy bytes cannot move |
+| F13 | Claim 169 exists on the template path. `Claim169QrListener` maps with PixelPass, signs with keymanager `signQRData` (kid, no `x5chain`, decision 2026-09-19) and hands `claim_169_values` to the template | `oid4vci/Claim169QrListener.java` | Claim 169 is now the national ID's attribute vocabulary, not just a QR. A Claim 169 QR under our PKI is a change on the new surface (N-11b); the legacy path stays untouched |
+| F14 | Multipaz 0.102.0 ships no document type for a MOSIP-schema credential: its `EUPersonalID` covers the EU PID only | D-N1; `javap` on `multipaz-doctypes-jvm-0.102.0.jar` | Multipaz decodes and verifies the national ID but cannot type it. N-08b and N-09 use the CDDL, the JSON Schema and the Claim 169 round trip instead |
+| F15 | The issuer already sends `Access-Control-Allow-Origin: *` on the IACA downloads and the status-list path | live `curl -I` with `Origin` | A browser verifier on Pages can fetch the live CRL and status lists |
+| F16 | GitHub Pages serves files with types from its MIME table and allows no custom headers | GitHub Pages behaviour | It cannot serve `application/statuslist+jwt` or `+cwt`, which TSL §8.2 requires. A `.crl` is likely served as `application/pkix-crl`; S-01 confirms with `curl -I` |
+| F17 | Authlete `com.authlete:sd-jwt` 1.5 builds the issuer's SD-JWT. Authlete `cbor` is test scope only (`certify-signing/pom.xml`). Inji Verify's library (`verify-core`) is embedded in the issuer runtime for presentation during issuance | poms, `certify-default.properties:280` | Authlete SD-JWT must not be an SD-JWT oracle. Inji Verify is "not maintained by Certify" but is "used by the issuer" (section 7) |
+| F18 | PixelPass 0.8.0 encodes Claim 169 as integer keys plus value code tables (detail below). It has **no keys 19 to 23**, **no face-template code**, and its two image-format tables label JPEG 2000 differently (`JPEG2` and `JPEG2000`) | `javap -c io.mosip.pixelpass.shared.ConstantsKt` in `pixelpass-jar` 0.8.0; the issuer pins it at `certify-service/pom.xml:315-319` | The integer keys and codes are confirmed. The camelCase JSON names are not (confirm). PixelPass 0.8.0 cannot map keys 19 to 23, so N-11a needs its own mapper. A 19794-5 or CBEFF face record has no Claim 169 code |
+| F19 | The recorded claim-169 CWT is tag 61 around tag 18. Its claims are `[1, 4, 5, 6, 169]` (iss, exp, nbf, iat, 169) and its protected header is `[1, 4]` (alg, kid) | `goldens/legacy-develop/issuance/claim169-cwt-summary.json` | This is the layout N-11b reproduces |
+| F20 | MOSIP's own national-ID VC (detail below) carries multilingual arrays, a `YYYY/MM/DD` date and a JPEG face, never CBEFF | the three test sources listed below | This is the source shape for D-N28. The templates map it to Claim 169 |
+| F21 | Certify's documented Claim 169 face QR uses `"Face": {"Data": "${face}", "Data format": "Image", "Data sub format": "JPEG"}` (key 62, format 0, sub-format 1). Its examples pass `Date Of Birth: "1990-01-01"` through unchanged | [Claim_169_QR_Code_Support.md](../technical_docs/Claim_169_QR_Code_Support.md) §5, §9; `Claim169QrListener.beforeRender` (`getMappedData` with `CLAIM_169_KEY_MAPPER`/`VALUE_MAPPER`) | MOSIP practice puts the JPEG face in key 62 (D-N12). Whether the legacy pass-through date matches the specification's date format is something N-01 records (confirm). The legacy path stays untouched (rule 1) |
+| F22 | MOSIP `vc-verifier` 1.9.0 `CwtVerifier` (detail below) requires tag 61 and an `iss` claim, and fetches keys from `<iss>/.well-known/jwks.json` | `javap -v` on `vcverifier-jar-1.9.0.jar` | A Claim 169 QR verifiable by Inji Verify needs an https `iss` with a JWKS at that path (D-N33). Today's keymanager-signed QR (F19) carries `iss` and `kid` |
+| F23 | `kernel-biometrics-api` 1.3.0 (`CbeffValidator`, `CbeffUtil`, `BiometricType`) is a **compile dependency of certify-service**. `mosip-cbeff.xsd` is the ISO/IEC 19785-3 ed-2 BIR schema, and only mimoto uses it (`mimoto-default.properties:158`). Neither names a face data-block standard | `certify-service/pom.xml:321-325`; `docker-compose/docker-compose-injistack/config/mosip-cbeff.xsd` | MOSIP's CBEFF code is inside the issuer runtime, so it cannot be an independent oracle. "MOSIP uses ISO/IEC 19794-5:2011 inside CBEFF" comes from MOSIP's biometric specification, not from this checkout (confirm) |
+| F24 | The file data source serves only top-level `binary-fields` as base64url without padding | `FileCredentialDataSource` javadoc (D10) | The holder file's `encodedPhoto` is a top-level binary field. Templates build the nested `face` entry |
+
+**F18 detail: what PixelPass 0.8.0 maps.**
+
+- **Keys:**
+  - 1 ID, 2 Version, 3 Language
+  - 4 Full Name, 5 First Name, 6 Middle Name, 7 Last Name
+  - 8 Date of Birth, 9 Gender, 10 Address
+  - 11 Email ID, 12 Phone Number, 13 Nationality, 14 Marital Status, 15 Guardian
+  - 16 Binary Image, 17 Binary Image Format, 18 Best Quality Fingers
+  - 50 to 65 biometrics; 62 is Face
+- **Biometric entry sub-keys:** 0 Data, 1 Data format, 2 Data sub format, 3 Data issuer.
+- **Value codes:**
+  - Gender: Male 1, Female 2, Others 3.
+  - Marital Status: Unmarried 1, Married 2, Divorced 3.
+  - Binary Image Format: JPEG 1, JPEG2 2, AVIF 3, WEBP 4.
+  - Data format: Image 0, Template 1, Sound 2, Bio Hash 3.
+  - Image sub-format: PNG 0, JPEG 1, JPEG2000 2, AVIF 3, WEBP 4, TIFF 5, WSQ 6.
+  - Template sub-format: ANSI 378 0, ISO 19794-2 1, NIST 2.
+  - Sound sub-format: WAV 0, MP3 1.
+- **Key matching** is case-insensitive (`MapperUtilKt` lower-cases keys).
+
+**F20 detail: what MOSIP's national-ID VC looks like.**
+
+- **Credential:** `MOSIPVerifiableCredential`, display name "MOSIP National ID".
+- **Subject fields:**
+  - multilingual `[{value, language}]` arrays: `fullName`, `gender`, `province`, `region`, `city`;
+  - plain values: `dateOfBirth` (from eSignet `birthdate`), `phone`, `email`, `postalCode`;
+  - `UIN` or `VID`, chosen by the value's length;
+  - images: `face` and `compressedFace`;
+  - QR codes: `claim169.{identityQRCode, faceQRCode, ...}`.
+- **Mock identity record** fields: `individualId`, `givenName`, `familyName`, `fullName`, `gender` (`"female"`), `dateOfBirth` (`"1999/10/21"`), `streetAddress`, `locality`, `region`, `postalCode`, `country`, and `encodedPhoto` (a `data:image/jpeg;base64` URL). Languages are ISO 639-3 (`eng`, `fra`, `ara`).
+- **Sandbox schema values:** `fullName`, `firstName`, `dateOfBirth=1996/01/01`, `gender=MLE`, `addressLine1`/`2`/`3`, `region`, `province`, `city`, `zone`, `postalCode`, `phone`, `email`, `residenceStatus=NFR`, `UIN`, `IDSchemaVersion`.
+- **Sources:**
+  - `api-test/src/main/resources/injicertify/VCIMosipID/AddCredentialConfigMosipId/AddCredentialConfigurationForMosipid.hbs` and `AddCredentialConfiguration.yml`
+  - `docs/postman_collections/authorization_code_flow/data_provider_plugin/inji-certify-with-mock-identity.postman_collection.json`, lines 269 and 942 (the `MockVerifiableCredential` template, base64-decoded)
+  - `api-test/src/main/resources/config/valueMapping.properties` and `api-test/src/main/resources/config/Authorization/requestIdentity.json`
+
+**F22 detail: how `vc-verifier` 1.9.0 checks a CWT.**
+
+- It requires tag 61 ("Invalid CWT: missing required CBOR tag 61").
+- It requires an `iss` claim ("Missing issuer (iss) claim") using the http, https or did scheme.
+- For https it fetches keys from `<iss without a trailing slash>/.well-known/jwks.json` and picks the protected-header `kid`.
+- It verifies with Authlete `COSEVerifier`.
+
+## 2. Standards and exact clauses
+
+Clauses marked **(confirm)** were not readable from this checkout. N-01 reads and pins them before any code depends on them.
+
+### 2.1 mdoc and the mDL
+
+- ISO/IEC 18013-5:2021:
+  - 7.2.1 Table 5: `portrait` bstr (JPEG or JPEG 2000; this issuer issues JPEG only, decision 2026-11-13); `portrait_capture_date` tdate; `biometric_template_xx` bstr with xx in {face, finger, signature_sign, iris} (per Multipaz `DrivingLicense`).
+  - 7.2.2 and 7.2.3 portrait and biometric-template requirements **(confirm the referenced standard and any CBEFF wrapper)**.
+  - 9.1.2.4 MSO and `x5chain`; 9.1.2.5 digests.
+  - Annex B (2021 tables, D11): IACA and Document Signer profiles.
+- ISO/IEC 18013-5 second edition (DIS), 12.3.6.3: the status list for mdoc is a CWT (already M-11).
+- RFC 9360 (`x5chain`, label 33); RFC 9052 (COSE_Sign1); HAIP 1.0 Final (24 December 2025): no trust anchor in `x5chain` or `x5c`.
+
+### 2.2 SD-JWT VC
+
+- **SD-JWT VC draft.** The codebase pins no draft (none cited in `docs/design`). The output matches draft -06 or later: `typ dc+sd-jwt`, `vct`, `cnf`, `iss`. N-01 pins the current `draft-ietf-oauth-sd-jwt-vc` revision.
+- **`iss` and `x5c`.** Earlier revisions say:
+  - If `iss` is a DNS URI (RFC 4501), the DNS name must match a dNSName SAN of the leaf.
+  - Otherwise `iss` must match a uniformResourceIdentifier SAN.
+  - Later revisions leave key validation to the ecosystem **(confirm per pinned revision)**.
+  - The design satisfies every reading: a URI SAN equal to `iss` and a dNSName SAN equal to its host.
+- **Type Metadata** (same draft) **(confirm per pinned revision)**:
+  - `vct` URL retrieval (direct, or a `.well-known/vct` path);
+  - `vct#integrity` (an SRI value over the Type Metadata document);
+  - whether `schema_uri` and its integrity value survive (later revisions may have removed embedded schemas);
+  - the `claims` entries (`path`, `sd`, `mandatory`, `display`).
+- **SD-JWT core** (draft-ietf-oauth-selective-disclosure-jwt, now an RFC **(confirm number)**): disclosures, `_sd`, `_sd_alg`. The KB-JWT carries `typ kb+jwt`, `iat`, `aud`, `nonce` and `sd_hash`.
+- **RFC 7800 `cnf`.** SD-JWT VC recommends a JWK in `cnf`. HAIP 1.0's SD-JWT VC profile **(confirm clause: `cnf.jwk`, `x5c` present, no anchor)**.
+- OpenID4VCI 1.0 Final, Appendix A.3 (`dc+sd-jwt`) and A.2 (`mso_mdoc`).
+
+### 2.3 National ID attribute set (profile `claim169-1`)
+
+N-01 confirms this section against the pinned Claim 169 specification and the IANA entry, and records every difference.
+
+**Why not the EU PID Rulebook.** The EU PID Rulebook (ARF Annex 3.01) was the other candidate: it defines both encodings (mdoc `eu.europa.ec.eudi.pid.1`, SD-JWT VC `urn:eudi:pid:1`) and Multipaz 0.102.0 types it as `EUPersonalID`. The owner chose the MOSIP ID schema (D-N1) because the issuer is a MOSIP product, MOSIP countries are its deployments, and Claim 169 is the identity vocabulary MOSIP publishes and Certify already carries (F13, F21). The cost is that no ready-made typing oracle exists, so this programme publishes its own CDDL and JSON Schema and cross-checks them with a MOSIP decoder (R18, R20), and that wallets may not render a custom docType or `vct` (R17). No PID namespace is added beside ours (D-N30).
+
+#### 2.3.1 Naming
+
+| Item | Value | Why |
+| --- | --- | --- |
+| mdoc docType | `in.co.loremipsum.demo.nationalid.1` | Reverse DNS of a domain we control (`loremipsum.co.in`), `demo` in the name, version suffix as in `org.iso.18013.5.1`. Contains neither "mosip" nor "gov" |
+| mdoc namespace | `in.co.loremipsum.demo.nationalid.1` (one namespace) | Same string as the docType, the convention ISO and EU docTypes follow. Document metadata (`issuingAuthority`) sits in the same namespace and is marked "not Claim 169" in the profile |
+| SD-JWT `vct` | `https://pki.loremipsum.co.in/vct/demo-national-id/v1.json` | An https `vct` lets wallets and the Pages verifier fetch Type Metadata. Pages serves `.json` as `application/json` (S-01 checks with `curl -I`); a path without an extension would come back as `application/octet-stream`. The custom domain keeps the URL stable (D-N6 logic). The document is immutable: a change means a new `v2.json` and a new `vct` |
+| JSON Schema / CDDL | `…/vct/demo-national-id/v1.schema.json`, `…/v1.cddl` | Published next to the Type Metadata. The schema is referenced from the Type Metadata only if the pinned SD-JWT VC revision still defines `schema_uri` (confirm) |
+| Configuration ids | `in.co.loremipsum.demo.nationalid.1` (mso_mdoc); `in.co.loremipsum.demo.nationalid.1.dc_sd_jwt` (dc+sd-jwt). Scopes equal the ids | mDL precedent: `config/mdl/mdl-configuration.json` uses `id = scope = doctype`. Valid RFC 6749 scope tokens (no `+`, no space) |
+| Element and claim names | Claim 169's camelCase names, identical in both encodings | One table, one schema source, a lossless Claim 169 mapping, and names MOSIP-ecosystem verifiers recognise (MOSIP's VC already uses `fullName`, `dateOfBirth`, `gender`, `phone`, `email`, `face`). The exact spellings come from the owner's list of the Claim 169 data model and are **(confirm)**; PixelPass 0.8.0 only confirms the integer keys and English labels (F18) |
+| Display | "Demo National ID (TEST ONLY)"; description "Test credential using MOSIP Claim 169 attribute names. Not issued by MOSIP or any government." | D-N3 |
+
+#### 2.3.2 Value conventions (D-N29)
+
+- **Dates.** `dateOfBirth` is an ISO `full-date`:
+  - mdoc: `#6.1004(tstr)`, typed `FULL_DATE`;
+  - SD-JWT: a JSON string with schema `format: date`.
+  - Source data in MOSIP's `YYYY/MM/DD` is normalised in the template and checked by the formatter.
+  - The N-11a Claim 169 mapping writes the specification's QR date format (stated as `YYYYMMDD`, confirm).
+- **Codes.** Claim 169 integer codes are used as-is (F18):
+  - `gender`: 1 Male, 2 Female, 3 Others. The element is deliberately not named `sex`, which in ISO 18013-5 means ISO/IEC 5218 codes with different values.
+  - `maritalStatus`: 1 Unmarried, 2 Married, 3 Divorced.
+  - `photoFormat`: 1 JPEG, 2 JPEG 2000, 3 AVIF, 4 WEBP. This issuer accepts 1 only (the 2026-11-13 JPEG-only decision, extended).
+  - Biometric `format`: 0 Image; `subFormat`: 1 JPEG.
+- **Countries:** ISO 3166-1 alpha-2 (`IN`) for `nationality` and `countryOfIssuance`. Confirm that Claim 169 allows alpha-2; if it mandates alpha-3, use `IND` in both encodings.
+- **Languages:** ISO 639-3 (`eng`, `kan`), as MOSIP data already uses (F20). Confirm that Claim 169 uses 639-3.
+- **Address:** one `tstr`, lines separated by `\n` (Claim 169, confirm). The template joins MOSIP's `addressLine1`/`2`/`3`, `city`, `province`, `region` and `postalCode`, in that order, skipping empty parts.
+- **Multilingual values:** primary-language values go in the base fields, with the language in `language`. One secondary full name goes in `secondaryFullName` plus `secondaryLanguage`, as Claim 169 does. MOSIP's `[{language, value}]` arrays are never carried as-is.
+
+#### 2.3.3 The attribute table
+
+- **"SD" is the SD-JWT disclosure policy:** "always" means a separate disclosure; "never" means a plain claim.
+- **In the mdoc, every element is its own IssuerSignedItem**, so every element is selectively disclosable by construction.
+- **"Demo"** says whether the three fictional demo holders carry the attribute.
+
+| Claim 169 key, PixelPass label | Meaning | MOSIP ID source (F20) | Element / claim name (confirm spelling) | mdoc CBOR type | SD-JWT JSON type | Mandatory | SD | Demo |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 "ID" | Unique identity number | `UIN` / `VID` / `individualId` | `id` | tstr | string | yes | always | yes: `TEST-NID-0001`… (never a valid UIN or Aadhaar shape) |
+| 2 "Version" | Version of the ID data (confirm meaning) | `IDSchemaVersion` (confirm equivalence) | `version` | tstr | string | no | never | yes `"1.0"` |
+| 3 "Language" | Language of the primary text fields | language tag of the MOSIP value arrays | `language` | tstr, ISO 639-3 | string `^[a-z]{3}$` | yes | never | `eng` |
+| 4 "Full Name" | Full name | `fullName[language=primary]` | `fullName` | tstr | string | yes | always | yes |
+| 5 "First Name" | Given name | `firstName` / `givenName` | `firstName` | tstr | string | no | always | yes |
+| 6 "Middle Name" | Middle name | (not in the sandbox data, confirm) | `middleName` | tstr | string | no | always | no |
+| 7 "Last Name" | Family name | `familyName` / `lastName` | `lastName` | tstr | string | no | always | yes |
+| 8 "Date of Birth" | Date of birth | `dateOfBirth` `YYYY/MM/DD` | `dateOfBirth` | full-date (tag 1004) | string, `format: date` | yes | always | yes |
+| 9 "Gender" | Gender | `gender` (`MLE`/`FLE`/`OTH` codes or `[{language,value}]`; `FLE`/`OTH` confirm) | `gender` | uint ∈ {1,2,3} | integer, enum [1,2,3] | no | always | yes |
+| 10 "Address" | Postal address | `addressLine1..3`, `city`, `province`, `region`, `postalCode` | `address` | tstr (`\n` lines) | string | no | always | yes |
+| 11 "Email ID" | Email | `email` | `email` | tstr | string | no | always | yes (`@example.org`) |
+| 12 "Phone Number" | Phone | `phone` | `phone` | tstr, E.164 (confirm) | string `^\+[1-9][0-9]{6,14}$` | no | always | yes (reserved test range, confirm) |
+| 13 "Nationality" | Nationality | (country-configured) | `nationality` | tstr alpha-2 | string `^[A-Z]{2}$` | no | always | yes `IN` |
+| 14 "Marital Status" | Marital status | (country-configured) | `maritalStatus` | uint ∈ {1,2,3} | integer enum | no | always | no (gate sample only) |
+| 15 "Guardian" | Guardian name or id (confirm) | (country-configured) | `guardian` | tstr | string | no | always | no |
+| 16 "Binary Image" | Photo | `encodedPhoto` | `photo` | bstr (JPEG) | string, `contentEncoding: base64`, `contentMediaType: image/jpeg` | no | always | **no** (D-N12: the face travels in `face`) |
+| 17 "Binary Image Format" | Photo format | none | `photoFormat` | uint, = 1 | integer const 1 | required when `photo` is present | always | no |
+| 19 (not in PixelPass 0.8.0) | Full name, secondary language | `fullName[language=secondary]` | `secondaryFullName` | tstr | string | no | always | one holder (`kan`) |
+| 20 (not in PixelPass 0.8.0) | Secondary language | the secondary language tag | `secondaryLanguage` | tstr, ISO 639-3 | string | required when key 19 is present | never | with key 19 |
+| 21 | Location code (Open Location Code, confirm) | none | `locationCode` | tstr | string | no | always | no |
+| 22 | Legal status (confirm meaning) | `residenceStatus` (confirm equivalence) | `legalStatus` | tstr | string | no | always | only if N-01 confirms the meaning |
+| 23 | Country of issuance | deployment constant | `countryOfIssuance` | tstr alpha-2, **equal to the DSC subject `C`** | string `^[A-Z]{2}$` | yes | never | `IN` |
+| 62 "Face" (sub-keys 0 Data, 1 Data format, 2 Data sub format, 3 Data issuer) | Face biometric | `encodedPhoto` / `face` / `picture` | `face` = array of `{data, format, subFormat, issuer?}` | array (1..n) of map {`"data"`: bstr, `"format"`: uint, `"subFormat"`: uint, `"issuer"`?: tstr} | array of objects {`data`: base64 string, `format`: 0, `subFormat`: 1, `issuer`?: string} | yes | always (one disclosure for the whole array) | yes: one entry, format 0, sub-format 1, a 240x320 synthetic JPEG |
+| (not Claim 169) | Issuing authority | none | `issuingAuthority` | tstr containing "TEST ONLY" | string | yes | never | "Lorem Ipsum Demo National ID Authority (TEST ONLY)" |
+
+**Excluded from v1:**
+
+- Key 18 (best-quality fingers) and keys 50 to 61 and 63 to 65 (fingers, iris, palms, voice): this programme issues no such biometrics.
+- Document issue and expiry dates: Claim 169 defines none, a MOSIP UIN does not expire, and credential validity is the envelope's (mdoc `validityInfo`; SD-JWT `iat`/`exp`).
+- Age attestations: not in Claim 169.
+
+**SD-JWT envelope claims, all plain:** `iss`, `vct`, `vct#integrity` (SRI of the Type Metadata, computed by N-09; confirm the claim name in the pinned revision), `cnf` (`jwk`, D-N14), `iat`, `exp` (validity P30D), and `status`.
+
+**Type Metadata (`v1.json`)** carries:
+
+- `vct`, `name` and `description` (TEST ONLY), and `display` (en, simple rendering);
+- `claims`: one entry per row above with `path`, `display.label`, `sd` (`always` or `never`) and `mandatory`;
+- `schema_uri` and its integrity value, only if the pinned revision keeps them.
+
+All field names follow the pinned revision (confirm). The source of truth is the issuer repository (D-N34). Pages publishes byte-identical copies.
+
+### 2.4 Status lists (draft-ietf-oauth-status-list-21)
+
+As M-11 recorded ([M-11 plan](./wp/M-11-status-list-under-iaca.md)):
+
+- §5.1 JWT `typ statuslist+jwt`; §5.2 CWT.
+- §8.2 the Status Provider MUST use the content type `application/statuslist+jwt` or `+cwt`.
+- §8.3 `sub` equals the referenced `uri`, and `exp` is checked.
+- §10 EKU `id-kp-oauthStatusSigning` = `1.3.6.1.5.5.7.3.45`.
+- §11.3 the same key or `x5chain` as the referenced token may sign the list.
+
+### 2.5 X.509
+
+- RFC 5280: 4.2.1.6 SAN; 4.2.1.13 CRL distribution points (several names in one DistributionPoint are alternative locations of the same CRL); section 5 CRL (cRLNumber monotonic, `nextUpdate`); 6.3.
+- RFC 2585 (`application/pkix-crl`).
+
+### 2.6 Biometrics and images
+
+**The mDL face record (ISO/IEC 19794-5:2005).**
+
+- ISO/IEC 19794-5:2005 (with Amd 1:2007 and Amd 2:2009), Face Image Data. Expected layout **(confirm the clause numbers)**:
+  - General header, 14 bytes: format identifier `FAC\0`, version `010\0`, record length (4 bytes), number of face images (2 bytes).
+  - Per face, Facial Information, 20 bytes: data length, feature-point count, gender, eye colour, hair colour, property mask, expression, pose angles and their uncertainty.
+  - 8 bytes per feature point.
+  - Image Information, 12 bytes: face image type, image data type (0 JPEG), width, height, colour space, source type, device type, quality.
+  - Then the image bytes. A header of 46 bytes with no feature points.
+- **Face image type: use full frontal (1), not token (2).** Token frontal asserts the geometric normalisation of the standard's token-image clause (eye positions at fixed coordinates). A procedurally drawn face is token only if the generator guarantees that geometry (D-N13).
+- ISO/IEC 19794-5:2011 (version `030\0`) is the edition MOSIP's biometric specifications use inside CBEFF (ISO/IEC 19785-3; `docker-compose/docker-compose-injistack/config/mosip-cbeff.xsd`; confirm, F23). ISO/IEC 39794-5:2019 is the successor, which ICAO 9303 is moving DG2 to **(confirm ICAO dates)**.
+- ISO/IEC 10918-1 (JPEG), JFIF (ISO/IEC 10918-5).
+
+**The national-ID face (D-N12).** The options compared:
+
+- **(a)** A JPEG face only.
+- **(b)** An ISO/IEC 19794-5:2005 face record in an element of our namespace.
+- **(c)** A CBEFF-wrapped ISO/IEC 19794-5:2011 record, as MOSIP stores faces internally.
+
+**Decision: (a).** Carry one JPEG (ISO/IEC 10918-1, JFIF, 240x320 synthetic, D-N13) as Claim 169's `face` entry `{data: <JPEG>, format: 0 (Image), subFormat: 1 (JPEG)}`. Do not populate `photo`. The mDL is unchanged: it keeps the JPEG `portrait` plus the 19794-5:2005 `biometric_template_face` built by `$_bio.faceRecord` (D-N10, D-N11, N-07).
+
+| Criterion | (a) JPEG in `face` | (b) 19794-5:2005 record | (c) CBEFF plus 19794-5:2011 |
+| --- | --- | --- | --- |
+| Expressible in the vocabulary | Yes. Image (0) / JPEG (1) are Claim 169 codes (F18), and Certify's documented face QR uses exactly this (F21) | No code. Claim 169's template sub-formats are fingerprint-only (ANSI 378, ISO 19794-2, NIST). It would need a vendor sub-format (range confirm) that no verifier reads | No code for CBEFF or for a face template |
+| What MOSIP itself exports | Matches. MOSIP VCs and QRs carry a JPEG (`encodedPhoto` data URL, `"Face": "$picture"`, F20/F21). CBEFF stays inside MOSIP's ID repository and authentication (confirm in MOSIP's biometric specification) | No | Matches MOSIP's internal storage, not its credentials |
+| Independent decoder | Pillow (harness, smoke), the browser image decoder (Pages), and the Claim 169 decoder for the codes (N-11a). The issuer's ImageIO check is ours | JMRTD (`FaceInfo`, test scope), as for the mDL | None independent: MOSIP's CBEFF code (`kernel-biometrics-api`) is on the issuer's runtime classpath (F23). JMRTD reads ICAO's binary CBEFF in DG2, not MOSIP's XML BIR; its 2011-edition (`030`) support is (confirm) |
+| Size | about 8 to 12 KB once | about 46 bytes more, plus a second copy if `photo` is also carried | XML plus base64 inflates it by about 1.4x, plus the second copy |
+| Requirement 3 ("ISO-standard face as the biometric part") | ISO/IEC 10918-1 face image in the biometric slot the vocabulary defines | Stronger form, wrong slot | Stronger form, unverifiable |
+
+**Why the national ID differs from the mDL on purpose:**
+
+- For the mDL, ISO/IEC 18013-5 Table 5 defines `biometric_template_face`, so the 19794-5 record goes where the standard defines it.
+- For the national ID, Claim 169 defines a face entry with image codes, so the JPEG goes there.
+- `certify-biometrics` keeps the edition behind an enum. If a MOSIP deployment later needs (c), add `Edition.ISO_19794_5_2011` and a CBEFF wrapper (deferred, section 11).
+
+**Validation (N-08a, N-09).**
+
+- Each `face` entry must have format 0 and sub-format 1.
+- `data` must pass `portraitIsAJpeg`: SOI/EOI present, at most 1 MiB and 4096x4096, decodes with no warning.
+- Any other format or sub-format is refused as `claim169.face:unsupportedFormat`.
+- In SD-JWT, `data` must be standard base64 (RFC 4648 §4). base64url is refused because JSON Schema `contentEncoding: base64` means standard base64.
+
+### 2.7 QR and Claim 169
+
+- ISO/IEC 18004:2015 capacities, version 40: byte mode L 2953 / M 2331 / Q 1663 / H 1273 bytes; alphanumeric L 4296 characters.
+- **MOSIP Claim 169** (CWT claim 169, RFC 8392; zlib, RFC 1950; Base45, RFC 9285) is the national ID's attribute vocabulary as well as its QR format. N-01 pins, all **(confirm)**:
+  - the specification version (one that defines keys 19 to 23);
+  - the IANA CWT Claims registry entry;
+  - the date, phone, nationality and address formats;
+  - the face key and format codes and the vendor sub-format range.
+- **Confirmed locally (F18):** the integer keys 1 to 18 and 50 to 65, the code tables, and that there is no face-template code.
+- OpenID4VP 1.0 Final (9 July 2025): response modes; Appendix A (DC API); B.2.6.1 and B.2.6.2 handovers.
+
+### 2.8 Schemas
+
+- JSON Schema 2020-12 (`format: date`, `contentEncoding`, `contentMediaType`).
+- CDDL: RFC 8610, plus RFC 8943 (tag 1004, `full-date`).
+- RFC 2397 (data URL), used only for the MOSIP source field `encodedPhoto` (F20), never in a credential.
+
+## 3. Decisions (owner, 2026-12-05)
+
+Each row lists the options and the decision the owner took on 2026-12-05 (D-N1 as (b), refined; every other row as recommended). Rows marked * block the first package that needs them. The decision log in [12-risks-and-decisions.md](./12-risks-and-decisions.md) holds the same rows.
+
+| # | Question | Options | Decision |
+| --- | --- | --- | --- |
+| D-N1* | National-ID schema | (a) EU PID Rulebook, both encodings; (b) MOSIP ID schema; (c) (a) plus a Claim 169 QR mapping | **(b)**, refined: Claim 169 is the normative attribute vocabulary and code set, and the MOSIP identity-schema shape is the source data mapped by templates (D-N28). The MOSIP identity schema is configured per country, so it is cited only as the source shape (F20). Why not PID: section 2.3 |
+| D-N2* | Claim 169 version and attribute subset | (a) only what PixelPass 0.8.0 knows (keys 1 to 18, 62); (b) keys 1 to 17, 19 to 23 and 62 from the latest published specification; (c) every key, including other biometrics | **(b)**, pinned by N-01. Key 18 and the other biometrics are excluded because this programme issues no fingerprint, iris or voice data. (a) loses `countryOfIssuance` and the secondary-language name |
+| D-N3 | Issuer identity in the national ID | (a) `countryOfIssuance` `IN`, `issuingAuthority` "Lorem Ipsum Demo National ID Authority (TEST ONLY)", ids `TEST-NID-…`; (b) a user-assigned code such as `XX` | **(a).** It matches the IACA and DSC `C=IN` (the DSC country check, N-08a). (b) needs a second IACA (rejected by D-N4 and D-N9). Never use "MOSIP", "Government", "UIDAI" or "Aadhaar" in any issuer, display or authority string. The description may say "uses MOSIP Claim 169 attribute names" |
+| D-N4* | Who signs the national-ID mdoc | (a) a new DSC `nid-dsc@2026-12` (CN "Lorem Ipsum Demo National ID DSC (TEST ONLY)") under the existing offline IACA; (b) reuse `mdl-dsc`; (c) a second IACA | **(a).** One ceremony, independent rotation, and its own CWT status lists (M-11e). EKU `1.0.18013.5.1.2`, as for the mDL. Whether ecosystems use the mDL DS EKU for other mdoc docTypes is (confirm) |
+| D-N5* | SD-JWT PKI | (a) a new offline SD-JWT issuer CA (generic RFC 5280 profile) plus a signer; (b) the IACA issues the SD-JWT signer; (c) x509-file dev CA | **(a)**. (b) mixes purposes under an Annex B root that wallets pin for mdoc only, and `certify-pki` validates only Annex B. (c) is not a production trust anchor |
+| D-N6* | SD-JWT CA CRL distribution point (baked in for the CA's life, about 10 years) | (a) Pages under a custom domain, e.g. `https://pki.loremipsum.co.in/sd-jwt-issuer/<id>.crl`; (b) the issuer, generalising M-08 to `/v1/certify/pki/<purpose>/<id>.crl`; (c) both URIs in one DistributionPoint | **(a)**, with the issuer mirroring the CRL (N-05). The CRL is signed offline either way, so the issuer adds no freshness; Pages is more available than the Mac mini behind a tunnel. **Never a `github.io` URL**: a repository rename or move breaks every certificate. (c) is valid RFC 5280, but OpenSSL's download uses the first URI only, so (c) only helps if Pages is first |
+| D-N7 | Signer of the SD-JWT status list | (a) now: `certify.status.token-status-list.key-ref=x509-file:nid-sdjwt`, then N-06 binds JWT lists to the signer of the credential that references them; (b) a dedicated status signer with EKU `.45` under the SD-JWT CA; (c) leave keymanager's key | **(a)**. On this deployment no other JWT-list user exists: the mDL uses CWT lists and Farmer uses Bitstring. TSL §11.3 allows the same key. (b) also needs N-04a's status-signer profile and verifier trust configuration. (c) does not chain |
+| D-N8 | Where status lists live | (a) issuer-served, Pages keeps dated snapshots; (b) Pages only | **(a)**. A static host cannot flip a revocation bit without a re-signed republish, which needs the signer key. It cannot send the content type TSL §8.2 requires (F16). And a snapshot's `exp` makes it invalid within hours |
+| D-N9* | The live mDL PKI and Pages | (a) mirror the IACA, DSC and CRL on Pages and keep the issuer CRL distribution point; (b) re-issue the IACA with a Pages distribution point; (c) a separate sample PKI for Pages | **(a)**. (b) breaks every configured trust (EUDI `issuer_chain`, Paradym Trusted Entities, the published sha256) and forces reissue of all mDLs. (c) publishes samples that are not what wallets hold |
+| D-N10* | 19794-5 edition (mDL record) | (a) 19794-5:2005 (`010`); (b) 19794-5:2011 (`030`, MOSIP CBEFF); (c) 39794-5:2019 | **(a)**: what ICAO DG2 has carried for two decades and what JMRTD (the independent decoder) reads. The codec keeps the edition behind an enum, so (b) can follow |
+| D-N11* | Where the mDL face record is made | (a) a template helper at issuance (`$_bio.faceRecord(...)`, new path only); (b) the data source supplies a pre-built file; (c) the formatter derives it from `portrait` | **(a)**. Templates are the mapping layer (decision 2026-09-18); it works for every data source and format; a real registry that supplies CBEFF can convert there too. The formatter still validates the result (N-07) |
+| D-N12 | Biometric in the national ID | (a) JPEG only, in Claim 169 `face` (format 0, sub-format 1); (b) a 19794-5:2005 record in our namespace; (c) CBEFF plus 19794-5:2011 | **(a)** (section 2.6). The mDL keeps 19794-5:2005 |
+| D-N13 | Synthetic faces | 240x320 baseline JPEG, procedural (never a real person, never downloaded), a small "SPECIMEN" mark outside the face area, deterministic per seed; regenerate the mDL portraits too | **Yes to all.** Regenerating the mDL portraits is a demo-data change (issued mDLs keep theirs). Face image type full frontal unless the generator guarantees token geometry. The national-ID holders get faces from the same generator with new seeds |
+| D-N14* | SD-JWT `cnf` | (a) `cnf.jwk` opt-in per configuration (`formatConfig.holderBinding: "cnf-jwk"`), default unchanged; (b) switch the `/oid4vci` default | **(a)**. Rule 1; existing configurations keep `cnf.kid` |
+| D-N15* | SD-JWT `iss` and SAN rule | enforce (refuse before signing) or warn | **Enforce once an `sd-jwt-issuer` trust anchor is configured** (the D16 pattern): URI SAN equal to `iss` or dNSName equal to its host; leaf not self-signed; no anchor in `x5c`; chain to the anchor; CRL not stale or revoking. Without anchors, nothing changes |
+| D-N16* | Requirement 7 (QR) | (a) Pages verifier plus reference QR; (b) plus Claim 169 QR; (c) plus a DC API experiment on the Pages verifier; (d) self-hosted Inji Verify interop | **(a) now, (b) as phase 4 (N-11b, S-06), (c) and (d) deferred** (section 6) |
+| D-N17 | QR decoding library | (a) native `BarcodeDetector` plus the `barcode-detector` polyfill (zxing-wasm, maintained); (b) jsQR 1.4.0 (no release since 2021, the P5-03g choice); (c) html5-qrcode (no release since 2023) | **(a)**, and recommend P5-03g adopt the same, so one library is pinned and vendored |
+| D-N18* | Samples repository and domain | repo `jainhitesh9998/vc-trust-samples`, Pages from `main`; custom domain `pki.loremipsum.co.in` (Cloudflare CNAME, DNS-only) | **Yes.** A new public repository. Creating it is a push outside the fork; the owner gave the go-ahead with this decision |
+| D-N19 | Automation in the samples repo | a scheduled workflow commits status snapshots and results with `GITHUB_TOKEN` (`contents: write`); no secrets | **Yes.** It touches only public data. Anything that opens a key runs on the Mac mini only |
+| D-N20 | Claim 169 QR delivery (only with D-N16 (b)) | (a) `certify-cli claim169 issue` (product CLI over `certify-signing` and the x509 key); (b) a new issuer endpoint; (c) embedded in the SD-JWT | **(a)**. (c) defeats selective disclosure: a full identity QR inside an SD credential discloses everything. (b) adds a surface. Sign with `kid` = certificate thumbprint, without `x5chain` (size, section 6), and with the `iss` of D-N33 |
+| D-N21 | JMRTD (LGPL-3.0) as a test-scope 19794-5 oracle | yes, in a test-only module (never shipped), or no | **Yes**: the M-01 pattern (`maven.deploy.skip`, `check-runtime-classpath.sh` unchanged) |
+| D-N22* | SD-JWT gate libraries | (a) Multipaz `SdJwt`/`SdJwtKb` 0.102.0 (already pinned) plus OWF `sd-jwt` (Python) in CI; (b) add EUDI `eudi-lib-jvm-sdjwt-kt` | **(a)**; (b) only if (a) cannot express a check |
+| D-N23 | SD-JWT signer EKU | none, or a private OID | **None** (RFC 5280: no EKU means no restriction); HAIP names none **(confirm)**. Profile: KU `digitalSignature` critical; validity at most 457 days |
+| D-N24* | How the national-ID data model is enforced | (a) built in, keyed by our docType or `vct`; (b) a built-in named profile `claim169-1` that a configuration opts into with `formatConfig.dataModel` (mdoc: plus `namespace`), strict when declared; (c) configuration `elementTypes` (D6) only | **(b).** (a) puts a demo deployment's name into the product. (c) has no mandatory-set, code or face checks. With (b), any MOSIP country can issue its own docType and `vct` on the same profile. An `elementTypes` override may not change a profile type (as D6). Opt-in, so no existing deployment changes; one `Releases.md` feature line |
+| D-N25* | Names | docType and namespace `in.co.loremipsum.demo.nationalid.1`; (a) Claim 169 camelCase names in both encodings; (b) snake_case (ISO and OIDC style) | **(a)** (section 2.3.1). One table and a lossless Claim 169 mapping; MOSIP verifiers recognise the names. Spellings are (confirm) in N-01 |
+| D-N26* | SD-JWT `vct` | (a) https on Pages, `https://pki.loremipsum.co.in/vct/demo-national-id/v1.json`, with Type Metadata, JSON Schema, CDDL and `vct#integrity`; (b) a URN, e.g. `urn:in.co.loremipsum:demo:national-id:1`; (c) https on the issuer host | **(a).** It resolves without an issuer endpoint, survives the Mac mini being down, and its content type is right. (b) cannot be resolved. (c) adds a public surface. If the pinned revision still uses a `.well-known/vct` path, publish a byte-identical copy there too (`.nojekyll`) (confirm) |
+| D-N27 | Configuration ids | (a) `in.co.loremipsum.demo.nationalid.1` and `in.co.loremipsum.demo.nationalid.1.dc_sd_jwt`; (b) descriptive ids (`demo-national-id-mdoc` and `-sd-jwt`) | **(a).** It follows the mDL precedent (id = scope = docType) and the ids are valid scope tokens |
+| D-N28 | Shape of the demo holder data | (a) the MOSIP identity shape (multilingual arrays, `YYYY/MM/DD`, `MLE` codes, `addressLine*`, `UIN`, `encodedPhoto`), mapped by templates; (b) already in Claim 169 shape | **(a).** Templates are the mapping layer (decision 2026-09-18). It shows what a MOSIP country's data source returns becoming Claim 169, and the formatter refuses bad mappings |
+| D-N29* | Value encodings | dates full-date or Claim 169's QR date format; Claim 169 integer codes or text; alpha-2 or alpha-3 | **ISO full-date in both credentials; Claim 169 integer codes; alpha-2; ISO 639-3** (section 2.3.2). Conversions to the QR's own formats happen only in N-11a |
+| D-N30 | Also map to `org.iso.18013.5.1` or EU PID names | (a) no; (b) a second namespace with identical-meaning elements | **(a).** Verifiers request elements per docType, so a PID namespace inside our docType is never matched by a PID request. It duplicates values and the face (about 10 KB) and gives two sources of truth, and `gender` (Claim 169) and `sex` (ISO/IEC 5218) codes disagree. A later ISO/IEC 23220 photo-ID mapping is a separate docType, if ever |
+| D-N31* | When Claim 169 work happens | (a) all in phase 4; (b) split: N-11a (mapping plus independent decode, phase 1) and N-11b (signed QR, CLI, JWKS, S-06, phase 4 optional) | **(b).** N-11a is the vocabulary's only third-party semantic oracle and pins value encodings before N-08a and N-09 freeze them. It is pure code with no PKI. N-11b keeps D-N16 (b) and D-N20 (a) |
+| D-N32* | Which Claim 169 decoder is the oracle | MOSIP's Claim 169 reference implementation (language, package and licence confirm); `@mosip/pixelpass` (JS); our own reader written from the specification | **The MOSIP-published decoder N-01 identifies, provided it does not wrap `pixelpass-jar`.** PixelPass 0.8.0 JVM is in the issuer's runtime (F18, F23), so it may only be a consistency check. Whether `@mosip/pixelpass` shares code with the Kotlin jar is (confirm). Our own reader is the fallback, labelled "not third-party" |
+| D-N33 | Claim 169 QR `iss` and key discovery (N-11b; amends D-N20) | (a) `iss` `https://pki.loremipsum.co.in/nid`, with JWKS at `/nid/.well-known/jwks.json` on Pages (public JWK, `kid` = SHA-256 thumbprint, `x5c` = [signer]); (b) `kid` only, no `iss` | **(a).** MOSIP `vc-verifier` 1.9.0 (Inji Verify) refuses a CWT without `iss` and resolves https keys at exactly that path (F22). The QR still carries no `x5chain` (size) |
+| D-N34 | Source of truth for Type Metadata, JSON Schema and CDDL | (a) issuer repository (product profile schemas under `docs/design/schemas/claim169-1/`; deployment Type Metadata under `config/nid/vct/`), published byte-identical by S-02; (b) authored in the samples repository | **(a).** The gate tests use the same bytes Pages serves, sha256-checked. The issuer computes `vct#integrity` from its own copy |
+
+## 4. Architecture
+
+### 4.1 What belongs where
+
+| Piece | Lives in | Why |
+| --- | --- | --- |
+| Claim 169 vocabulary and mapper (`certify-claim169`), the `claim169-1` data-model profile in both formatters, the product CDDL and JSON Schema, SD-JWT spec profile (`cnf.jwk`, `iat`/`exp`, `vct#integrity`, X.509 policy), 19794-5 codec and template helper, SD-JWT CA profile, status binding, trust anchors and publication, national-ID configurations, templates, Type Metadata and data, synthetic-face generator, smoke checks, independent-verifier gates | issuer repo (`jainhitesh9998/inji-certify`, `design/extensibility`) | Requirement 4: product features with tests, the gate, typed configuration, goldens untouched. D-N34: the schemas and Type Metadata are authored here |
+| Offline PKI ceremonies (CA create, signer and DSC issue, CRL renewal) | the Mac mini, via `certify-cli` from the issuer repo; keys in `~/.certify-mdl/offline` (never mounted) and `~/.certify-mdl/deploy/issuer.p12` | Key custody; nothing that opens a private key runs in the samples repo or in GitHub |
+| Publication (fetch, decode, trust list, Type Metadata and schema copies, snapshots, reference QRs, Claim 169 JWKS), verification harness, static verifier page, freshness workflow | samples repo (`jainhitesh9998/vc-trust-samples`, Pages) | Consumers of the issuer, not part of it; the harness uses libraries the issuer repo does not use |
+
+### 4.2 Trust topology
+
+```
+OFFLINE (Mac mini, ~/.certify-mdl/offline; keys never mounted, never published)
+
+  IACA "Lorem Ipsum Demo IACA"  C=IN ST=Karnataka  P-256  2026-11-13..2036-11-13  pathLen 0
+  | CRLDP https://credentials.loremipsum.co.in/v1/certify/mdoc/iaca/lorem-ipsum-demo.crl   (unchanged, D-N9)
+  |-- signs --> IACA CRL (90-day nextUpdate; cRLNumber 2 until 2027-03-05) -> issuer serves (M-08); Pages mirrors byte-identical
+  |-- signs --> DSC mdl-dsc@2026-11  EKU 1.0.18013.5.1.2  (issuer.p12)
+  |               |-- signs --> mDL MSO  (x5chain = [mdl-dsc])
+  |               `-- signs --> mDL CWT status lists  (M-11e: same x5chain)
+  `-- signs --> DSC nid-dsc@2026-12  "Lorem Ipsum Demo National ID DSC (TEST ONLY)"  EKU 1.0.18013.5.1.2  (new, D-N4; issuer.p12)
+                  |-- signs --> national-ID mdoc MSO  docType in.co.loremipsum.demo.nationalid.1  (x5chain = [nid-dsc])
+                  `-- signs --> national-ID CWT status lists
+
+  SD-JWT Issuer CA "Lorem Ipsum Demo SD-JWT Issuer CA (TEST ONLY)"  C=IN  P-256  10 y  pathLen 0   (new, D-N5)
+  | CRLDP https://pki.loremipsum.co.in/sd-jwt-issuer/<id>.crl   (Pages, custom domain, D-N6)
+  |-- signs --> SD-JWT CA CRL (90-day)  -> Pages; issuer mirrors (N-05)
+  `-- signs --> SD-JWT signer nid-sdjwt@2026-12  KU digitalSignature  <=457 d   (issuer.p12)
+                  SAN dNSName credentials.loremipsum.co.in
+                  SAN URI     https://credentials.loremipsum.co.in/v1/certify/oid4vci
+                  |-- signs --> national-ID SD-JWT VC  (typ dc+sd-jwt, iss = the URI SAN, x5c = [signer],
+                  |               vct https://pki.loremipsum.co.in/vct/demo-national-id/v1.json)
+                  |-- signs --> national-ID SD-JWT JWT status lists  (key-ref now, N-06 binding later; x5c = [signer])
+                  `-- signs --> Claim 169 QR CWT (optional, N-11b; iss https://pki.loremipsum.co.in/nid, kid only)
+
+ONLINE  issuer https://credentials.loremipsum.co.in (compose certify-mdl, profile mdl-operator)
+  serves: credentials (/oid4vci), status lists (/credentials/token-status-list/<id>, CORS *),
+          IACA list + pem/der/crl (/mdoc/iaca), SD-JWT CA mirror (/pki/sd-jwt-issuer, N-05)
+PAGES   https://pki.loremipsum.co.in  (repo vc-trust-samples; DNS CNAME jainhitesh9998.github.io, DNS-only)
+  serves: trust-list.json, every certificate (public), SD-JWT CA CRL (authoritative) + IACA CRL (mirror),
+          vct/demo-national-id/v1.{json,schema.json,cddl}, nid/.well-known/jwks.json (after N-11b),
+          dated status snapshots, sample credentials and decoded forms, faces and the mDL 19794-5 record,
+          verifier page, results
+FarmerCredential (ldp_vc, keymanager, Bitstring) is untouched.
+```
+
+### 4.3 Who signs what, and where each object lives
+
+| Object | Signed by | Authoritative location | Mirror |
+| --- | --- | --- | --- |
+| IACA certificate | self | issuer `/mdoc/iaca/lorem-ipsum-demo.pem` | Pages `trust/iaca/` |
+| IACA CRL | IACA (offline) | issuer (its CRL distribution point) | Pages (sha256 equal to the local file) |
+| mDL and national-ID DSCs (`mdl-dsc`, `nid-dsc`) | IACA | inside each MSO `x5chain` | Pages `trust/dsc/` |
+| SD-JWT issuer CA | self | Pages `trust/sd-jwt-issuer/` | issuer `/pki/sd-jwt-issuer/` (N-05) |
+| SD-JWT CA CRL | SD-JWT CA (offline) | Pages (its CRL distribution point) | issuer (N-05) |
+| SD-JWT signer certificate (`nid-sdjwt`) | SD-JWT CA | inside every SD-JWT `x5c` | Pages `trust/sd-jwt-signer/` |
+| mDoc CWT status lists | the DSC that signed the credential | issuer | Pages `status/snapshots/<date>/` (labelled with `exp`) |
+| SD-JWT JWT status list | SD-JWT signer | issuer | Pages snapshots |
+| Type Metadata, JSON Schema, CDDL | none (integrity by `vct#integrity` and sha256) | issuer repository (D-N34) | Pages `vct/demo-national-id/` (byte-identical) |
+| Claim 169 QR JWKS (N-11b) | none (public JWK with `x5c` = [signer]) | Pages `nid/.well-known/jwks.json` | none |
+| Holder keys (harness) | none | `~/.vc-trust-samples/holders/` (outside every repo) | public JWK only, on Pages |
+
+## 5. Work packages
+
+### 5.1 Programme invariants (every package)
+
+- **I1** Goldens (`legacy-develop`, `legacy-0.14.0`, `oid4vci-1.0`) and signature vectors unchanged; new behaviour is opt-in by configuration or property (rule 1).
+- **I2** The M-01/M-11b gate samples keep exactly their declared gaps; new samples declare none unless the package says so.
+- **I3** No private key, PKCS#12, password or holder secret is ever written into a repository or onto Pages.
+- **I4** The legacy `VelocityTemplatingEngineImpl`, `utils.MDocProcessor` and `Claim169QrListener` paths are untouched.
+- **I5** Typed `@ConfigurationProperties` only; no new `@Value`, no security URL list entries; publication uses its own filter chains, like M-08 (rule 9).
+- **I6** `check-runtime-classpath.sh`: only the declared additions (`certify-biometrics`, `certify-claim169`).
+- **I7** `PkiArchitectureTest` and the BouncyCastle 1.69 linkage check hold for `certify-pki`.
+- **I8** `check-public-guard.sh` and `check-public-overlay.sh` green; every new public nginx location has a guard case.
+- **I9** Existing JWT and CWT status-list bytes are unchanged under default properties (the M-11d I4 matrix).
+- **I10** Size under about 800 changed lines, excluding vendored and recorded fixtures.
+- **I11** No configuration without `formatConfig.dataModel` changes its bytes; the product never contains the demo docType or `vct` (D-N24).
+
+### 5.2 Phase 0: now
+
+**N-00 Operations: IACA CRL renewal, M-11f, decisions** (no code; runbook text about 80 lines in `docker-compose/docker-compose-injistack/config/mdl/README.md`)
+
+- **Done 2026-12-05**, on the Mac mini:
+  - `certify-cli pki crl issue --iaca <offline iaca.p12> --next-update-days 90 --out <MDL_PKI_DIR>/iaca.crl`.
+  - The issuer picked it up on its refresh tick; the replacement moved forward (cRLNumber 2), as M-08 requires.
+  - `curl` of the live distribution point: `thisUpdate` 2026-12-05T11:32:30Z, `nextUpdate` 2027-03-05T11:32:30Z, sha256 `ead6b33e3207b4235d7682df9d06b43b747d84bda955687254cff85f3c265fbb`; `openssl crl -CAfile iaca.pem` verifies.
+- **Done 2026-12-05:** D-N1 to D-N34 recorded in the decision log.
+- **Pending:**
+  - Review, merge and deploy M-11f. Restore the mDL `status` block (M-11 runbook 7.A); `smoke.py --mdl --expect-status present` passes.
+  - The owner adds the DNS record `pki.loremipsum.co.in CNAME jainhitesh9998.github.io` (DNS-only).
+  - The runbook text for the CRL renewal in `config/mdl/README.md`.
+- Acceptance: the live CRL `nextUpdate` is more than 60 days away (met: 2027-03-05); smoke 31/31 plus the status checks; a calendar reminder 21 days before each `nextUpdate` (next: 2027-02-12; S-05 automates the warning).
+
+### 5.3 Phase 1: pins, vocabulary and gates
+
+**N-01 Spec pins and attribute tables** (docs, about 400 lines)
+
+- **Depends on:** D-N1, D-N2, D-N25, D-N29 (all decided).
+- **Files:**
+  - this document (sections 2.3, 2.6 and 2.7 finalised);
+  - `12-risks-and-decisions.md`;
+  - `20-mdl-issuer.md` (G50, G51 rows, already added with this plan);
+  - new `docs/design/schemas/claim169-1/` holding `claim169-1.cddl` and `claim169-1.schema.json` (JSON Schema 2020-12). These are written from the specification text, never generated from Java.
+- **Pins** (each quoted, with its retrieval URL, date and the sha256 of the retrieved copy):
+  - The **MOSIP Claim 169 specification**, the version that defines keys 19 to 23 (confirm the number). For each key: name, JSON name spelling, type, format (date, phone, nationality code system, address separator), mandatory flags, and the biometric code tables including the vendor sub-format range.
+  - The **IANA CWT Claims registry** entry 169 (name, change controller, reference) (confirm).
+  - **PixelPass 0.8.0 as a cross-check:** the F18 table, with each difference from the specification named (keys 19 to 23 missing; `JPEG2` versus `JPEG2000`).
+  - The **MOSIP identity schema** used as the source shape: the sandbox `IDSchemaVersion` and its field list (F20), giving a mapping table MOSIP field → Claim 169 key. MOSIP gender codes (`MLE` confirmed; `FLE`, `OTH` confirm). `residenceStatus` ↔ `legalStatus` and `IDSchemaVersion` ↔ `version` (confirm or drop).
+  - The **MOSIP biometric data specification** (face: ISO/IEC 19794-5:2011 inside CBEFF, confirm), as rationale for D-N12 only.
+  - The **Claim 169 decoder** for D-N32: package, language, licence, and whether it wraps `pixelpass-jar`.
+  - **SD-JWT VC draft revision** and its Type Metadata clauses (section 2.2), and the SD-JWT core RFC number.
+  - **JSON Schema 2020-12** and **CDDL** (section 2.8).
+  - The HAIP SD-JWT clause, ISO/IEC 18013-5 7.2.2 and 7.2.3, the ICAO 39794 transition dates, and EUDI practice for the DS EKU on non-mDL docTypes (D-N4).
+- **Observation to record (no change; legacy surface, rule 1):** Certify's documented Claim 169 examples pass `1990-01-01` unchanged (F21). Whether that matches the specification's date format.
+- **Acceptance:**
+  - Every row of 2.3.3 cites its specification clause.
+  - Every **(confirm)** in this document is resolved or turned into a named risk.
+  - The CDDL and the JSON Schema each validate one hand-written positive and one negative example per rule, using the third-party validators N-08b and N-09 pin.
+
+**N-11a Claim 169 vocabulary module and independent round trip** (about 750 lines)
+
+- **Depends on:** N-01, D-N31, D-N32.
+- **Files:**
+  - New pure module `certify-claim169` (no Spring, Web, JPA or Velocity):
+    - `Claim169Attributes`: the 2.3.3 table, with name, key, kind and code sets;
+    - `Claim169Profile` (`claim169-1`): the mandatory set and the SD policy;
+    - `Claim169Mapper`: profile attributes → CBOR map with integer keys per the pinned specification. Dates are converted to the specification's QR format; `face` becomes key 62 `[{0: bstr, 1: 0, 2: 1}]`. Includes the inverse mapping.
+  - `certify-service/runtime-classpath.txt` (a declared addition, I6).
+  - Parent `pom.xml`.
+  - CI: a `verify_claim169.py` step (or a Node step, depending on what D-N32 picks), with the decoder at an exact pin.
+- **Tests:**
+  - Mapper round trip.
+  - **The independent decoder decodes our encoded map**, and each attribute equals the input after the specification's conversions.
+  - Our decoder reads the independent library's encoding of the same record.
+  - PixelPass 0.8.0 `decodeMappedData` agrees for keys 1 to 18 and 62 (a consistency check only, not counted as independent).
+- **Negative tests:** `gender` 4; `maritalStatus` 0; a `face` with format 1 (Template); `photoFormat` 2 under the JPEG-only rule; `dateOfBirth` `1990/01/01`; `secondaryFullName` without `secondaryLanguage`; an unknown attribute name.
+- **Invariants:** I1, I4, I6.
+
+**N-02a Independent SD-JWT VC verifier (JVM gate; G50)** (about 600 lines)
+
+- **Depends on:** none (M-01 infrastructure).
+- **Files:**
+  - New test-only `certify-testkit-sdjwt`, with `IndependentSdJwtVerifier`, a facade over Multipaz `org.multipaz.sdjwt.SdJwt`/`SdJwtKb` 0.102.0. It reuses `AcceptedGaps`/`VerificationReport` from `certify-testkit-mdoc`.
+  - New `certify-conformance-sdjwt`.
+  - Sample writers in `PkiSdJwtIssuanceTest`, `IssuanceGoldenTest` (`dc+sd-jwt`) and `D13GoldenReplayTest` (`vc+sd-jwt`).
+  - Parent `pom.xml` modules.
+- **Checks** (each with stable problem codes):
+  - Compact syntax and trailing `~`; header `typ dc+sd-jwt` (draft-13 declares `typ:vcSdJwt`); `alg` in the allow-list.
+  - `x5c` present, leaf first, no self-signed certificate, signature by the leaf; chain to the supplied anchor (`x5c.anchor:noAnchorSupplied`).
+  - SAN versus `iss` (`x5c.san:issMismatch`).
+  - Every disclosure hashes into an `_sd` (no orphan, no duplicate digest); `_sd_alg` known.
+  - `vct` present; `cnf.jwk` present (`cnf:notJwk`); `iat`/`exp` sane when present.
+  - `status.status_list {idx:uint, uri:https}`.
+  - A KB-JWT round trip: the test signs a KB-JWT with the sample's holder key and Multipaz `SdJwtKb.verify` accepts it.
+  - National-ID typing is not part of N-02a: N-09 adds the JSON Schema, `vct#integrity` and the Claim 169 round trip to this verifier.
+- **Declared gaps today:** keymanager samples `x5c.anchor:noAnchorSupplied`, `x5c.san:issMismatch` (CN=www.example.com), `cnf:notJwk`. The x509-file sample `cnf:notJwk` until N-03.
+- **Negative tests:** mutated samples (a flipped signature byte, a dropped `_sd` digest, an extra disclosure, `typ vc+sd-jwt` on `/oid4vci`, a self-signed leaf, the anchor inside `x5c`) each fail on its code.
+- **Acceptance:** CI runs the gate as a merge gate; a declared code that is no longer reported fails ("remove it"); G50 is marked fixed in doc 20 once N-02b also lands.
+
+**N-02b Python SD-JWT verifier in CI** (about 450 lines)
+
+- **Depends on:** N-02a.
+- **Files:** `docs/design/tools/verify_sdjwt.py`, `test_verify_sdjwt.py`, `requirements-verify.txt` (+ OWF `sd-jwt` exact pin), `.github/workflows/rebuild-ci.yml`.
+- **What it does:**
+  - The same checks with OWF sd-jwt-python, plus pyca `cryptography` for the chain (`verify_directly_issued_by`), SANs and CRL.
+  - Problem codes held equal to Java's by a `ProblemCodeRegistryTest` extension.
+- **Negative tests:** the N-02a mutations under `target/sdjwt-mutations/` each fail on the code its `.expect` names.
+
+**N-07 ISO/IEC 19794-5 codec, template helper, mDL biometric validation; G51** (about 650 lines)
+
+- **Depends on:** D-N10, D-N11, D-N21; N-01 (7.2.3 text).
+- **Files:**
+  - New module `certify-biometrics` (pure Java, no Spring, Web, JPA or Velocity): `FaceImageRecord` (encode/decode, `Edition.ISO_19794_5_2005`), `JpegInfo` (SOF0/SOF2 width and height, SOI/EOI), `Base64s` (base64url to standard base64).
+  - `certify-template-velocity` `VelocityRenderer`: helper `_bio` with `faceRecord(b64)` (the mDL record) and `base64(b64)` (standard base64 for the national-ID SD-JWT `face[].data`, F10), registered with `putIfAbsent` like `_esc`.
+  - `certify-format-mdoc` `MdocDataModelValidator`: when an mDL carries `biometric_template_face`, it must decode as a 19794-5 record whose single image is a JPEG that passes `portraitIsAJpeg`; otherwise `mdoc_data_model_invalid`.
+  - `MdocElementTypes`: `biometric_template_signature` becomes `biometric_template_signature_sign`; `retina` is dropped (G51).
+  - `certify-service/runtime-classpath.txt`.
+- **Record values:** version `010\0`, 1 image, 0 feature points; gender, eye and hair colour 0 (unspecified); expression 0; pose 0; face image type 1 (full frontal); data type 0 (JPEG); width and height from the JPEG; colour space 1 (24-bit RGB); source type 0; device type 0; quality 0.
+- **Tests:**
+  - Round trip encoder to decoder; JMRTD `FaceInfo` (test scope, D-N21) decodes our record and returns the same JPEG and dimensions.
+  - Our decoder reads a JMRTD-encoded record.
+  - Length fields are consistent (record length equals the total bytes).
+  - `_bio.base64` turns unpadded base64url into padded standard base64 and leaves standard base64 unchanged.
+- **Negative tests** (each rejected with a named reason): wrong magic, version `030`, a truncated record, record length off by one, an image that is not a JPEG, a JPEG whose SOF disagrees with the declared width, two images, an EOI missing.
+- **Invariants:** I4, I6 (declared addition).
+
+**N-08a `claim169-1` profile in the mdoc formatter** (about 650 lines)
+
+- **Depends on:** N-11a, N-01, D-N24, D-N25, D-N29.
+- **Files:**
+  - `MdocElementTypes`: profile tables by profile id; a new `Type.CLAIM169_BIOMETRICS` (an array of maps with text keys `data` bstr, `format` uint, `subFormat` uint, `issuer` tstr optional).
+  - New `MdocDataModels` (registry: mDL by docType, as today; `claim169-1` by `formatConfig.dataModel` plus `formatConfig.namespace`).
+  - New `Claim169MdocValidator`.
+  - `MdocProcessor` (typed conversion of the new type; base64 or base64url `data` decoded to bstr).
+  - `MdocFormatter.sign` (the `countryOfIssuance` = DSC `C` check, reusing the mDL `issuing_country` rule).
+  - `MdocConstants` (`DATA_MODEL`, `NAMESPACE`).
+- **Validation** (before signing; `mdoc_data_model_invalid`):
+  - the mandatory set is present and non-empty;
+  - every element is in the profile, or in another namespace (unknown names in the profile namespace are refused);
+  - `dateOfBirth` is a full-date and not in the future;
+  - the codes are in their sets;
+  - language patterns; alpha-2 patterns;
+  - the key 19/20 and `photo`/`photoFormat` co-requirements;
+  - `face` has 1 to n entries, each format 0, sub-format 1, with a JPEG passing `portraitIsAJpeg`;
+  - `issuingAuthority` is non-empty;
+  - an `elementTypes` override that changes a profile type is refused (D6).
+- **Negative tests:** each mandatory element missing; `gender` as a string; `dateOfBirth` with a time; a PNG in `face`; a `face` that is a single map rather than an array; `countryOfIssuance` `FR` under an `IN` DSC; an unknown element `fullname` (wrong case) in the profile namespace.
+- **Invariants:**
+  - I1: no golden declares `dataModel`.
+  - I4.
+  - I11: configurations without `dataModel` produce bytes equal to `e8496df6` (test).
+
+**N-08b National-ID typing in the mdoc gate** (about 500 lines)
+
+- **Depends on:** N-08a, N-11a.
+- **Independent oracles:**
+  1. **CDDL validator** (third party) over each IssuerSignedItem `elementValue` in the `in.co.loremipsum.demo.nationalid.1` namespace, against `claim169-1.cddl`. Candidates: Python `zcbor` (Apache-2.0) or the Rust `cddl` CLI (MIT). Pick the one whose tag-1004 and nested-map support N-01's examples prove, and pin it exactly (confirm).
+  2. **Claim 169 round trip:** the decoded elements → `Claim169Mapper` → the independent decoder → values equal.
+  3. **Multipaz 0.102.0** still decodes, verifies digests and the chain, and reports the namespace as untyped. That is expected and not a gap, because typing comes from (1).
+- **Files:**
+  - `IndependentMdocVerifier`: a new check `claim169.elementTypes`. It reads a JSON type table under `certify-testkit-mdoc` resources, kept equal to the CDDL by a drift test, and never reads `MdocElementTypes`.
+  - `PROBLEM_CODES`.
+  - `verify_mdoc.py`: `--cddl claim169-1.cddl --namespace …`.
+  - `MdocIndependentVerificationTest`: a `-nid` sample signed under the x509-file dev IACA.
+- **Acceptance:**
+  - The `-nid` sample declares no gap in Multipaz, Authlete or pymdoccbor.
+  - It passes CDDL and the round trip.
+  - Each N-08a negative, re-signed as a mutation, fails on its stated code.
+
+### 5.4 Phase 2: SD-JWT issuer features
+
+**N-03 SD-JWT VC spec profile and X.509 policy** (about 600 lines)
+
+- **Depends on:** N-02a, D-N14, D-N15.
+- **Files:** `SdJwtFormatter`, a new `SdJwtIssuerCertificatePolicy` (in `certify-format-sd-jwt`), `SdJwtHolderKeys` (DID or JWK to a public JWK; `did:jwk` decode; `did:key` P-256/Ed25519 multibase, logic aligned with `MdocCoseKey`), `TrustAnchorRegistry` (`SD_JWT_ISSUER` purpose constant), `PublicKeyDescriptor`.
+- **Behaviour** (opt-in by `formatConfig`; absent keys mean today's output):
+  - `holderBinding: "cnf-jwk"` writes `cnf.jwk` without a private member.
+  - `iat` = the signing instant truncated to seconds.
+  - `validity` (ISO 8601 Duration) gives `exp` = `iat` + validity, capped at the signer's `notAfter` (the D7 pattern).
+  - `_sd_alg: "sha-256"` is written explicitly when the profile is on.
+- **Policy**, run before every SD-JWT signature once an `sd-jwt-issuer` anchor is configured: `X5C_MISSING`, `SIGNER_SELF_SIGNED`, `X5C_CARRIES_ANCHOR`, `SIGNER_NOT_YET_VALID`/`EXPIRED`, `NO_TRUSTED_CA`, `SAN_ISS_MISMATCH`, `SIGNER_REVOKED`, `CRL_STALE`; all `certificate_chain_invalid`. Without anchors: an INFO line at startup, nothing enforced.
+- **Tests:** a national-ID-shaped sample passes the N-02 gate with no gap; each rule refused by a test; the golden replay is unchanged.
+- **Negative tests:** an `iss` host differing from both SANs; a URI SAN with a trailing slash differing from `iss`; a leaf issued by another CA; a revoked serial; a CRL past the grace; `cnf-jwk` with a holder key that is not EC or OKP.
+
+**N-04a `certify-pki`: issuer CA, SD-JWT signer and status signer profiles** (about 600 lines)
+
+- **Depends on:** D-N5, D-N23. **Absorbs M-11g's `certify-pki` half** (the status-signer builder becomes a profile usable under any CA, including the IACA).
+- **Files:** a new `IssuerCaProfiles` (`CaBuilder`, `SdJwtSignerBuilder`, `StatusSignerBuilder`), a new `IssuerCaValidator` (`ICA_*`, `SJS_*`, `SLS_*` named rules), `CrlBuilder.forCa` (`forIaca` delegates), `Serials` reused.
+- **Profiles:**
+  - **CA:** self-signed; C, O, CN; basicConstraints CA pathLen 0 critical; KU keyCertSign+cRLSign critical; SKI; CRL distribution point; at most 20 years; P-256/384/521.
+  - **SD-JWT signer:** AKI = CA SKI; SKI; KU digitalSignature critical; no EKU; SAN dNSName+ and URI+ (at least one); CRL distribution point; at most 457 days; not a CA.
+  - **Status signer:** as the SD-JWT signer plus EKU `1.3.6.1.5.5.7.3.45` critical (D-M11-9).
+- **Tests:** validator positives plus one negative per rule; `openssl verify -x509_strict -crl_check` in CI; Multipaz chain validation (test scope).
+- **Invariant:** I7.
+
+**N-04b `certify-cli`: CA and signer commands** (about 700 lines)
+
+- **Depends on:** N-04a.
+- **Files:** new `CaCommand` and `SignerCommand` classes (`PkiCommand` is already 1,311 lines), registered under `pki`; `CrlState` generalised per CA; `certify-cli/README.md` (Recipe 6).
+- **Commands:**
+  - `pki ca create --profile sd-jwt-issuer -k ca.p12 --country IN --cn ... --crl-uri https://pki.loremipsum.co.in/sd-jwt-issuer/<id>.crl` (warns on a `github.io` host).
+  - `pki signer issue --ca ca.p12 --profile sd-jwt|status (--csr|--generate -k issuer.p12 --alias nid-sdjwt@2026-12) --san-dns ... --san-uri ...`.
+  - `pki crl issue --ca ca.p12 [--revoke] --next-update-days 90`.
+  - `pki check --profile sd-jwt-issuer-ca|sd-jwt-signer|status-signer`.
+  - Password handling, locks, canonical writes and "no CA key ever imported", all as M-07.
+- **Negative tests:** `--san-uri` with a fragment, `http://`, an IP literal, a `--crl-uri` missing; `signer issue` with `--ca` pointing at an IACA under `--profile sd-jwt` (refused unless `--allow-iaca`, D-N5).
+
+**N-05 SD-JWT trust anchors and publication mirror** (about 550 lines)
+
+- **Depends on:** N-03, N-04a.
+- **Files:** `trust/PkiProperties` (`certify.pki.trust-anchors.sd-jwt-issuer[]: {id, certificate, crl}`), `FileTrustAnchorRegistry` (purpose; `IssuerCaValidator` at startup; CRL refresh and forward-only rules shared with M-08), `IacaPublicationController` (generalised to `/pki/sd-jwt-issuer`, list plus `.pem`/`.der`/`.crl`, same filter chain style), `certify-nginx.conf` (a GET/HEAD-only location; `;` refused; CORS `*`), `check-public-guard.sh` cases, [14-configuration.md](./14-configuration.md).
+- **Negative tests:** a CA violating `ICA_*` refuses startup; a duplicate id; a CRL from another CA; a backward cRLNumber is ERROR and the current CRL stays; POST is 403; `;` is 400/403.
+
+**N-06 SD-JWT JWT status lists bound to the credential's signer** (about 650 lines)
+
+- **Depends on:** N-03, N-05, M-11e; D-N7.
+- **Files:** `TokenStatusListProperties` (`sd-jwt.signer: key-ref|credential-signer`, default `key-ref`), `TokenStatusListProvider` (an SD-JWT branch like the M-11e CWT branch), `TokenStatusListService` (`allocateJwt(purpose, signing)`; lists partitioned by signer certificate, re-signed by that signer with its `x5c`; storage as D-M11-4, no migration), `StatusListSignerPolicy` (the `sd-jwt-issuer` purpose), `StatusListPostgresTest`, gate sidecar `.statuslist.jwt` checked by the N-02 verifier (signature, `typ statuslist+jwt`, `sub` = uri, `exp`, bit, `x5c` equal to the credential's).
+- **Negative tests:** a list signed by another signer is refused by the gate; a revoked signer quarantines the list (the M-11d batch semantics); the default mode's bytes are equal to `e8496df6` (I9).
+
+### 5.5 Phase 2/3: national-ID profile, faces and deployment
+
+**N-09 National-ID SD-JWT data model and Type Metadata** (about 600 lines)
+
+- **Depends on:** N-02a, N-07 (`$_bio.base64`), N-11a, N-01, D-N26, D-N34.
+- **Files:**
+  - `certify-format-sd-jwt`:
+    - new `SdJwtDataModels` (by `formatConfig.dataModel`);
+    - new `Claim169SdJwtValidator`, which refuses with `sd_jwt_data_model_invalid` before signing;
+    - `SdJwtFormatter`: optional `formatConfig.typeMetadata` (inlined like `template.content`). From it the formatter writes `vct#integrity` as a plain claim (SRI `sha256-<b64>`) and checks that its `vct` equals the configured `vct`.
+  - The v2 preview surfaces the validator's result.
+  - Product schemas: `docs/design/schemas/claim169-1/` (from N-01).
+  - Deployment Type Metadata: `docker-compose/docker-compose-injistack/config/nid/vct/demo-national-id-v1.json` and `…-v1.schema.json`, the latter equal to the product schema plus envelope claims.
+- **Rules:**
+  - The same value rules as N-08a, applied to JSON types.
+  - `face[*].data` is standard base64 decoding to a JPEG that passes the portrait rules.
+  - **The SD policy is checked when the configuration is registered:**
+    - every "always" attribute present must be an `sdClaim` path;
+    - no "never" attribute may be one (`iss`, `vct`, `cnf`, `status`, `iat`, `exp`, `language`, `secondaryLanguage`, `version`, `countryOfIssuance`, `issuingAuthority`);
+    - a mismatch refuses the configuration with a named problem.
+- **Gate additions** (in N-02a's `IndependentSdJwtVerifier` and N-02b):
+  - The processed payload (all disclosures applied) is validated against the JSON Schema by **networknt `json-schema-validator`** (JVM, test scope) and **`jsonschema`** (Python), both at exact pins.
+  - The Claim 169 round trip (N-11a) runs on the payload.
+  - `vct#integrity` equals the sha256 of the Type Metadata file.
+- **Negative tests:** base64url in `face[].data`; a PNG; `gender` `"2"` (a string); `dateOfBirth` `1990/01/01`; `fullName` configured as plain; `countryOfIssuance` configured as SD; a Type Metadata whose `vct` differs.
+- **Invariants:** I1, I11.
+
+**N-10a Synthetic faces and the mDL biometric template** (about 450 lines)
+
+- **Depends on:** N-07; D-N13.
+- **Files:** `docs/design/tools/generate_synthetic_faces.java` (replaces `generate_mdl_portraits.java`: 240x320 baseline JFIF, ICAO-like proportions, deterministic seed, "SPECIMEN" corner mark, target at most 12 KB), `config/mdl/portrait-{1,2,3}.jpg` (regenerated), `holders.json` (`portrait_capture_date`), `mdl.vm` (`portrait_capture_date`; `biometric_template_face` = `$_bio.faceRecord($portrait)`), `mdl-configuration.json` (claims and display), `smoke_mdl.py` (decodes the template with an independent Python 19794-5 reader written from the standard, not from the Java encoder).
+- **Acceptance:** a fresh mDL passes the M-01 gate with no new gap; the Paradym and Talao imports are re-tested (size growth, R10).
+
+**N-10b National-ID compose profile and smoke** (about 780 lines, mostly configuration)
+
+- **Depends on:** N-03, N-05, N-08a, N-09, N-04b, M-11f deployed, and the ceremony below.
+- **Files under `docker-compose/docker-compose-injistack/config/nid/`:**
+  - `holders.json`: 3 fictional holders in **MOSIP identity shape** (D-N28):
+    - `UIN` `TEST-NID-000N`;
+    - `fullName` as `[{language: eng, value}]`, plus `kan` for one holder;
+    - `firstName`, `lastName`;
+    - `dateOfBirth` `YYYY/MM/DD`;
+    - `gender` `MLE`/`FLE`;
+    - `addressLine1` to `3`, `city`, `province`, `region`, `postalCode`;
+    - `phone`, `email`;
+    - `encodedPhoto` `face-N.jpg` (a binary field, D10; synthetic faces from N-10a's generator with new seeds).
+  - `nid-mdoc.vm` and `nid-sdjwt.vm`. They map MOSIP to Claim 169: pick the primary and secondary language, replace `/` with `-`, turn the gender code into an integer through a Velocity map, join the address with `\n`, build `face = [{data, format: 0, subFormat: 1}]` (`$_bio.base64` for SD-JWT), and write every string through `$_esc.java`, as `mdl.vm` does.
+  - `nid-mdoc-configuration.json`:
+    - id `in.co.loremipsum.demo.nationalid.1`, `mso_mdoc`;
+    - `dataModel: claim169-1`, `namespace`;
+    - `cose_key` binding, ES256/EdDSA proofs;
+    - signing `x509-file` alias `nid-dsc`, `without-anchor`;
+    - `TokenStatusList`.
+  - `nid-sdjwt-configuration.json`:
+    - id `in.co.loremipsum.demo.nationalid.1.dc_sd_jwt`, `vct` = D-N26;
+    - `dataModel: claim169-1`, `typeMetadata`, `sdClaim` per the SD column;
+    - `holderBinding: cnf-jwk`, `jwk` binding, `x5c: without-anchor`, `validity` P30D;
+    - signing alias `nid-sdjwt`;
+    - `TokenStatusList`.
+  - `vct/` (from N-09).
+- **Other files:**
+  - `seed.sh` (both configurations).
+  - `certify-mdl.properties` and `certify-mdl-operator.properties`: aliases `nid-dsc` and `nid-sdjwt`, the `sd-jwt-issuer` anchor, `key-ref=x509-file:nid-sdjwt` (D-N7), data source `niddemo` with `binary-fields: encodedPhoto`.
+  - `docker-compose.mdl.yaml` (mounts).
+  - `config/mdl/README.md` (the ceremony runbook).
+  - `docs/design/tools/smoke_nid.py`.
+  - [VALIDATE.md](./VALIDATE.md) 6g.
+- **Operator ceremony** (offline, Mac mini):
+  1. `pki dsc issue --iaca ... --generate -k issuer.p12 --alias nid-dsc@2026-12`.
+  2. `pki ca create --profile sd-jwt-issuer`.
+  3. `pki signer issue --profile sd-jwt --generate -k issuer.p12 --alias nid-sdjwt@2026-12 --san-dns credentials.loremipsum.co.in --san-uri https://credentials.loremipsum.co.in/v1/certify/oid4vci`.
+  4. `pki crl issue --ca …`.
+  5. Copy the public CA and CRL to the samples tree.
+- **`smoke_nid.py`:**
+  - **mdoc:** pymdoccbor plus the chain to the IACA; CDDL validation; the Claim 169 round trip; `face` decoded by Pillow; the CWT status list (M-11f checks).
+  - **SD-JWT:** sd-jwt-python signature, chain to the SD-JWT CA and SANs, disclosures; `jsonschema`; the Type Metadata fetched **from Pages**, with `vct#integrity` equal; a KB-JWT round trip; the JWT status list under the same CA.
+  - **Across encodings:** for each holder, the mdoc and SD-JWT attribute values are equal after normalising bstr to base64 and tag 1004 to a string.
+- **Acceptance:**
+  - Both credentials are redeemed through the offer page.
+  - Paradym and Talao: best effort for custom docTypes and `vct`s, results recorded (R17).
+  - Smoke is green against the public host.
+  - `check-public-*` green.
+
+### 5.6 Phase 4: optional
+
+**N-11b Claim 169 QR under our PKI** (about 600 lines; D-N16 (b), D-N20 (a), D-N33)
+
+- **Depends on:** N-11a, N-07, N-10b.
+- **Files:**
+  - `certify-cli` `Claim169Command`. It reads data from the `niddemo` source by subject, maps it with `Claim169Mapper` (N-11a), not PixelPass's label mapper, and downscales the face to a 48x64 JPEG of at most 900 bytes (`certify-biometrics`).
+  - Signing: CWT through `certify-signing` `CwtEnvelope` with `x509-file:nid-sdjwt` or a dedicated signer. Tag 61 around tag 18; `iss` `https://pki.loremipsum.co.in/nid`, `iat`/`nbf`/`exp`; `kid` = SHA-256 certificate thumbprint; no `x5chain`. Then zlib and Base45. It emits text and a PNG.
+  - It also emits the public `jwks.json` for Pages.
+  - README Recipe 7.
+- **Tests:**
+  - The independent decoder (D-N32) and MOSIP `vc-verifier` 1.9.0 `CwtVerifier` (test scope, using a local JWKS fixture) both verify the QR.
+  - Size is at most 2,000 Base45 characters.
+- **Negative tests:** an oversize face is refused; an unknown subject; a non-x509 key; a missing `iss`.
+
+**N-12 Live interop runbook** (docs, about 250 lines)
+
+- Runbook and wallet matrix in this document:
+  - Paradym and Talao redeem both national-ID credentials (best effort for a custom docType and `vct`, R17).
+  - The EUDI verifier with `issuer_chain` set to our IACA (mdoc) or SD-JWT CA verifies a presentation from Paradym.
+  - After P5-03e, the demo wallet presents the mDL.
+  - A self-hosted Inji Verify trial (D-N16 (d)), including the Claim 169 QR after N-11b.
+
+### 5.7 Samples repository (`jainhitesh9998/vc-trust-samples`)
+
+**S-01 Bootstrap and leak guard** (about 400 lines)
+
+- **Depends on:** D-N18; the owner's DNS record (Status block).
+- **Contents:**
+  - `README` (TEST ONLY, what is published, what never is), `LICENSE`, Pages from `main`, `CNAME` `pki.loremipsum.co.in`.
+  - `tools/leakscan.py`:
+    - **Allow-list of paths and extensions** (`.pem` must parse as CERTIFICATE only, `.crl`, `.der` must parse as a certificate or CRL, `.json`, `.cddl`, `.jpg`, `.fac`, `.mdoc`, `.sdjwt`, `.cwt`, `.jwt`, `.png`, `.html`, `.js`, `.css`).
+    - Deny regexes: `PRIVATE KEY`, `ENCRYPTED`, `"d"\s*:`, `"p"\s*:`, `"q"\s*:`, `PASSWORD`, `CERTIFY_.*PASSWORD`.
+    - **PKCS#12 and PKCS#8 DER magic** (an ASN.1 SEQUENCE with version 3 at the head; a DER PrivateKeyInfo).
+    - Any path under `~/.certify-mdl`, `~/.vc-trust-samples/holders` or a `*.p12`/`*.pfx`/`*.jks`/`*.key` name.
+    - Run on the staged tree and on `git diff --cached`; abort non-zero on any match.
+  - A pre-commit hook; a GitHub Action running `leakscan.py` plus a pinned `gitleaks` on every push and PR.
+- **Acceptance:** test fixtures (a planted PEM key, a planted `.p12` renamed `.der`, a JWK with `d`) all abort; `curl -I` records the Pages content types for `.crl`, `.der`, `.pem`, `.jwt`, `.json` and `.cddl` (F16, D-N26).
+
+**S-02 Publish** (about 750 lines)
+
+- **Depends on:** S-01. The mDL part can ship now; the national-ID part waits for N-10b.
+- `tools/fetch_credentials.py` acts as a wallet client:
+  - offer (`/pre-authorized-data`, subjects `mdl-demo-1`… and `nid-demo-1`…, both national-ID configuration ids), token, nonce, proof JWT, credential;
+  - P-256 holder keys created under `~/.vc-trust-samples/holders/` (0600, never in the repo); only the public JWK is written.
+- `tools/publish.py`:
+  - Mirrors the trust material, comparing the sha256 of each issuer download with the local public offline copy (abort on mismatch).
+  - Publishes `vct/demo-national-id/v1.json`, `v1.schema.json` and `v1.cddl` **byte-identical** to the issuer repository (sha256 abort on mismatch). Adds `.nojekyll` if D-N26 needs a `.well-known/vct` copy.
+  - Writes `trust-list.json` (`purpose, id, subject, sha256(DER), notBefore, notAfter, url, crl{url, sha256, nextUpdate}`), plus the `vct` and its integrity value.
+  - Decodes credentials to JSON (CBOR diagnostic and JSON for mdoc; header, payload and disclosures for SD-JWT).
+  - Builds an SD-JWT presentation disclosing `fullName` and `dateOfBirth`, plus the plain claims (`countryOfIssuance`, `issuingAuthority`, `language`) and a KB-JWT with `aud` = the Pages verifier URL and a published nonce, labelled "sample, replayable by design".
+  - Writes `face-N.jpg` (national ID) next to `face-N.fac` and the decoded 19794-5 header JSON (mDL only), status snapshots under `status/snapshots/<date>/` with their `exp`, the **unsigned Claim 169 mapping JSON** of each national-ID sample (N-11a output, for display), and reference QR PNGs (section 6).
+  - After N-11b: `nid/.well-known/jwks.json` and the reference Claim 169 QR PNGs.
+  - Then runs `leakscan.py`, then `git commit` (push only after the owner confirms).
+
+**S-03a Harness, Python** (about 700 lines) and **S-03b Harness, Node, plus the results table** (about 650 lines)
+
+- **Depends on:** S-02.
+- The matrix in section 7. Every library at an exact pin (lockfiles).
+- `results/latest.json` (artifact, library@version, check, PASS/FAIL/SKIP, detail) is rendered into `index.html`; a SKIP never counts as a PASS.
+- **Revocation test**, operator-run on the Mac mini because `/credentials/status` is local-only (D12):
+  - Issue a throwaway mDL and a throwaway national-ID SD-JWT, revoke both through the admin API, wait for the batch job.
+  - Every status library must report INVALID on both, and the published samples must stay VALID.
+  - The throwaway credentials are never published.
+
+**S-04 Static verifier page with QR scan** (about 800 lines, excluding the vendored bundle)
+
+- **Depends on:** S-02, D-N16, D-N17.
+- `verify/index.html` plus an esbuild bundle (vendored, SHA-256 pinned in a manifest, no CDN, strict CSP: `connect-src 'self' https://credentials.loremipsum.co.in`).
+- **Libraries:** `@owf/mdoc`, `@sd-jwt/sd-jwt-vc` + `@sd-jwt/jwt-status-list`, `@owf/token-status-list`, `@peculiar/x509` + `pkijs` (chain and CRL), `pako`, `barcode-detector` (D-N17), and `ajv` + `ajv-formats` (in the vendored bundle manifest).
+- **Inputs:** camera scan, paste, or file upload.
+- **Trust:** `trust-list.json` from the same origin. Live status and the IACA CRL come from the issuer (CORS confirmed, F15); the SD-JWT CA CRL comes from Pages.
+- **SD-JWT:**
+  - Fetch the Type Metadata from the `vct` URL (same origin; the CSP is unchanged).
+  - Verify `vct#integrity` with WebCrypto SHA-256.
+  - Validate the processed payload with `ajv` against the schema.
+  - Label claims from the Type Metadata `claims[].display`.
+- **National-ID mdoc:**
+  - Validate a JSON projection (bstr → base64, tag 1004 → date string) with the same `ajv` and a projection schema.
+  - Check the CBOR tags explicitly in page code.
+  - Labelled "projection check; the gate's CDDL check is authoritative".
+- **Face:** check format 0 and sub-format 1, decode with `createImageBitmap`, display it.
+- It shows each check with the library that made it.
+
+**S-05 Freshness workflow** (about 250 lines)
+
+- **Depends on:** S-03.
+- A weekly scheduled Action:
+  - Re-runs the harness against live status lists and CRLs.
+  - Fails, and opens an issue, when any CRL is within 21 days of `nextUpdate` (the IACA CRL: 2027-02-12) or the trust list's sha256 no longer matches the issuer.
+  - Checks the sha256 of the published Type Metadata, JSON Schema and CDDL against the issuer repository (R16).
+  - Commits status snapshots and results (D-N19).
+
+**S-06 Claim 169 in the verifier** (about 400 lines; after N-11b)
+
+- The page detects a Base45 payload: inflate, tag 61 and COSE_Sign1, claim 169; the key resolved from `iss` at `nid/.well-known/jwks.json` (D-N33) and matched against `trust-list.json`; face shown.
+- Cross-checked by the Claim 169 decoder of D-N32.
+
+### 5.8 Order
+
+```
+Phase 0  N-00 (CRL done 2026-12-05; decisions recorded; M-11f merge+deploy; DNS)   P5-03b/c reviews continue
+Phase 1  N-01 -> N-11a -> N-08a -> N-08b | N-02a -> N-02b | N-07 | S-01 -> S-02(mDL) -> S-03a/b(mDL) -> S-04(mDL)
+Phase 2  N-03 (after N-02a) | N-04a -> N-04b | N-09 (after N-02a, N-07, N-11a) | N-10a (after N-07) -> redeploy mDL
+Phase 3  N-05 -> N-06 ; ceremony (nid-dsc, SD-JWT CA, nid-sdjwt) ; N-10b -> deploy national ID
+         S-02/S-03/S-04 (national ID) -> S-05
+Phase 4  N-11b -> S-06 ; N-12 ; DC API experiment (section 6)
+```
+
+Notes on parallel work:
+
+- None of these packages touches `static/offer/**`, so P5-03d-i proceeds in parallel.
+- N-04a supersedes the `certify-pki` half of M-11g, which should not be built separately.
+- A follow-on (not in this programme): P5-03's wallet accepting the national-ID mdoc, which reuses its mdoc reader unchanged.
+
+## 6. QR flow design and size analysis
+
+### 6.1 Sizes
+
+**Capacities** (ISO/IEC 18004): version 40 byte mode holds 2,953 bytes at L and 2,331 at M. Phones read off a screen reliably only up to about version 25 (about 1 KB at M).
+
+| Payload | Estimate | Fits in one QR? |
+| --- | --- | --- |
+| mDL IssuerSigned with a 240x320 JPEG portrait (about 8-12 KB), the same JPEG again in the 19794-5 template (+46 B header), MSO with about 16 digests (about 1 KB), DSC (about 600 B) | about 18-26 KB (today, 160x200 and no template: about 4-5 KB) | no |
+| National-ID mdoc with face | about 10-14 KB | no |
+| National-ID SD-JWT (issuer JWS with an `x5c` leaf about 1 KB base64 + payload about 1.2 KB) without the face, all disclosures | about 3.5-4 KB | no |
+| The smallest SD-JWT presentation (3 disclosures + KB-JWT about 400 chars) | about 3.0-3.3 KB | no, not even at L. `x5c` is inside the signed header and cannot be dropped |
+| Face disclosure alone (base64 twice, about 1.78 x image) | about 15-20 KB | no |
+| Reference URL `https://pki.loremipsum.co.in/verify/#v1;c=nid-sdjwt-1;s=<22-char b64url sha256 prefix>` | about 90 chars | yes, version 5-6 at M |
+| Claim 169 CWT (about 300 B demographics, about 900 B 48x64 JPEG face, about 120 B COSE and `kid`, about 35 B `iss`), zlib (JPEG incompressible), Base45 x1.5 | about 1.9-2.1 K alphanumeric | yes, about version 28-32 at M: fine from print, marginal from a screen. Adding `x5chain` (+about 900 chars) pushes it to version 38-40, hence `kid` only |
+
+### 6.2 Flows
+
+**Default (works end to end now with static hosting): reference QR plus Pages verifier (S-04).**
+
+1. The QR carries the reference URL. The fragment is never sent to a server.
+2. The page fetches the artifact from Pages and checks that its sha256 matches the QR. This binds the printed QR to exact bytes.
+3. It verifies in the browser with third-party libraries: issuer signature, digests or disclosures, chain to `trust-list.json`, CRL, live status from the issuer, validity, the Type Metadata, `vct#integrity` and JSON Schema for the SD-JWT, the face, and the 19794-5 decode for the mDL.
+4. A holder's own credential can be pasted or uploaded instead.
+
+It proves issuer authenticity, integrity and current status. **It does not prove possession**: there is no device or KB signature over a fresh challenge. The published KB-JWT sample shows how key binding verifies, not that the presenter holds the key.
+
+**Claim 169 (phase 4, N-11b/S-06).** The holder shows a self-contained signed identity QR. The Pages page, or a self-hosted Inji Verify, scans it and verifies it against the JWKS that `iss` names (`https://pki.loremipsum.co.in/nid/.well-known/jwks.json`, D-N33), whose key chains to the SD-JWT CA in `trust-list.json`. This is MOSIP's native answer to "scan the credential's QR". The QR discloses everything it carries, so it holds a minimal attribute set and a thumbnail, not the full national ID.
+
+**OpenID4VP (presentation with holder binding)** needs a verifier with a backend:
+
+- **A static page cannot receive `direct_post`.** `fragment` response mode only works same-device: it lands on the phone, not on the page showing the QR.
+- **P5-03f's relay is a wallet-side relay**, not a verifier backend, and putting a verifier `response_uri` into Certify is outside an issuer's scope.
+- **What works:**
+  - The EUDI hosted verifier with `issuer_chain` set to our IACA or SD-JWT CA. Wallet: Paradym today (not verified in this repository; N-12 records it); the demo wallet after P5-03e.
+  - Self-hosted Inji Verify with its service (D-N16 (d), unverified for mdoc and SD-JWT).
+- **The W3C DC API is the one way a static page can be an OpenID4VP verifier.**
+  - The page calls `navigator.credentials.get({digital: …})` with `openid4vp-v1-unsigned` and `response_mode: dc_api`, and receives the response in JavaScript.
+  - Desktop Chrome shows its own cross-device QR to the phone.
+  - It needs an Android wallet that registers our credentials with Credential Manager (Multipaz Wallet or CMWallet, unverified), and the page must verify the B.2.6.2 DC API handover.
+  - Deferred as an experiment (D-N16 (c)). P5-03's non-goal (a page cannot *be* a DC API wallet) does not apply to a page *calling* it as a verifier.
+
+**What works end to end today (2026-12-05).**
+
+| Flow | Works |
+| --- | --- |
+| Wallet (Paradym, Talao) redeems the mDL | yes (without status until M-11f deploys) |
+| Offline verification of an issued mDL with Multipaz, Authlete and pymdoccbor against the IACA | yes (CI and `smoke.py --mdl`) |
+| A third-party SD-JWT verification gate | no (G50, N-02a/N-02b) |
+| A national-ID credential in either encoding | no (N-08a, N-09, N-10b) |
+| Type Metadata and schemas published on Pages | no (N-01, N-09, S-02) |
+| A static page verifying a published mDL from a reference QR | not built (S-04); no blocker |
+| Demo wallet presents to the EUDI, Multipaz or Paradym verifiers | no (P5-03d/e not started) |
+| Claim 169 under our PKI | no (keymanager `kid` only on the legacy template path, F13) |
+
+## 7. Verification matrix
+
+**Artifacts:**
+
+| Id | Artifact |
+| --- | --- |
+| A1 | mDL IssuerSigned |
+| A2 | National-ID mdoc IssuerSigned (`in.co.loremipsum.demo.nationalid.1`) |
+| A3 | National-ID SD-JWT VC as issued |
+| A4 | National-ID SD-JWT presentation with KB-JWT |
+| A5 | mDoc CWT status lists |
+| A6 | SD-JWT JWT status list |
+| A7 | Certificates and CRLs |
+| A8 | ISO/IEC 19794-5:2005 face record (**mDL only**) |
+| A9 | Claim 169: (a) unsigned mapping of A2/A3 (N-11a, gate); (b) signed QR (N-11b, optional) |
+| A10 | Type Metadata, JSON Schema and CDDL as published |
+
+Where each runs: **G** = issuer merge gate (CI); **H** = samples harness; **P** = Pages verifier page.
+
+| Library (exact pin at implementation) | A1 | A2 | A3 | A4 | A5 | A6 | A7 | A8 | A9 | A10 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Multipaz 0.102.0 (JVM) | G: MSO parse, digests, deviceKey, validity, chain to IACA, `DrivingLicense` types | G: same; **no typing** (no Multipaz type for this docType) | G: `SdJwt.verify`; no typing | G: `SdJwtKb.verify` round trip | G: `CompressedStatusList.fromCwt`, bit, x5chain equal (M-11b) | - | G: chain | - | - | - |
+| Authlete `cbor` (JVM, test scope) | G: COSE_Sign1 | G | - | - | G | - | - | - | - | - |
+| pymdoccbor 1.4.0 + pycose | G, H: signature, digests, chain | G, H | - | - | G: `verify_status_list.py` (M-11f) | - | - | - | - | - |
+| `@owf/mdoc` + `@owf/token-status-list` (Paradym's versions) | G (M-11f probe), H, P: `verifyIssuerSigned`, status | G, H, P | - | - | G, H, P | H, P | - | - | - | - |
+| `@auth0/mdl` | H: IssuerSigned via its DeviceResponse API **(confirm the IssuerSigned-only entry point)** | H | - | - | - | - | - | - | - | - |
+| CDDL validator (`zcbor` or `cddl`, N-08b) | - | **G, H**: element values against `claim169-1.cddl` | - | - | - | - | - | - | - | G: the CDDL parses; positive and negative examples |
+| OWF `sd-jwt` (Python) | - | - | G (N-02b), H: JWS by the `x5c` leaf, disclosures, `vct`, `cnf.jwk` | H: KB-JWT `typ`, `aud`, `nonce`, `iat`, `sd_hash` | - | - | - | - | - | - |
+| `@sd-jwt/sd-jwt-vc` + `@sd-jwt/jwt-status-list` | - | - | H, P | H, P | - | H, P: signature, `sub` = uri, `exp`, bit | - | - | - | - |
+| networknt `json-schema-validator` (JVM, test scope) | - | - | **G** | - | - | - | - | - | - | G: the schema compiles |
+| Python `jsonschema` | - | - | **G** (N-02b), H | H | - | - | - | - | - | H |
+| `ajv` + `ajv-formats` | - | P (projection) | **H, P** | H, P | - | - | - | - | - | H, P: Type Metadata shape, `vct#integrity` |
+| Claim 169 decoder (D-N32) | - | **G** (round trip) | **G** (round trip) | - | - | - | - | - | G, H, P | - |
+| PixelPass 0.8.0 (MOSIP; in the issuer runtime) | - | - | - | - | - | - | - | - | G: consistency for keys 1 to 18 and 62 only, **not counted as independent** | - |
+| MOSIP `vc-verifier` 1.9.0 / Inji Verify (MOSIP family, R14) | - | - | - | - | - | - | - | - | (b): G (N-11b test scope), H | - |
+| pyca `cryptography` 50 | - | - | G, H: SAN dNSName and URI versus `iss`, chain to the CA | - | - | G, H: list `x5c` chains to the same CA | G, H: profiles, AKI/SKI, CRL signature, `nextUpdate`, serial not revoked | - | - | - |
+| OpenSSL 3 | G: DSC `-x509_strict -crl_check` | G | G: signer chain | - | G: list leaf | G | G, H: every certificate and CRL | - | - | - |
+| `@peculiar/x509` + `pkijs` | P | P | P | P | P | P | P | - | - | - |
+| Pillow (JPEG decode) / browser decode | - | G (smoke), H / P: `face[].data` | G (smoke), H / P: `face[].data` | - | - | - | - | - | H: QR thumbnail | - |
+| JMRTD (JVM, test scope, D-N21) | - | - | - | - | - | - | - | G: `FaceInfo` decode, image equal, dimensions | - | - |
+| Python 19794-5 reader (ours, from the standard) | - | - | - | - | - | - | - | G (smoke), H: header fields, record length | - | - |
+| Cross-encoding equality (harness, ours) | - | H: A2 = A3 per holder | H | - | - | - | - | - | - | - |
+
+**Checks common to every credential:**
+
+- validity window at the check time;
+- docType or `vct` as configured;
+- no anchor in `x5c`/`x5chain`;
+- serial positive and at most 20 octets;
+- a TEST ONLY marker in `issuing_authority` (mDL) or `issuingAuthority` (national ID);
+- the status entry's index lies inside the list (TSL §8.3 step 6);
+- `countryOfIssuance` equals the DSC subject `C` (national-ID mdoc);
+- `vct#integrity` matches the published Type Metadata (national-ID SD-JWT).
+
+The revocation test is in S-03.
+
+## 8. Risks
+
+| # | Risk | Mitigation |
+| --- | --- | --- |
+| R1 | The IACA CRL lapses and mDL signing fails closed about 24 h after `nextUpdate` (`CRL_STALE`). **Closed for now:** renewed 2026-12-05, cRLNumber 2, `nextUpdate` 2027-03-05 | 90-day re-issue cadence; reminder 2027-02-12; S-05 alarm at 21 days |
+| R2 | Claim 169 names, codes or formats drift between specification versions and libraries (PixelPass already lags at keys 19 to 23) | N-01 pins the version and sha256; profile id `claim169-1` is versioned; a specification change means `claim169-2` plus a new docType and `vct`, never an in-place edit |
+| R3 | SD-JWT VC draft churn on `iss`/`x5c` rules | both SAN forms in the certificate; the policy accepts either |
+| R4 | The demo national ID is mistaken for a real Indian ID, or for something MOSIP issued | TEST ONLY in `issuingAuthority`, display name and Type Metadata; `TEST-NID-` ids that cannot be valid UINs or Aadhaar numbers; fictional holders and synthetic faces; Pages banner; no MOSIP or government names in issuer strings |
+| R5 | Published KB-JWT presentations are replayable | labelled samples; `aud` is the Pages verifier only; the nonce is published |
+| R6 | Private-key leak through publication | allow-list plus deny patterns plus DER magic plus gitleaks in CI; no key-opening code in the samples repo; holder keys outside every repo |
+| R7 | Pages caching (`max-age=600`) and DNS for the CRL distribution point | CRLs re-issued 30 days before `nextUpdate`; the custom domain keeps the URL stable |
+| R8 | Pages status snapshots mistaken for live status | snapshot pages show `exp` and "not authoritative"; the page always checks live |
+| R9 | The Mac mini down means status unverifiable | inherent to D-N8; Cloudflare tunnel health; documented |
+| R10 | mDL size growth (template doubles the image) breaks a wallet | JPEG target of at most 12 KB; Paradym and Talao re-tested in N-10a before redeploy |
+| R11 | Strict profile typing refuses a deployment's existing credentials | opt-in `dataModel` (D-N24); no existing configuration declares it; bytes unchanged without it (I11) |
+| R12 | JMRTD LGPL | test scope, test-only module, never shipped (D-N21) |
+| R13 | `PkiCommand` and `certify-pki` keep growing | new command classes; validators per profile family |
+| R14 | Inji Verify embeds the same MOSIP verification library family the issuer embeds (F17) | counted as a third-party tool, not as independent of the issuer's runtime |
+| R15 | Signer rotation for SD-JWT while `key-ref` is global | N-06 before a second SD-JWT signer or configuration exists |
+| R16 | Pages is down or the Type Metadata is edited in place, so wallets cannot render, or `vct#integrity` mismatches | verification never depends on Type Metadata; files are immutable once published (D-N34); S-05 checks the sha256 weekly |
+| R17 | Wallets (Paradym, Talao) do not accept or render a custom docType or `vct` | recorded in N-10b and N-12 as best effort (confirm); the offer page and the samples harness are the acceptance path |
+| R18 | We wrote both the schemas and the code, so a misread of the specification passes every typing gate | schemas written from the specification text in N-01 and reviewed separately from the Java tables; the Claim 169 round trip with a MOSIP decoder (N-11a) is the semantic cross-check; drift tests tie the three tables together |
+| R19 | Ambiguities in the Claim 169 specification (date format, address separator, alpha-2 or alpha-3, legal-status meaning) | each one is a (confirm) in N-01, resolved before N-08a; anything unresolved is left out of the demo data |
+| R20 | No independent Claim 169 decoder exists outside the PixelPass family | D-N32 fallback: our own reader written from the specification, labelled not third-party; Inji Verify interop (N-12) as external evidence |
+
+## 9. Corrections to the proposed defaults
+
+1. **"credential_issuer is that origin."** It is `https://credentials.loremipsum.co.in/v1/certify/oid4vci` (F1). `iss` and the URI SAN must use it.
+2. **"iss a URL whose host matches a DNS SAN."** Incomplete. Earlier SD-JWT VC drafts require a URI SAN equal to an `https` `iss`. Put both in the certificate.
+3. **"Status list JWT hosted on Pages."** Wrong for a revocable credential. Pages cannot send `application/statuslist+jwt` (TSL §8.2 MUST, F16), cannot update a bit without the signer key, and a snapshot's `exp` expires it. Keep it on the issuer, snapshot on Pages.
+4. **"CRL distribution point on Pages"** is acceptable only under a custom domain. A `github.io/<repo>` URL is baked into a 10-year CA. Never move the live IACA's distribution point (D-N9).
+5. **"biometric_template_face format as per ISO/IEC 19794-5".** Plausible, but the repository records only "7.2.3". Read the text before encoding (N-01). Also, the code's table has two wrong identifiers (G51).
+6. **"Image Information: token/full frontal."** Choose full frontal unless the generator guarantees token geometry.
+7. **"Libraries the issuer does not use."** pymdoccbor and Multipaz are already the issuer repo's own gate (independent of the runtime, fine). Authlete `sd-jwt` is the issuer's builder and must never be an SD-JWT oracle. Inji Verify's library is embedded in the issuer.
+8. **"National-ID face as a data URL."** The national-ID face `data` is **standard base64** in JSON (`contentEncoding: base64`), not a data URL. The data source delivers base64url (D10), so the N-07 helper is required. The mdoc takes base64 or base64url and stores a bstr.
+9. **QR libraries.** jsQR, html5-qrcode and zxing-js are unmaintained. Use native `BarcodeDetector` with the zxing-wasm polyfill.
+10. **"National-ID biometric as a 19794-5 record in an extension namespace."** Not by default (D-N12). Claim 169 has no code for one (F18); the JPEG sits in the `face` slot the vocabulary defines. The 19794-5 record belongs where ISO/IEC 18013-5 Table 5 defines it, in the mDL.
+11. **"CRLs about 90-day nextUpdate."** Right. The live IACA CRL was first issued for 30 days; it was renewed for 90 days on 2026-12-05.
+12. **"Portrait 240x320."** Fine, but the live mDL portraits are 160x200: regenerating them is a demo-data change (D-N13).
+13. **"MOSIP national ID dates as MOSIP stores them."** MOSIP data uses `YYYY/MM/DD` (F20). Credentials use ISO full-date (tag 1004). Only the Claim 169 QR uses the specification's own date format.
+14. **"Use MOSIP's CBEFF tooling to check the face."** It is on the issuer's runtime classpath (`kernel-biometrics-api`, F23), so it is not an independent verifier.
+15. **"Use PixelPass to map the national ID to Claim 169."** PixelPass 0.8.0 lacks keys 19 to 23 and is embedded in the issuer. N-11a's mapper is the product path; PixelPass is a consistency check only.
+16. **"Claim 169 QR verified by `kid` alone."** Inji Verify's `vc-verifier` 1.9.0 requires `iss` and `<iss>/.well-known/jwks.json` (F22), hence D-N33.
+
+## 10. Non-goals
+
+- In-person ISO/IEC 18013-5 retrieval (BLE/NFC device engagement), and a web page as a DC API wallet (P5-03).
+- A signed VICAL (D15, later); ETSI trusted lists or LoTE; OpenID Federation.
+- Face matching, liveness, quality scoring, or any real person's image.
+- A national ID usable for any real identity purpose; any claim to be issued by MOSIP, UIDAI or any government; qualified certificates.
+- `/.well-known/jwt-vc-issuer` metadata (deferred; `x5c` covers key validation).
+- The national ID on the legacy `POST /issuance/credential` path (G35-style: the `niddemo` data source is not reachable there; the offers target `/oid4vci`).
+- Changing the legacy Claim 169 QR path (`Claim169QrListener`, keymanager `kid`; rule 1).
+- Uploading any credential to a hosted online verifier other than the OpenID4VP flows of N-12.
+
+## 11. Not possible, or deferred
+
+- **Not possible:**
+  - A static Pages verifier receiving an OpenID4VP `direct_post`.
+  - A full mDL, national-ID mdoc or national-ID SD-JWT (even a minimal presentation) in a single QR code.
+  - Revoking through Pages alone.
+  - Re-pointing the live IACA's CRL distribution point without breaking existing trust.
+  - The hosted Multipaz verifier trusting our IACA (P5-03 finding).
+  - Proof of possession in the reference-QR flow.
+- **Deferred:**
+  - The signed Claim 169 QR (N-11b/S-06, D-N16 (b)).
+  - DC API verification on Pages (D-N16 (c)).
+  - Inji Verify interop (D-N16 (d)).
+  - 19794-5:2011 with a CBEFF wrapper for a MOSIP deployment that needs it (D-N12 (c)), and the 39794-5 edition.
+  - An ISO/IEC 23220 photo-ID mapping as a separate docType (D-N30).
+  - The dedicated SD-JWT status signer (D-N7 (b)).
+  - The demo wallet holding the national-ID mdoc (P5-03 follow-on).
+  - G49 nits (M-11f).
+
+## 12. Critical files for implementation
+
+- `certify-format-mdoc/src/main/java/io/mosip/certify/format/mdoc/MdocElementTypes.java` (with `MdocDataModelValidator.java`, `MdocProcessor.java` and `MdocConstants.java` in the same package)
+- `certify-format-sd-jwt/src/main/java/io/mosip/certify/format/sdjwt/SdJwtFormatter.java`
+- `certify-service/src/main/java/io/mosip/certify/status/TokenStatusListService.java` (with `TokenStatusListProvider.java`, `TokenStatusListProperties.java`)
+- `certify-pki/src/main/java/io/mosip/certify/pki/IsoMdocProfiles.java` (with `AnnexBValidator.java`, `CrlBuilder.java`, and `certify-cli/src/main/java/io/mosip/certify/cli/PkiCommand.java`)
+- `certify-testkit-mdoc/src/main/java/io/mosip/certify/testkit/mdoc/IndependentMdocVerifier.java` (model for the new `certify-testkit-sdjwt`; also `certify-service/src/main/java/io/mosip/certify/trust/FileTrustAnchorRegistry.java` and `certify-template-velocity/src/main/java/io/mosip/certify/template/velocity/VelocityRenderer.java`)
+- `certify-service/src/main/java/io/mosip/certify/oid4vci/Claim169QrListener.java` (with `pixelpass-jar` 0.8.0 `ConstantsKt`, and `certify-service/src/test/resources/goldens/legacy-develop/issuance/claim169-cwt-summary.json`)
+- `api-test/src/main/resources/injicertify/VCIMosipID/AddCredentialConfigMosipId/AddCredentialConfigurationForMosipid.hbs` (the MOSIP national-ID source shape; with `api-test/src/main/resources/config/valueMapping.properties`)
+- `certify-service/src/main/java/io/mosip/certify/datasource/file/FileCredentialDataSource.java` and `docker-compose/docker-compose-injistack/config/mdl/mdl.vm` (the template model)
