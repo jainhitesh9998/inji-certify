@@ -125,7 +125,7 @@ public final class VerificationReport {
             }
         }
         if (!message.isEmpty()) {
-            throw new AssertionError("independent mDoc verification failed:" + message);
+            throw new AssertionError("independent verification failed:" + message);
         }
         return this;
     }
@@ -145,7 +145,7 @@ public final class VerificationReport {
 
     @Override
     public String toString() {
-        StringBuilder out = new StringBuilder(passed() ? "independent mDoc verification passed:" : "independent mDoc verification did not pass:");
+        StringBuilder out = new StringBuilder(passed() ? "independent verification passed:" : "independent verification did not pass:");
         for (Check check : checks) {
             out.append(System.lineSeparator()).append("  ").append(check);
         }

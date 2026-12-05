@@ -283,6 +283,54 @@ jobs:
           done
         shell: bash
 
+      - name: Independent SD-JWT VC verifier (Multipaz gate)
+        # N-02a (G50): every dc+sd-jwt and vc+sd-jwt credential the tests issue is re-verified by
+        # certify-conformance-sdjwt inside the `mvn verify` above -- Multipaz parses the compact serialization, hashes
+        # the disclosures, verifies the issuer JWS and a key-binding JWT, and the JDK PKIX validator anchors the chain.
+        # This step makes it a named merge gate: the samples must be there with their sidecars, the negative mutations
+        # must be there, and the conformance run must have reported no failure. `CI` is set here, so the conformance run
+        # also required exactly the expected sample list.
+        run: |
+          shopt -s nullglob
+          samples=(*/target/sdjwt-samples/*.sdjwt)
+          if [ ${#samples[@]} -eq 0 ]; then
+            echo "no SD-JWT samples under target/sdjwt-samples: the tests that issue credentials did not run"
+            exit 1
+          fi
+          for sample in "${samples[@]}"; do
+            base="${sample%.sdjwt}"
+            for sidecar in .holder.jwk .typ .gaps; do
+              if [ ! -f "${base}${sidecar}" ]; then
+                echo "${sample} has no ${sidecar} sidecar: the producing test must write it"
+                exit 1
+              fi
+            done
+            echo "SD-JWT sample $sample"
+          done
+          mutations=(certify-conformance-sdjwt/target/sdjwt-mutations/*.sdjwt)
+          if [ ${#mutations[@]} -eq 0 ]; then
+            echo "no SD-JWT mutations under target/sdjwt-mutations: SdJwtMutationsTest did not run"
+            exit 1
+          fi
+          for mutation in "${mutations[@]}"; do
+            if [ ! -f "${mutation%.sdjwt}.expect" ]; then
+              echo "${mutation} has no .expect sidecar naming the problem it must fail on"
+              exit 1
+            fi
+          done
+          reports=(certify-conformance-sdjwt/target/surefire-reports/*.txt)
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "certify-conformance-sdjwt wrote no test report: the gate did not run"
+            exit 1
+          fi
+          if grep -q "FAILURE" "${reports[@]}"; then
+            echo "the SD-JWT conformance run reported a failure"
+            cat "${reports[@]}"
+            exit 1
+          fi
+          echo "SD-JWT gate: ${#samples[@]} samples, ${#mutations[@]} mutations, all reports green"
+        shell: bash
+
       - name: BouncyCastle 1.69 compatibility (published plugin jars)
         # Published plugin jars (mock-certify-plugin, mosip-identity-certify-plugin) bundle unshaded BouncyCastle 1.69
         # and shadow the service's 1.78 on loader.path (decision log 2026-11-13, F-10). The bc169 profile keeps the

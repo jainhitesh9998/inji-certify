@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.inji.certify</groupId>
+        <artifactId>certify-parent</artifactId>
+        <version>1.0.0-beta.1-SNAPSHOT</version>
+    </parent>
+    <artifactId>certify-testkit-sdjwt</artifactId>
+    <name>certify-testkit-sdjwt</name>
+    <description>Independent SD-JWT VC verifier for the dc+sd-jwt tests: OpenWallet Foundation Multipaz parses the
+        compact serialization, the disclosures and the x5c and verifies the issuer and key-binding signatures; the JDK
+        PKIX validator anchors the chain. Test-only; consume it with scope test
+        (docs/design/21-national-id-and-trust-samples.md N-02a, gap G50).</description>
+
+    <!-- Test-only: never published, and it must not appear on any production runtime classpath. -->
+    <properties>
+        <maven.deploy.skip>true</maven.deploy.skip>
+    </properties>
+
+    <dependencies>
+        <!-- VerificationReport and AcceptedGaps are the mDoc gate's (M-01): one report and one .gaps format for both
+             gates, so a sample's sidecar is read by the same code whichever format wrote it. -->
+        <dependency>
+            <groupId>io.inji.certify</groupId>
+            <artifactId>certify-testkit-mdoc</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- Primary verifier: OpenWallet Foundation Multipaz, pinned exactly by the parent POM. It is the only SD-JWT
+             library on this classpath: Authlete sd-jwt BUILDS the issuer's SD-JWTs (finding F17), so it can never be an
+             oracle for them, and Nimbus is the issuer's own JWS library. -->
+        <dependency>
+            <groupId>org.multipaz</groupId>
+            <artifactId>multipaz-jvm</artifactId>
+            <version>${multipaz.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.android.keyattestation</groupId>
+                    <artifactId>keyattestation</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.jetbrains.kotlinx</groupId>
+            <artifactId>kotlinx-coroutines-core-jvm</artifactId>
+            <version>${multipaz.kotlinx.coroutines.version}</version>
+        </dependency>
+        <!-- The holder side of the KB-JWT round trip: the test signs a kb+jwt with the sample holder's key. Signing a
+             wallet presentation is not the issuer's code path. -->
+        <dependency>
+            <groupId>com.nimbusds</groupId>
+            <artifactId>nimbus-jose-jwt</artifactId>
+            <version>10.0.2</version>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Multipaz is built against Kotlin 2.2.21; Spring Boot 3.2's BOM would pin the stdlib to 1.9.22,
+                 which has no kotlin.time.Instant. The override is local to this module on purpose. -->
+            <dependency>
+                <groupId>org.jetbrains.kotlin</groupId>
+                <artifactId>kotlin-stdlib</artifactId>
+                <version>${multipaz.kotlin.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <configuration>
+                    <!-- the testkit is a test dependency of the build, not an artifact of the product -->
+                    <skipPublishing>true</skipPublishing>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>
