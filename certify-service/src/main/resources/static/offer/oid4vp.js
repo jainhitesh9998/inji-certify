@@ -211,12 +211,20 @@ var Oid4vp = (function () {
     var raw = String(text === undefined || text === null ? "" : text).trim();
     if (!raw) return refusedLink("the field is empty: paste the verifier's link, or its request object.");
     var findings = [];
+    // A request object pasted by itself is a compact JWS and not a link, so it is held to the request-object limit (64
+    // KiB, plan 4.4) and not to the invocation link's 8 KiB. EUDI's captured object is ~23 KB: applying the link limit
+    // to it would refuse the one object the paste field exists for. A link stays at 8 KiB, and a JWS over 64 KiB is
+    // refused here rather than read.
+    if (isRequestObject(raw)) {
+      if (utf8Length(raw) > LIMITS.REQUEST_BYTES) {
+        return refused("R1", "the request object is " + utf8Length(raw) + " bytes, over the 64 KiB limit (plan 4.4).",
+          findings);
+      }
+      // the checks are the same as for a fetched one (plan 4.4)
+      return { ok: true, kind: "by_value", params: { clientId: undefined, request: raw }, scheme: null, findings: findings };
+    }
     if (utf8Length(raw) > LIMITS.LINK_BYTES) {
       return refused("R1", "the link is " + utf8Length(raw) + " bytes, over the 8 KiB limit (plan 4.4).", findings);
-    }
-    if (isRequestObject(raw)) {
-      // a request object pasted by itself: the checks are the same as for a fetched one (plan 4.4)
-      return { ok: true, kind: "by_value", params: { clientId: undefined, request: raw }, scheme: null, findings: findings };
     }
 
     var doubled = DOUBLED_SEPARATOR.exec(raw);

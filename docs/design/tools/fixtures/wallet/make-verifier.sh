@@ -19,9 +19,11 @@
 # whose first octet has its top bit set, which DER writes with a leading 0x00: a reader that folds the serial into a
 # JavaScript number cannot hold either shape, and one that reads the high bit as a sign refuses the second.
 #
-# Re-running this script re-records every file. The certificates added in P5-03c review round 2 (from `nc-intermediate`
-# to `generalized-time`) were recorded by running only their block against the committed CA keys, so the files the
-# earlier rounds committed kept their bytes.
+# Re-running this script re-records every file. The certificates added in P5-03c's review rounds (from `nc-intermediate`
+# on) were recorded by running only their block against the committed CA keys, so the files the earlier rounds
+# committed kept their bytes. Round 4 added `codesign-noncrit-leaf`, `mdocreader-noncrit-leaf` and the five
+# `keyusage-*-leaf` certificates; the last five take their keyUsage value as DER so OpenSSL writes a BIT STRING that
+# is not the minimal encoding, while the certificate itself is signed normally.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -234,6 +236,22 @@ subjectAltName=DNS:verifier.example
 authorityKeyIdentifier=keyid:always
 subjectKeyIdentifier=hash'
 
+# the same two shapes without the critical marking. RFC 5280 section 4.2.1.12 binds a key whenever the extension is
+# present ("If the extension is present, then the certificate MUST only be used for one of the purposes indicated");
+# criticality only decides whether a reader that cannot process the extension must refuse the certificate (section 4.2),
+# so a non-critical codeSigning-only leaf is refused too, and a non-critical mdoc reader leaf is kept
+ext_key_leaf() {
+    cert "$1" "$OUT/verifier.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture $2 Verifier" ca - \
+        "$NOW_BEFORE" "$NOW_AFTER" "basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=$3
+subjectAltName=DNS:verifier.example
+authorityKeyIdentifier=keyid:always
+subjectKeyIdentifier=hash"
+}
+ext_key_leaf codesign-noncrit-leaf "Code Signing (Not Critical)" codeSigning
+ext_key_leaf mdocreader-noncrit-leaf "mdoc Reader (Not Critical)" 1.0.18013.5.1.6
+
 # a leaf whose keyUsage is keyAgreement only: its key may not sign the request object (RFC 5280 section 4.2.1.3)
 cert keyagreement-leaf "$OUT/verifier.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Key Agreement Verifier" ca - \
     "$NOW_BEFORE" "$NOW_AFTER" 'basicConstraints=critical,CA:FALSE
@@ -241,6 +259,27 @@ keyUsage=critical,keyAgreement
 subjectAltName=DNS:verifier.example
 authorityKeyIdentifier=keyid:always
 subjectKeyIdentifier=hash'
+
+# Five leaves whose keyUsage asserts digitalSignature and writes the BIT STRING in a shape DER does not allow (X.690
+# sections 8.6 and 11.2). The extension's own bytes are given as DER, so OpenSSL writes them verbatim, and each
+# certificate is signed by the CA like any other: the signature verifies and the encoding alone is wrong, which is what
+# makes each one a test of the BIT STRING reader and of nothing else. `03 02 08 80` declares eight unused bits in a
+# one-octet bit string (the count is 0 to 7), `03 02 07 81` leaves a set bit in the padding, and `03 03 00 80 00` ends
+# in a zero octet (a named bit list drops its trailing zero bits). The last two carry no bits at all: `03 00` has no
+# unused-bits octet, and `03 01 07` is an empty bit string declaring seven unused ones.
+keyusage_leaf() {
+    cert "$1" "$OUT/verifier.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture $2 Verifier" ca - \
+        "$NOW_BEFORE" "$NOW_AFTER" "basicConstraints=critical,CA:FALSE
+keyUsage=critical,DER:$3
+subjectAltName=DNS:verifier.example
+authorityKeyIdentifier=keyid:always
+subjectKeyIdentifier=hash"
+}
+keyusage_leaf keyusage-unused8-leaf "Eight Unused Bits" '03:02:08:80'
+keyusage_leaf keyusage-padding-leaf "Non-Zero Padding" '03:02:07:81'
+keyusage_leaf keyusage-trailing-zero-leaf "Trailing Zero Octet" '03:03:00:80:00'
+keyusage_leaf keyusage-no-count-leaf "No Unused-Bits Octet" '03:00'
+keyusage_leaf keyusage-empty-unused-leaf "Empty With Unused Bits" '03:01:07'
 
 # RSA-PSS with SHA-1, MGF1-SHA-1 and a 20-octet salt: every RSASSA-PSS-params field at its DEFAULT, so OpenSSL writes
 # the parameters as an empty SEQUENCE. The page refuses sha1WithRSAEncryption, and must refuse this spelling of SHA-1 too.

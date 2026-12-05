@@ -2415,19 +2415,50 @@ await section("20b. what the page refuses rather than ignores: critical extensio
     refusesWith("a request object signed by a keyAgreement-only leaf",
         await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf("keyagreement-leaf"), x5cOf("ca")] })), "R10",
         /without digitalSignature/);
-    // RFC 5280 section 4.2.1.12: a critical extendedKeyUsage is processed, so a leaf whose only purpose is codeSigning
-    // may not sign the request object; the ISO/IEC 18013-5 mdoc reader purpose (Multipaz's leaf) may
+    // RFC 5280 section 4.2.1.12: a present extendedKeyUsage is processed, so a leaf whose only purpose is codeSigning may
+    // not sign the request object - and section 4.2.1.12 binds the key whether or not the extension is critical ("If the
+    // extension is present, then the certificate MUST only be used for one of the purposes indicated"). Criticality only
+    // decides whether a reader that cannot process the extension must refuse the certificate (section 4.2), so the
+    // non-critical spelling of the same leaf is refused too. The ISO/IEC 18013-5 mdoc reader purpose (Multipaz's leaf)
+    // may sign it, critical or not; a leaf with no extendedKeyUsage keeps signing request objects.
     check("a leaf whose critical extendedKeyUsage is codeSigning only may not sign the request object",
-        /critical extendedKeyUsage of \[1\.3\.6\.1\.5\.5\.7\.3\.3\]/.test(String(faultOf("codesign-leaf", 0))),
+        /extendedKeyUsage of \[1\.3\.6\.1\.5\.5\.7\.3\.3\]/.test(String(faultOf("codesign-leaf", 0))),
         String(faultOf("codesign-leaf", 0)));
     refusesWith("a request object signed by a codeSigning-only leaf",
         await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf("codesign-leaf"), x5cOf("ca")] })), "R10",
-        /critical extendedKeyUsage/);
+        /extendedKeyUsage of \[1\.3\.6\.1\.5\.5\.7\.3\.3\]/);
+    // the reviewer's reproduction: the same leaf with the extension written without the critical marking. Its DER has
+    // two members, extnID and extnValue, where the critical form has three (RFC 5280 section 4.2).
+    const extendedKeyUsageMembers = (name) => {
+        const der = fixtureDer(name);
+        const wrapper = X509.children(der, X509.children(der, X509.element(der, 0))[0])
+            .find((field) => field.cls === 2 && field.tag === 3);
+        return X509.children(der, X509.children(der, wrapper)[0])
+            .filter((extension) => X509.oid(der, X509.children(der, extension)[0]) === "2.5.29.37")
+            .map((extension) => X509.children(der, extension).length);
+    };
+    equal("the new negative really is non-critical, and the older one really is critical",
+        [extendedKeyUsageMembers("codesign-noncrit-leaf"), extendedKeyUsageMembers("codesign-leaf")], [[2], [3]]);
+    check("a leaf whose NON-critical extendedKeyUsage is codeSigning only may not sign the request object either",
+        /an extendedKeyUsage of \[1\.3\.6\.1\.5\.5\.7\.3\.3\]/.test(String(faultOf("codesign-noncrit-leaf", 0))),
+        String(faultOf("codesign-noncrit-leaf", 0)));
+    refusesWith("a request object signed by a non-critical codeSigning-only leaf",
+        await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf("codesign-noncrit-leaf"), x5cOf("ca")] })), "R10",
+        /an extendedKeyUsage of \[1\.3\.6\.1\.5\.5\.7\.3\.3\]/);
     equal("a leaf whose critical extendedKeyUsage is the mdoc reader purpose passes this rule",
         String(faultOf("mdocreader-leaf", 0)), "null");
+    equal("and a leaf whose NON-critical extendedKeyUsage is the mdoc reader purpose passes it too",
+        String(faultOf("mdocreader-noncrit-leaf", 0)), "null");
+    equal("the request object a non-critical mdoc reader leaf signs is accepted",
+        (await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf("mdocreader-noncrit-leaf"), x5cOf("ca")] }))).ok, true);
+    equal("a leaf that carries no extendedKeyUsage at all keeps signing request objects", String(faultOf("verifier", 0)),
+        "null");
     equal("and the hosted Multipaz leaf's critical extendedKeyUsage names the mdoc reader purposes",
         X509.parse(new Uint8Array(Buffer.from(JSON.parse(Buffer.from(readFileSync(resolve(HOSTED_DIR, "mp-request.jwt"), "utf8")
             .trim().split(".")[0], "base64url")).x5c[0], "base64"))).extKeyUsage.join(","), "1.0.18013.5.1.6,1.0.23220.4.1.6");
+    equal("the hosted EUDI leaf carries no extendedKeyUsage at all, so this rule has nothing to bind there",
+        X509.parse(new Uint8Array(Buffer.from(JSON.parse(Buffer.from(readFileSync(resolve(HOSTED_DIR, "eudi-request-get.jwt"),
+            "utf8").trim().split(".")[0], "base64url")).x5c[0], "base64"))).extKeyUsage, []);
     // X.690 section 8.19.2: a subidentifier starting with 0x80 is a second spelling of the same OID
     const oidOf = (bytes) => { try { return X509.oid(bytes, X509.element(bytes, 0)); } catch (error) { return "refused: " + error.message; } };
     equal("an OBJECT IDENTIFIER in its fewest octets reads", oidOf(new Uint8Array([0x06, 0x03, 0x55, 0x1d, 0x11])), "2.5.29.17");
@@ -2618,6 +2649,60 @@ await section("20b. what the page refuses rather than ignores: critical extensio
     check("an RSA-PSS certificate over SHA-224 is refused by name, not answered false",
         /2\.16\.840\.1\.101\.3\.4\.2\.4 is not one this page reads/.test(String(sha224)), String(sha224));
     equal("the unrewritten PSS certificate still verifies", await issuedBy("rsa-pss-leaf", "rsa-ca"), true);
+
+    // X.690 sections 8.6 and 11.2: keyUsage is a named bit list, and DER writes a BIT STRING primitive, with its
+    // unused-bit count as the first content octet (0 to 7, and 0 when there is no data octet), its padding bits zero, and
+    // its trailing zero octets removed. Every one of those is a second spelling of the same bits, so the BIT STRING is
+    // validated before a bit is interpreted. Five committed leaves carry digitalSignature written in a shape DER does not
+    // allow and each one is signed by the fixture CA (the check below proves the signature is a real one), so the encoding
+    // alone is what the page refuses - the reviewer's reproduction was that all of them validated.
+    const keyUsageBitStringOf = (name) => {
+        const der = fixtureDer(name);
+        const wrapper = tbsFieldsOf(der).find((field) => field.cls === 2 && field.tag === 3);
+        const extension = X509.children(der, X509.children(der, wrapper)[0])
+            .find((candidate) => X509.oid(der, X509.children(der, candidate)[0]) === "2.5.29.15");
+        const extnValue = X509.children(der, extension).at(-1);
+        return hex(der.subarray(extnValue.contentStart, extnValue.end));
+    };
+    equal("the five keyUsage vectors hold the BIT STRINGs they are named for",
+        ["keyusage-unused8-leaf", "keyusage-padding-leaf", "keyusage-trailing-zero-leaf", "keyusage-no-count-leaf",
+            "keyusage-empty-unused-leaf"].map(keyUsageBitStringOf), ["03020880", "03020781", "0303008000", "0300", "030107"]);
+    equal("and the CA really signed every one of them, so only the encoding is wrong",
+        ["keyusage-unused8-leaf", "keyusage-padding-leaf", "keyusage-trailing-zero-leaf", "keyusage-no-count-leaf",
+            "keyusage-empty-unused-leaf"].map((name) => {
+            // the certificate's own signature, checked over the DER the CA signed directly: X509.parse refuses these
+            const der = fixtureDer(name);
+            const outer = X509.children(der, X509.element(der, 0));
+            return verify("sha256", der.subarray(outer[0].start, outer[0].end),
+                { key: createPublicKey(pemText("ca")), dsaEncoding: "der" },
+                der.subarray(outer[2].contentStart + 1, outer[2].end));
+        }), [true, true, true, true, true]);
+    parseRefuses("a keyUsage BIT STRING declaring 8 unused bits", fixtureDer("keyusage-unused8-leaf"),
+        /keyUsage declares 8 unused bits, and the count is 0 to 7/);
+    parseRefuses("a keyUsage BIT STRING whose padding bits are not zero", fixtureDer("keyusage-padding-leaf"),
+        /keyUsage names 7 unused bits and its padding bits are not zero/);
+    parseRefuses("a keyUsage BIT STRING ending in a zero octet", fixtureDer("keyusage-trailing-zero-leaf"),
+        /keyUsage ends in a zero octet/);
+    parseRefuses("a keyUsage BIT STRING with no unused-bits octet", fixtureDer("keyusage-no-count-leaf"),
+        /keyUsage carries no unused-bits octet/);
+    parseRefuses("an empty keyUsage BIT STRING that declares unused bits", fixtureDer("keyusage-empty-unused-leaf"),
+        /keyUsage is empty and declares 7 unused bits/);
+    // the constructed form is BER, not DER: the same octets, with the BIT STRING's primitive tag flipped to constructed
+    parseRefuses("a keyUsage BIT STRING written in the constructed form", rewritten("verifier", (bytes) => {
+        const der = fixtureDer("verifier");
+        const wrapper = tbsFieldsOf(der).find((field) => field.cls === 2 && field.tag === 3);
+        const extension = X509.children(der, X509.children(der, wrapper)[0])
+            .find((candidate) => X509.oid(der, X509.children(der, candidate)[0]) === "2.5.29.15");
+        bytes[X509.children(der, extension).at(-1).contentStart] = 0x23;
+    }), /keyUsage is a constructed BIT STRING/);
+    equal("and the unrewritten leaf's keyUsage still reads as its one bit",
+        [X509.parse(fixtureDer("verifier")).keyUsage, X509.parse(fixtureDer("ca")).keyUsage],
+        [["digitalSignature"], ["keyCertSign", "cRLSign"]]);
+    for (const name of ["keyusage-unused8-leaf", "keyusage-padding-leaf", "keyusage-trailing-zero-leaf"]) {
+        refusesWith(`a request object whose leaf is \`${name}\``,
+            await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf(name), x5cOf("ca")] })), "R10",
+            /does not parse as an X\.509 certificate: keyUsage/);
+    }
 });
 
 await section("21. links: the schemes, the forms and the 8 KiB limit (plan 4.4)", async () => {
@@ -2708,6 +2793,18 @@ await section("21. links: the schemes, the forms and the 8 KiB limit (plan 4.4)"
     refusesLink("neither a link nor a request object", "please present your licence", /neither a link nor a request object/);
     refusesLink("a doubled separator on an https link (only the wallet schemes are folded)",
         "https://://?request_uri=" + encodeURIComponent(requestUri), /not a wallet invocation scheme|neither a link/);
+
+    // Plan 4.4's two limits are for two different things: an invocation link is at most 8 KiB, and a request object at
+    // most 64 KiB. A standalone compact JWS is a request object, so it is recognised first and held to the 64 KiB limit;
+    // applying the link limit to it refused EUDI's captured object (~23 KB), which is the one the paste field exists for.
+    const eudiObject = readFileSync(resolve(HOSTED_DIR, "eudi-request-get.jwt"), "utf8").trim();
+    check("the captured EUDI request object is over the 8 KiB an invocation link may be", eudiObject.length > 8 * 1024,
+        String(eudiObject.length));
+    const eudiPastedLink = Oid4vp.parseLink(eudiObject);
+    equal("a standalone compact JWS of ~23 KB is read as a request object by value, not refused for its size",
+        eudiPastedLink.ok ? [eudiPastedLink.kind, eudiPastedLink.params.request === eudiObject] : eudiPastedLink.message,
+        ["by_value", true]);
+    refusesLink("a request object over 64 KiB", "a".repeat(64 * 1024) + ".b.c", /request object is 65540 bytes, over the 64 KiB limit/);
 
 });
 
@@ -3314,6 +3411,29 @@ await section("27. the wallet page takes a request in (plan 4.4, I9)", async () 
     await pasted.el("readRequest").fire("click");
     check("a field that is neither a link nor a request object says so", /neither a link nor a request object/.test(pasted.el("intakeStatus").textContent),
         pasted.el("intakeStatus").textContent);
+
+    // Plan 4.4's size limits through the page's own paste field: a standalone request object is held to the 64 KiB limit
+    // and not to an invocation link's 8 KiB, so the captured 23 KB EUDI object is read (under the clock it was captured
+    // at, which is what its iat and its leaf's validity mean). A request object over 64 KiB is still refused.
+    const EUDI_AT = new Date("2026-11-16T05:30:33Z");
+    const captured = readFileSync(resolve(HOSTED_DIR, "eudi-request-get.jwt"), "utf8").trim();
+    const eudiPasted = openWallet(new FakeIndexedDB(), { clock: EUDI_AT });
+    check("the wallet page's scripts ran for the captured request object's clock", eudiPasted.scriptError === null,
+        eudiPasted.scriptError && String(eudiPasted.scriptError.stack));
+    await waitFor(() => eudiPasted.el("readRequest").disabled === false);
+    eudiPasted.el("requestText").value = captured;
+    await eudiPasted.el("readRequest").fire("click");
+    check("the captured ~23 KB EUDI request object, pasted, reaches its card instead of being refused for its size",
+        eudiPasted.el("verifierCard").hidden === false && /x509_hash/.test(eudiPasted.el("verifierTable").textContent),
+        eudiPasted.el("intakeStatus").textContent);
+    equal("and pasting it makes no request at all, to the verifier or anywhere else",
+        eudiPasted.requests.filter((request) => request.url !== "https://credentials.example/v1/certify/offer/wallet/config").length, 0);
+    eudiPasted.el("requestText").value = "a".repeat(64 * 1024) + ".b.c";
+    await eudiPasted.el("readRequest").fire("click");
+    check("a request object over 64 KiB is refused on the page, naming R1 and the limit",
+        /^R1: the request object is 65540 bytes, over the 64 KiB limit/.test(eudiPasted.el("intakeStatus").textContent),
+        eudiPasted.el("intakeStatus").textContent);
+    equal("and the card is hidden again", eudiPasted.el("verifierCard").hidden, true);
 
     const plain = openWallet(new FakeIndexedDB(), { clock: NOW });
     await waitFor(() => plain.el("readRequest").disabled === false);

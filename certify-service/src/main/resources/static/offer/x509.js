@@ -343,9 +343,12 @@ var X509 = (function () {
   ];
 
   /**
-   * The extendedKeyUsage purposes under which a leaf's key may sign a request object, when that extension is critical:
-   * anyExtendedKeyUsage (RFC 5280 section 4.2.1.12), the ISO/IEC 18013-5 mdoc reader authentication purpose and the
-   * ISO/IEC TS 23220-4 one, which Multipaz's verifier leaf carries. A non-critical extendedKeyUsage decides nothing.
+   * The extendedKeyUsage purposes under which a leaf's key may sign a request object: anyExtendedKeyUsage (RFC 5280
+   * section 4.2.1.12), the ISO/IEC 18013-5 mdoc reader authentication purpose and the ISO/IEC TS 23220-4 one, which
+   * Multipaz's verifier leaf carries. Section 4.2.1.12 binds the key whether or not the extension is critical ("If the
+   * extension is present, then the certificate MUST only be used for one of the purposes indicated"); criticality only
+   * decides whether a reader that cannot process the extension must refuse the certificate outright (section 4.2), and
+   * this page does process it.
    */
   var LEAF_PURPOSES = ["2.5.29.37.0", "1.0.18013.5.1.6", "1.0.23220.4.1.6"];
 
@@ -354,6 +357,51 @@ var X509 = (function () {
     "2.5.29.30": "nameConstraints", "2.5.29.32": "certificatePolicies", "2.5.29.33": "policyMappings",
     "2.5.29.36": "policyConstraints", "2.5.29.54": "inhibitAnyPolicy",
   };
+
+  /**
+   * A BIT STRING that names a list of named bits, as its data octets and its unused-bit count, held to what DER requires
+   * before any bit is interpreted (X.690 sections 8.6 and 11.2):
+   *
+   * - the encoding is primitive, not the constructed one BER allows (section 8.6.1);
+   * - the first content octet is the unused-bit count, so there is at least one, and it is 0 to 7 (section 8.6.2.2);
+   * - an empty bit string declares no unused bits (section 8.6.2.3);
+   * - the unused (padding) bits of the final octet are zero (section 11.2);
+   * - a named bit list carries no trailing zero octet, because a set bit with the fewest octets is the only encoding of
+   *   the same value (section 11.2.2).
+   *
+   * Every one of those is a second spelling of the same bits, and a reader that skipped them would accept a certificate
+   * whose keyUsage says something other than what its bits appear to say: `08 80` declares eight unused bits in a one
+   * octet bit string, which is not a valid count at all.
+   */
+  function namedBitString(extnValue, what) {
+    var el = requireTag(single(extnValue, what), UNIVERSAL, 3, what);
+    if (el.constructed) {
+      throw new Error(what + " is a constructed BIT STRING, and DER writes a bit string primitive (X.690 section 8.6.1)");
+    }
+    var value = content(extnValue, el);
+    if (!value.length) throw new Error(what + " carries no unused-bits octet (X.690 section 8.6.2.2)");
+    var unused = value[0];
+    if (unused > 7) {
+      throw new Error(what + " declares " + unused + " unused bits, and the count is 0 to 7 (X.690 section 8.6.2.2)");
+    }
+    var data = value.subarray(1);
+    if (!data.length) {
+      if (unused !== 0) {
+        throw new Error(what + " is empty and declares " + unused + " unused bits; an empty BIT STRING declares none "
+          + "(X.690 section 8.6.2.3)");
+      }
+      return { data: data, unused: 0 };
+    }
+    var padding = data[data.length - 1] & ((1 << unused) - 1);
+    if (padding !== 0) {
+      throw new Error(what + " names " + unused + " unused bits and its padding bits are not zero (X.690 section 11.2)");
+    }
+    if (data[data.length - 1] === 0) {
+      throw new Error(what + " ends in a zero octet, and a named bit list is written with its trailing zero bits removed "
+        + "(X.690 section 11.2.2)");
+    }
+    return { data: data, unused: unused };
+  }
 
   /**
    * The one DER element an extension's OCTET STRING holds, which must fill it: an extnValue is its own DER document
@@ -584,24 +632,22 @@ var X509 = (function () {
     var keyUsagePresent = found.has(EXTENSION.keyUsage);
     var keyUsage = [];
     if (keyUsagePresent) {
-      // KeyUsage ::= BIT STRING, named by bit position (RFC 5280 section 4.2.1.3)
-      var usageValue = found.get(EXTENSION.keyUsage).value;
-      var bits = content(usageValue, requireTag(single(usageValue, "keyUsage"), UNIVERSAL, 3, "keyUsage"));
+      // KeyUsage ::= BIT STRING, named by bit position (RFC 5280 section 4.2.1.3). The BIT STRING is read strictly before
+      // a bit is interpreted, so a certificate that writes it in a shape DER does not allow is refused, not decoded.
+      var bits = namedBitString(found.get(EXTENSION.keyUsage).value, "keyUsage");
       var names = ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement",
         "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"];
       for (var bit = 0; bit < names.length; bit++) {
-        if (bits.length > 1 + (bit >> 3) && (bits[1 + (bit >> 3)] & (0x80 >> (bit & 7)))) keyUsage.push(names[bit]);
+        if (bits.data.length > (bit >> 3) && (bits.data[bit >> 3] & (0x80 >> (bit & 7)))) keyUsage.push(names[bit]);
       }
     }
     // ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId (RFC 5280 section 4.2.1.12)
     var extKeyUsage = [];
-    var extKeyUsageCritical = false;
     if (found.has("2.5.29.37")) {
       var ekuValue = found.get("2.5.29.37").value;
       var ekuSequence = requireTag(single(ekuValue, "extKeyUsage"), UNIVERSAL, 16, "extKeyUsage");
       children(ekuValue, ekuSequence).forEach(function (purpose) { extKeyUsage.push(oid(ekuValue, purpose)); });
       if (!extKeyUsage.length) throw new Error("an extKeyUsage names no purpose");
-      extKeyUsageCritical = found.get("2.5.29.37").critical;
     }
     var unknownCritical = [];
     found.forEach(function (extension, id) {
@@ -632,7 +678,6 @@ var X509 = (function () {
       keyUsagePresent: keyUsagePresent,
       keyUsageText: keyUsage.join(", "),
       extKeyUsage: extKeyUsage,
-      extKeyUsageCritical: extKeyUsageCritical,
       unknownCritical: unknownCritical,
       ski: ski,
       aki: aki,
@@ -936,12 +981,14 @@ var X509 = (function () {
         return "x5c certificate 0 (" + subject + ") has a keyUsage of [" + certificate.keyUsage.join(", ")
           + "] without digitalSignature, so its key may not sign the request object (RFC 5280 section 4.2.1.3).";
       }
-      // a critical extendedKeyUsage is processed, not just recognised: its key "MUST only be used for one of the
-      // purposes indicated" (RFC 5280 section 4.2.1.12), and only these purposes sign a verifier's request object
-      if (certificate.extKeyUsageCritical && !certificate.extKeyUsage.some(function (purpose) {
+      // a present extendedKeyUsage is processed, critical or not: its key "MUST only be used for one of the purposes
+      // indicated" (RFC 5280 section 4.2.1.12), and only these purposes sign a verifier's request object. Criticality
+      // decides whether a reader that cannot process the extension must refuse the certificate (section 4.2); this page
+      // does process it, so a non-critical codeSigning-only leaf is refused just as a critical one is.
+      if (certificate.extKeyUsage.length && !certificate.extKeyUsage.some(function (purpose) {
         return LEAF_PURPOSES.indexOf(purpose) >= 0;
       })) {
-        return "x5c certificate 0 (" + subject + ") has a critical extendedKeyUsage of [" + certificate.extKeyUsage.join(", ")
+        return "x5c certificate 0 (" + subject + ") has an extendedKeyUsage of [" + certificate.extKeyUsage.join(", ")
           + "], none of which is a purpose that signs a request object (RFC 5280 section 4.2.1.12).";
       }
       return null;

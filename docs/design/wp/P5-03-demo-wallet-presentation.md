@@ -426,7 +426,8 @@ harness calls them directly and also drives them through the page.
     once, then calls `history.replaceState` back to the bare wallet URL, so a reload never re-fetches a single-use
     request object.
 - **Accepted links.** Schemes `openid4vp`, `haip-vp`, `eudi-openid4vp`, `mdoc-openid4vp` and `https` (for `https` the
-  link only carries parameters); at most 8 KiB; a parameter that appears more than once is refused (RFC 6749 §3.1).
+  link only carries parameters); at most 8 KiB, while a request object pasted by itself is held to 64 KiB (Limits
+  below); a parameter that appears more than once is refused (RFC 6749 §3.1).
   Multipaz's scheme field produces `haip-vp://://?…`, the separator doubled; it is read as `haip-vp://?…`.
   - Parameters: `client_id`, `request_uri` and `request_uri_method` (`get` by default, or `post`); or `request` (a JAR
     by value); or, only with the `redirect_uri:` prefix, plain unsigned parameters.
@@ -449,7 +450,9 @@ harness calls them directly and also drives them through the page.
   - Any non-200 answer stops processing (VP §5.10.2).
 - **Limits.** The request object is at most 64 KiB (EUDI's is ~23 KB); JSON nesting at most 16 levels; DCQL at most 20
   credential queries, 100 claims per query, 20 `claim_sets` and 20 `credential_sets`; `x5c` at most 5 certificates of
-  at most 8 KiB each. Anything larger is refused and nothing is sent.
+  at most 8 KiB each. Anything larger is refused and nothing is sent. A request object pasted by itself is recognised
+  as a compact JWS before the link rules apply, so it is held to these 64 KiB and not to the 8 KiB an invocation link
+  may be: EUDI's captured object is ~23 KB, and the paste field exists for exactly that object.
 
 ### 4.5 Checking the request and the verifier
 
@@ -466,7 +469,7 @@ harness calls them directly and also drives them through the page.
 | R7 | `x509_hash`: base64url(SHA-256(leaf DER)) differs from the client_id value; the JWS does not verify with the leaf's key | VP §5.9.3 |
 | R8 | `response_uri` is missing, not `https` (`http` only for a localhost page), or carries userinfo; for `x509_san_dns` its host differs from the DNS name; for `redirect_uri:` it differs from the client_id value as written | VP §5.9.3, §8.2 |
 | R9 | prefixes: `origin` refused (VP says MUST NOT); `redirect_uri` with a signed request refused; `decentralized_identifier`, `verifier_attestation`, `openid_federation` and pre-registered (no prefix) refused as "not supported by this demo wallet" (D-P5-03-9) | VP §5.9.3 |
-| R10 | `x5c`: a certificate that does not parse as DER (X.690 §10-11: a DEFAULT written out, a BOOLEAN TRUE other than `0xFF`, a non-minimal INTEGER, a version other than v2/v3 when written, an extension twice, a time field out of range) or carries a critical extension the page does not process (it processes none of nameConstraints, certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy); a certificate outside its validity (5 minutes skew); a leaf whose `keyUsage` omits `digitalSignature`; a certificate after the first that is not a CA (`basicConstraints cA=TRUE`), whose `keyUsage` omits `keyCertSign`, or that permits fewer non-self-issued intermediates below it than the chain has; a certificate whose signature does not verify with the next one's key (ECDSA P-256/384/521 with SHA-256/384/512, or RSA PKCS#1 v1.5 and PSS with SHA-256/384/512 only, WebCrypto); a JWS `alg` other than ES256/ES384/ES512/PS256/RS256; an RSA key below 2048 bits, whether it signs the request object (RFC 7518 §3.3 requires 2048 for RS256 and PS256) or a certificate in `x5c` (the page's own floor: no RFC sets one there, and WebCrypto would verify a 1024-bit signature) | VP §5.9.3, RFC 5280 §4.2, §4.2.1.3, §6.1.4, §6.1.5, RFC 4055 §3.1, RFC 7518 §3.3 |
+| R10 | `x5c`: a certificate that does not parse as DER (X.690 §10-11: a DEFAULT written out, a BOOLEAN TRUE other than `0xFF`, a non-minimal INTEGER, a version other than v2/v3 when written, an extension twice, a time field out of range), or whose `keyUsage` is not a DER named bit list (X.690 §8.6, §11.2: primitive, one unused-bits octet holding 0-7, the padding bits zero, and no trailing zero octet, the encoding a named bit list's fewest octets allow), or carries a critical extension the page does not process (it processes none of nameConstraints, certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy); a certificate outside its validity (5 minutes skew); a leaf whose `keyUsage` omits `digitalSignature`; a leaf whose `extendedKeyUsage` is present - critical or not, since RFC 5280 §4.2.1.12 binds the key whenever the extension is there - and names none of `anyExtendedKeyUsage` (2.5.29.37.0), the ISO/IEC 18013-5 mdoc reader purpose (1.0.18013.5.1.6) or the ISO/IEC TS 23220-4 one (1.0.23220.4.1.6); a certificate after the first that is not a CA (`basicConstraints cA=TRUE`), whose `keyUsage` omits `keyCertSign`, or that permits fewer non-self-issued intermediates below it than the chain has; a certificate whose signature does not verify with the next one's key (ECDSA P-256/384/521 with SHA-256/384/512, or RSA PKCS#1 v1.5 and PSS with SHA-256/384/512 only, WebCrypto); a JWS `alg` other than ES256/ES384/ES512/PS256/RS256; an RSA key below 2048 bits, whether it signs the request object (RFC 7518 §3.3 requires 2048 for RS256 and PS256) or a certificate in `x5c` (the page's own floor: no RFC sets one there, and WebCrypto would verify a 1024-bit signature) | VP §5.9.3, RFC 5280 §4.2, §4.2.1.3, §6.1.4, §6.1.5, RFC 4055 §3.1, RFC 7518 §3.3 |
 | R11 | `response_type` absent or other than `vp_token`; `response_mode` absent (which §8.2 defaults to `fragment`) or other than `direct_post`/`direct_post.jwt` | VP §5.1, §5.6, §8.2 |
 
 **Answered with an error response** (VP §8.5). After the checks above pass, the page shows the error and a button
@@ -720,7 +723,7 @@ own `MdocFormatter`, with an Annex B IACA and DSC built by `certify-pki`. The by
 | `mdl-b.issuersigned`, `mdl-b.holder.jwk` | a second mDL for another holder (a second credential to choose between) | P5-03d |
 | `pid.issuersigned`, `pid.holder.jwk` | an `eu.europa.ec.eudi.pid.1` mdoc with four elements (a query for another doctype; `credential_sets` with two doctypes) | P5-03d |
 | `clock.txt` | an instant inside every fixture's validity. The harness pins it for the **verifiers** (`expected.json`'s `now`, the `@owf/mdoc` probe's `now` and the Multipaz `atTime`); the **page** is not given it, because the page makes no decision by the clock: it discloses what the user ticks and leaves the time checks to the verifier (P5-03e's expired-credential check is the exception, and it is outside test mode) | P5-03b |
-| `verifier/` | made by `make-verifier.sh` (OpenSSL; its output committed): a test CA with `keyCertSign`; leaves `verifier.example`, `other.example`, an expired one and one not valid yet, with P-256 keys; an intermediate; RSA, P-384 and P-521 chains; an RSA-PSS-signed leaf; a 1024-bit RSA chain; four `ca-variant` certificates for the RFC 5280 §6.1.4 refusals; a self-signed leaf; two intermediates carrying a critical `nameConstraints` and a critical `inhibitAnyPolicy`, each with its leaf; a `keyAgreement`-only leaf; an RSA-PSS-over-SHA-1 leaf; a 2048-bit leaf under the 1024-bit CA; a GeneralizedTime certificate; a P-256 JWE key pair with `kid`; a README with the commands. Serials are OpenSSL's default 20 octets, one of them (`other`) with the top bit set | P5-03c (the request objects it signs); P5-03e reads its JWE key |
+| `verifier/` | made by `make-verifier.sh` (OpenSSL; its output committed): a test CA with `keyCertSign`; leaves `verifier.example`, `other.example`, an expired one and one not valid yet, with P-256 keys; an intermediate; RSA, P-384 and P-521 chains; an RSA-PSS-signed leaf; a 1024-bit RSA chain; four `ca-variant` certificates for the RFC 5280 §6.1.4 refusals; a self-signed leaf; two intermediates carrying a critical `nameConstraints` and a critical `inhibitAnyPolicy`, each with its leaf; a `keyAgreement`-only leaf; two leaves whose extendedKeyUsage is codeSigning only and the mdoc reader purpose without the critical marking; five leaves whose keyUsage is a BIT STRING DER does not allow (eight unused bits, non-zero padding, a trailing zero octet, no unused-bits octet, an empty bit string declaring unused bits); an RSA-PSS-over-SHA-1 leaf; a 2048-bit leaf under the 1024-bit CA; a GeneralizedTime certificate; a P-256 JWE key pair with `kid`; a README with the commands. Serials are OpenSSL's default 20 octets, one of them (`other`) with the top bit set | P5-03c (the request objects it signs); P5-03e reads its JWE key |
 | `hosted/` | the request objects **captured once by hand** from `verifier-backend.eudiw.dev` on 2026-11-16 (get and post forms, `x509_hash`, a 20-octet leaf serial, a URI-only SAN, `verifier_info`, ~23 KB) and from `verifier.multipaz.org` (`x509_san_dns`, no `aud`, no `state`, a 13-octet leaf serial, and the `haip-vp://://?` link form), with their init/begin answers and `PROVENANCE.md`; for parsing tests under a faked clock at the capture instant | P5-03c |
 
 **Deferred (owner decision, 2026-11-15).** P5-03b records `iaca.pem`, `mdl-a` and `clock.txt` only. `mdl-b`, `pid`,
@@ -1108,6 +1111,30 @@ the reverted fixes are in `check-offer-wallet.mjs` sections 20b, 21, 22, 25 and 
 - *Also corrected*: the RFC 5280 citations (an unprocessed critical extension is §4.2, §6.1.4 (o) and §6.1.5 (f), not
   "§6.1.3 (g)", which does not exist; keyCertSign is §6.1.4 (n)), and 4.12's "three serials with the top bit set",
   which is one (`other`).
+
+**Review round 4.** An independent GPT-6.1 Sol review found one major and two minors in R10 and R1; each is fixed here,
+and `check-offer-wallet.mjs` sections 20b, 21 and 27 hold the checks that fail on `74769308`'s page scripts (15 of the
+section-20b checks, and 4 of the link and paste checks).
+
+- *The leaf's purpose list binds the key whether or not the extension is critical* (major). `certificateFault` ran the
+  RFC 5280 §4.2.1.12 purpose check only when `extKeyUsageCritical` was set, so a correctly signed request whose leaf
+  carried a **non-critical** codeSigning-only extendedKeyUsage was accepted. Section 4.2.1.12 has no criticality
+  condition: "If the extension is present, then the certificate MUST only be used for one of the purposes indicated".
+  Criticality is §4.2's separate question - whether a reader that cannot process the extension must refuse the
+  certificate - and this page does process extendedKeyUsage. A present extension must now name one of `LEAF_PURPOSES`,
+  while a leaf with no extendedKeyUsage is unaffected. New fixtures `codesign-noncrit-leaf` (refused, also through a
+  request object) and `mdocreader-noncrit-leaf` (kept); the decision log's 2026-11-16 row is corrected.
+- *A BIT STRING is validated before keyUsage is interpreted* (minor). The parser skipped the unused-bits octet and read
+  the bits directly, so a keyUsage declaring eight unused bits - and re-signed by the CA, so only the encoding was wrong
+  - still validated. `namedBitString` now requires the primitive form, at least one content octet, an unused-bit count
+  of 0-7 (0 when the bit string is empty), zero padding bits, and no trailing zero octet (X.690 §8.6, §11.2), and it
+  refuses the certificate by name. Five CA-signed fixtures carry the shapes: `keyusage-unused8-leaf`,
+  `keyusage-padding-leaf`, `keyusage-trailing-zero-leaf`, `keyusage-no-count-leaf`, `keyusage-empty-unused-leaf`; the
+  constructed form is reached by an in-place rewrite of `verifier`.
+- *The 8 KiB link limit is not the request-object limit* (minor). `parseLink` applied the 8 KiB invocation-link limit
+  before recognising a standalone compact JWS, so pasting the committed 23,084-byte EUDI request object was refused
+  under R1. A compact JWS is now recognised first and held to the 64 KiB request-object limit; a link keeps 8 KiB, and a
+  JWS over 64 KiB is still refused - through `parseLink` and through the wallet page's paste field.
 
 **Non-goals.** DCQL, consent, the response, the relay (P5-03f), scanning (P5-03g).
 
