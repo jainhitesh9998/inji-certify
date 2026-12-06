@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,16 +40,18 @@ import java.util.regex.Pattern;
  * bytes it wrote.
  *
  * <p>Another test-only verifier can read its own {@code .gaps} files with the same format and the same exact both ways
- * rule by handing over its registry ({@link #parse(String, String, Map)}): {@code certify-testkit-sdjwt} does exactly
- * that for the SD-JWT VC gate (N-02a), whose codes are disjoint from these. The default registry is the mDoc one, so
- * nothing about the mDoc gate changes.
+ * rule by handing over its registry and the problems of it no line may ever declare
+ * ({@link #parse(String, String, Map, Set)}): {@code certify-testkit-sdjwt} does exactly that for the SD-JWT VC gate
+ * (N-02a), whose codes are disjoint from these. The default registry is the mDoc one, so nothing about the mDoc gate
+ * changes.
  */
 public final class AcceptedGaps {
 
     /**
      * One accepted problem: a check, one of its problem codes, and why it cannot pass yet. The public constructor holds
      * it to the mDoc gate's registries, as it always has; a gap of another gate's registry is made by the
-     * {@link AcceptedGaps} that carries that registry ({@link #none(Map)}, {@link #parse(String, String, Map)}).
+     * {@link AcceptedGaps} that carries that registry ({@link #none(Map, Set)},
+     * {@link #parse(String, String, Map, Set)}).
      */
     public static final class Gap {
 
@@ -66,14 +69,16 @@ public final class AcceptedGaps {
 
         /** A gap of the mDoc gate: a check and problem code of {@link IndependentMdocVerifier} or the status list's. */
         public Gap(String check, String code, String reason) {
-            this(check, code, reason, MDOC_REGISTRY);
+            this(check, code, reason, MDOC_REGISTRY, Set.of());
         }
 
         /**
          * Holds the gap to {@code registry}: a known check, a known problem code of it (a parameterised code with its
-         * parameter), the status-list rule that only a malformed reference is declarable, and a reason.
+         * parameter), the status-list rule that only a malformed reference is declarable, no code the registry marks
+         * {@code neverDeclarable}, and a reason.
          */
-        private Gap(String check, String code, String reason, Map<String, List<String>> registry) {
+        private Gap(String check, String code, String reason, Map<String, List<String>> registry,
+                    Set<String> neverDeclarable) {
             List<String> codes = check == null ? null : registry.get(check);
             if (codes == null) {
                 throw new IllegalArgumentException("unknown check " + check + "; the verifiers run "
@@ -88,6 +93,11 @@ public final class AcceptedGaps {
                         + ".gaps line: only " + DECLARABLE_STATUS_LIST_GAP + " is declarable, because a status list that "
                         + "fails any other check is a defect the sample must not ship (M-11e's samples pass with no "
                         + "statusList.* gap)");
+            }
+            if (neverDeclarable.contains(keyOf(check, code))) {
+                throw new IllegalArgumentException("the problem " + keyOf(check, code) + " can never be a .gaps line: "
+                        + "its verifier reports it when the rule was not verified at all, so accepting it would pass "
+                        + "bytes nobody checked; the defect behind it has to be fixed instead");
             }
             if (reason == null || reason.isBlank()) {
                 throw new IllegalArgumentException("the gap " + check + ":" + code + " needs a reason");
@@ -143,30 +153,45 @@ public final class AcceptedGaps {
     private final Map<String, Gap> gaps;
     /** The check-to-codes table this sidecar's lines are validated against, mDoc checks included. */
     private final Map<String, List<String>> registry;
+    /** The {@code check:code} problems the registry's verifier reports but no line may ever declare. */
+    private final Set<String> neverDeclarable;
 
-    private AcceptedGaps(Map<String, Gap> gaps, Map<String, List<String>> registry) {
+    private AcceptedGaps(Map<String, Gap> gaps, Map<String, List<String>> registry, Set<String> neverDeclarable) {
         this.gaps = Collections.unmodifiableMap(gaps);
         this.registry = registry;
+        this.neverDeclarable = neverDeclarable;
     }
 
     /** The mDoc gate's registries: the credential's checks and its status list's. */
     public static AcceptedGaps none() {
-        return none(Map.of());
+        return none(Map.of(), Set.of());
     }
 
     /**
      * As {@link #none()}, with {@code extra} checks and codes a gate of another format declared: the SD-JWT VC verifier
      * brings its own registry this way (N-02a), and its check names are disjoint from the mDoc ones.
+     * {@code neverDeclarable} names the {@code check:code} problems of {@code extra} that no sidecar line may declare:
+     * the verifier reports them when a rule could not be verified at all (an SD-JWT presentation whose signature no key
+     * could check), so a gap would accept unverified bytes. Every entry must be a problem code of {@code extra}, so a
+     * misspelt entry cannot quietly protect nothing; a caller that brings a registry always states the set, even empty.
      */
-    public static AcceptedGaps none(Map<String, List<String>> extra) {
+    public static AcceptedGaps none(Map<String, List<String>> extra, Set<String> neverDeclarable) {
         List<String> overlap = extra.keySet().stream().filter(MDOC_REGISTRY::containsKey).sorted().toList();
         if (!overlap.isEmpty()) {
             throw new IllegalArgumentException("the extra registry names the mDoc gate's checks " + overlap + ": a "
                     + ".gaps line must have exactly one owner, so another gate's checks are disjoint from these");
         }
+        for (String key : neverDeclarable) {
+            int colon = key.indexOf(':');
+            List<String> codes = colon < 0 ? null : extra.get(key.substring(0, colon));
+            if (codes == null || !isProblemCode(codes, key.substring(colon + 1))) {
+                throw new IllegalArgumentException("the never-declarable problem " + key + " is not a problem code of "
+                        + "the extra registry " + List.copyOf(extra.keySet()));
+            }
+        }
         Map<String, List<String>> merged = new LinkedHashMap<>(MDOC_REGISTRY);
         merged.putAll(extra);
-        return new AcceptedGaps(new LinkedHashMap<>(), Collections.unmodifiableMap(merged));
+        return new AcceptedGaps(new LinkedHashMap<>(), Collections.unmodifiableMap(merged), Set.copyOf(neverDeclarable));
     }
 
     private static Map<String, List<String>> mdocRegistry() {
@@ -193,17 +218,17 @@ public final class AcceptedGaps {
     public AcceptedGaps without(String check) {
         Map<String, Gap> copy = new LinkedHashMap<>(gaps);
         copy.values().removeIf(gap -> gap.check().equals(check));
-        return new AcceptedGaps(copy, registry);
+        return new AcceptedGaps(copy, registry, neverDeclarable);
     }
 
     /** This list plus a gap held to this list's registry. */
     private AcceptedGaps with(String check, String code, String reason) {
-        Gap gap = new Gap(check, code, reason, registry);
+        Gap gap = new Gap(check, code, reason, registry, neverDeclarable);
         Map<String, Gap> copy = new LinkedHashMap<>(gaps);
         if (copy.putIfAbsent(gap.key(), gap) != null) {
             throw new IllegalArgumentException("the gap " + gap.key() + " is declared twice");
         }
-        return new AcceptedGaps(copy, registry);
+        return new AcceptedGaps(copy, registry, neverDeclarable);
     }
 
     private static String keyOf(String check, String code) {
@@ -225,15 +250,17 @@ public final class AcceptedGaps {
 
     /** Parses a {@code .gaps} sidecar; {@code source} names it in the error. */
     public static AcceptedGaps parse(String text, String source) {
-        return parse(text, source, Map.of());
+        return parse(text, source, Map.of(), Set.of());
     }
 
     /**
      * As {@link #parse(String, String)}, with {@code extra} checks and codes: the registry of a verifier of another
-     * format, whose lines this sidecar may also carry.
+     * format, whose lines this sidecar may also carry, and the problems of it no line may declare
+     * ({@link #none(Map, Set)}).
      */
-    public static AcceptedGaps parse(String text, String source, Map<String, List<String>> extra) {
-        AcceptedGaps parsed = none(extra);
+    public static AcceptedGaps parse(String text, String source, Map<String, List<String>> extra,
+                                     Set<String> neverDeclarable) {
+        AcceptedGaps parsed = none(extra, neverDeclarable);
         String[] lines = text.split("\\R", -1);
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i].strip();

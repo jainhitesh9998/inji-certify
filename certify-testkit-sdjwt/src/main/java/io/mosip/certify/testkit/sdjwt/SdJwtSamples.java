@@ -41,7 +41,8 @@ import java.util.stream.Stream;
  *     <li>{@code <name>.typ} — the {@code typ} the surface declares ({@code dc+sd-jwt}, or {@code vc+sd-jwt} on the
  *     draft-13 compatibility surface);</li>
  *     <li>{@code <name>.gaps} — the problems this sample is known to have ({@link AcceptedGaps}, one
- *     {@code <check>:<code> # <reason>} line each);</li>
+ *     {@code <check>:<code> # <reason>} line each, read by {@link IndependentSdJwtVerifier#parseGaps}, which refuses a
+ *     {@link IndependentSdJwtVerifier#NEVER_DECLARABLE} code);</li>
  *     <li>{@code <name>.anchor.pem} — the trust anchor the verifier is given, when the deployment has one.</li>
  * </ul>
  *
@@ -93,8 +94,7 @@ public final class SdJwtSamples {
             Instant clock = Instant.parse(Files.readString(sidecar(directory, name, CLOCK)).strip());
             String typ = Files.readString(sidecar(directory, name, TYP)).strip();
             Path gapsFile = sidecar(directory, name, GAPS);
-            AcceptedGaps gaps = AcceptedGaps.parse(Files.readString(gapsFile), gapsFile.toString(),
-                    IndependentSdJwtVerifier.PROBLEM_CODES);
+            AcceptedGaps gaps = IndependentSdJwtVerifier.parseGaps(Files.readString(gapsFile), gapsFile.toString());
             Path anchor = directory.resolve(name + ANCHOR_PEM);
             return new Sample(name, sdjwt, compact, holder, keyBinding(directory, name), clock, typ, gaps,
                     Files.isRegularFile(anchor) ? Optional.of(readPem(anchor)) : Optional.empty());

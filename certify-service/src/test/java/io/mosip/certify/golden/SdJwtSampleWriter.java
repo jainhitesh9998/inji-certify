@@ -46,8 +46,9 @@ import java.util.stream.Stream;
  * Kotlin runtime must stay off certify-service's classpath (the same rule M-01's sample writer follows). The sidecar
  * format is the testkit's {@code AcceptedGaps}: one {@code <check>:<code> # <reason>} line per problem, the codes of
  * {@code IndependentSdJwtVerifier.PROBLEM_CODES}; the conformance module refuses an unknown check or code, a bare check
- * name and a line without a reason, and fails on a reported problem not declared here as well as on a declared one no
- * longer reported.
+ * name, a line without a reason and a code that is never declarable ({@code sdjwt.kb:signatureUnchecked}: a presentation
+ * whose signature no holder key could check), and fails on a reported problem not declared here as well as on a declared
+ * one no longer reported.
  */
 public final class SdJwtSampleWriter {
 
@@ -74,8 +75,9 @@ public final class SdJwtSampleWriter {
     private static final Gap NO_CNF_JWK = new Gap("sdjwt.kb", "noCnfJwk", "F3/N-03: with no cnf.jwk, Multipaz "
             + "SdJwtKb.verify cannot check the holder's presentation; the harness checks its claims and signature under "
             + "the did:jwk, and the gate reports the binding as unverified");
-    private static final Gap NO_SAN = new Gap("x5c.san", "noSan", "the signing leaf carries no URI or dNSName SAN, so it "
-            + "covers no iss (SD-JWT VC binds iss to a SAN, never to the subject CN); N-03/N-04 issue a SAN-bearing signer");
+    private static final Gap NO_SAN = new Gap("x5c.san", "noSan", "the signing leaf carries no URI or dNSName SAN, so "
+            + "nothing binds iss to it (SD-JWT VC -28 2.5 leaves the binding to the recipient's policy, and this gate binds "
+            + "iss through a SAN, never the subject CN: decision log 2026-12-07); N-03/N-04 issue a SAN-bearing signer");
 
     /**
      * The keymanager-signed samples: a master-key-signed leaf alone in {@code x5c} that is itself a CA (CA:TRUE pathlen:1,
@@ -96,8 +98,16 @@ public final class SdJwtSampleWriter {
             new Gap("cnf", "notJwk", CNF_KID),
             NO_CNF_JWK);
 
-    /** The {@code x509-file} dev CA sample: an anchor-free chain to a configured CA, no SAN and the same {@code cnf.kid}. */
-    public static final List<Gap> X509_FILE_GAPS = List.of(NO_SAN, new Gap("cnf", "notJwk", CNF_KID), NO_CNF_JWK);
+    /**
+     * The {@code x509-file} dev CA sample: an anchor-free chain to a configured CA, no SAN, the same {@code cnf.kid}, and
+     * a leaf whose basicConstraints Multipaz 0.102.0 cannot read, so its {@code validateVc} second opinion does not run.
+     */
+    public static final List<Gap> X509_FILE_GAPS = List.of(NO_SAN, new Gap("cnf", "notJwk", CNF_KID), NO_CNF_JWK,
+            new Gap("sdjwt.multipaz", "validateSkipped", "the x509-file signer encodes cA FALSE as an empty "
+                    + "basicConstraints SEQUENCE (the DER default, valid per RFC 5280 4.2.1.9), which Multipaz 0.102.0 "
+                    + "X509Cert.getBasicConstraints cannot read, so SdJwt.validateVc's second opinion does not run and the "
+                    + "JDK checks stand alone; the line goes when Multipaz reads it or N-03/N-04's signer omits the "
+                    + "extension"));
 
     private SdJwtSampleWriter() {}
 

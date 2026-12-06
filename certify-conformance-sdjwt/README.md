@@ -4,8 +4,10 @@ The cross-module SD-JWT VC conformance run of **N-02a**
 ([`docs/design/21-national-id-and-trust-samples.md`](../../docs/design/21-national-id-and-trust-samples.md), gap **G50**).
 It knows nothing about how a credential is written: it reads the `dc+sd-jwt` and `vc+sd-jwt` samples the service's tests
 record and verifies each one with [`certify-testkit-sdjwt`](../certify-testkit-sdjwt/README.md) — Multipaz for the compact
-serialization, the disclosure processing, the issuer JWS and the holder's presentation, JDK PKIX for the chain to the
-anchor and the leaf's profile.
+serialization, the issuer JWS and the disclosure processing (`SdJwt.verify` given the `x5c` leaf key), the KB-JWT's
+signature under the holder key `cnf` binds (`JsonWebSignature.verify`; every product sample binds a `did:jwk`
+`cnf.kid` today, so Multipaz's `SdJwtKb.verify`, which needs `cnf.jwk`, runs on the testkit's fixtures only until
+N-03), JDK PKIX for the chain to the anchor and the leaf's profile.
 
 **Test-only.** Never published (`maven.deploy.skip`, `skipPublishing`), and it must never appear on the runtime
 classpath of `certify-service`.
@@ -33,9 +35,11 @@ Declared gaps, per the N-02a specification:
 | Sample | Declared gaps | Why |
 | --- | --- | --- |
 | the five keymanager samples (`IssuanceGoldenTest-*`, `IssuanceGoldenCoreTest-*`, `D13GoldenReplayTest-d13`) | `x5c.anchor:noAnchorSupplied`, `x5c.leafProfile:isCa`, `x5c.leafProfile:keyCertSign`, `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk` | the `x5c` is the master-signed leaf alone and no trust anchor exists to hand over (G13); that leaf is itself a CA (CA:TRUE pathlen 1, keyCertSign); it names the deployment only in its subject CN, which never covers `iss`; the formatter binds the holder as `cnf.kid` (F3), so the presentation cannot be verified the standard way |
-| `PkiSdJwtIssuanceTest-x509file` | `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk` | the chain to the dev CA passes with the sample's anchor and the leaf is an end entity; the dev signer carries no SAN until N-03/N-04 issue a SAN-bearing one; the holder binding is the same `cnf.kid` |
+| `PkiSdJwtIssuanceTest-x509file` | `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk`, `sdjwt.multipaz:validateSkipped` | the chain to the dev CA passes with the sample's anchor and the leaf is an end entity; the dev signer carries no SAN until N-03/N-04 issue a SAN-bearing one; the holder binding is the same `cnf.kid`; the leaf encodes cA FALSE as an empty basicConstraints SEQUENCE, which Multipaz 0.102.0 cannot read, so `validateVc`'s second opinion does not run |
 
-N-03 and N-04 close them and delete the lines; a closed gap that stays declared fails the gate.
+N-03 and N-04 close them and delete the lines; a closed gap that stays declared fails the gate. Every sample's
+`cnf.kid` is a `did:jwk`, so the presentation's signature is checked under the key it encodes; a `cnf` from which no
+holder key can be resolved reports `sdjwt.kb:signatureUnchecked`, which no sidecar may declare.
 
 ## Run it after the tests that write the samples
 

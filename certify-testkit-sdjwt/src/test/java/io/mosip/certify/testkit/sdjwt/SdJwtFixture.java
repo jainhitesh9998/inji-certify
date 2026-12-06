@@ -6,6 +6,8 @@
 package io.mosip.certify.testkit.sdjwt;
 
 import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.JWSObject;
+import com.nimbusds.jose.Payload;
 import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
@@ -120,6 +122,18 @@ final class SdJwtFixture {
         SignedJWT jwt = new SignedJWT(JWSHeader.parse(headerJson.toString()), JWTClaimsSet.parse(payload.toString()));
         jwt.sign(new ECDSASigner((ECPrivateKey) key.getPrivate()));
         return jwt.serialize();
+    }
+
+    /**
+     * An SD-JWT whose payload bytes are exactly {@code payloadJson}, signed by {@code key} over {@code cert}'s x5c: for a
+     * claim Nimbus's claims parser would refuse (a non-string {@code iss}).
+     */
+    static String signRaw(String payloadJson, KeyPair key, X509Certificate cert) throws Exception {
+        JSONObject headerJson = new JSONObject().put("typ", "dc+sd-jwt").put("alg", "ES256")
+                .put("x5c", new JSONArray().put(certificateBase64(cert)));
+        JWSObject jws = new JWSObject(JWSHeader.parse(headerJson.toString()), new Payload(payloadJson));
+        jws.sign(new ECDSASigner((ECPrivateKey) key.getPrivate()));
+        return jws.serialize();
     }
 
     /**

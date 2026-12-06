@@ -17,8 +17,12 @@ import java.time.Duration;
  *                    which one its bytes are, and a credential that answers the other typ on that surface is a defect.
  * @param kbMaxAge    how long before the verification time a KB-JWT {@code iat} may lie (RFC 9901 7.3: the verifier
  *                    decides the acceptable window); a presentation older than this is a replay
+ * @param requireIss  whether this verifier's policy demands an {@code iss} claim. SD-JWT VC -28 2.2.2.3 (and -13 3.2.2.2,
+ *                    the revision HAIP 1.0 pins) makes {@code iss} OPTIONAL, and with an {@code x5c} key the issuer is
+ *                    the end-entity certificate's subject (-28 2.5), so an absent {@code iss} passes {@code x5c.san}
+ *                    unless this is set; set, it is {@code x5c.san:noIss}
  */
-public record Options(String expectedTyp, Duration kbMaxAge) {
+public record Options(String expectedTyp, Duration kbMaxAge, boolean requireIss) {
 
     public static final String TYP_DC_SD_JWT = "dc+sd-jwt";
     public static final String TYP_VC_SD_JWT = "vc+sd-jwt";
@@ -41,11 +45,16 @@ public record Options(String expectedTyp, Duration kbMaxAge) {
 
     /** A surface that declares another typ: the draft-13 {@code vc+sd-jwt} compatibility surface. */
     public static Options strict(String expectedTyp) {
-        return new Options(expectedTyp, KB_MAX_AGE);
+        return new Options(expectedTyp, KB_MAX_AGE, false);
     }
 
     /** These options with another KB-JWT window. */
     public Options withKbMaxAge(Duration maxAge) {
-        return new Options(expectedTyp, maxAge);
+        return new Options(expectedTyp, maxAge, requireIss);
+    }
+
+    /** These options with a policy that demands {@code iss} (an absent one is {@code x5c.san:noIss}). */
+    public Options withIssRequired() {
+        return new Options(expectedTyp, kbMaxAge, true);
     }
 }

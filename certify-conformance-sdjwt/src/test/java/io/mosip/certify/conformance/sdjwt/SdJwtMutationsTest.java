@@ -13,7 +13,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
-import io.mosip.certify.testkit.mdoc.AcceptedGaps;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
@@ -155,7 +154,7 @@ class SdJwtMutationsTest {
         SdJwtSamples.Sample sample = new SdJwtSamples.Sample("Synthetic-oid4vci", directory.resolve("x.sdjwt"),
                 "eyJhbGciOiJFUzI1NiJ9.e30.c2ln~", new ECKeyGenerator(Curve.P_256).generate().toPublicJWK(),
                 Optional.empty(), Instant.parse("2026-12-07T00:00:00Z"), Options.TYP_DC_SD_JWT,
-                AcceptedGaps.none(IndependentSdJwtVerifier.PROBLEM_CODES)
+                IndependentSdJwtVerifier.noGaps()
                         .gap("cnf", "notJwk", "the formatter binds cnf.kid")
                         .gap("sdjwt.kb", "noCnfJwk", "no cnf.jwk to verify the presentation against"),
                 Optional.empty());
@@ -174,8 +173,8 @@ class SdJwtMutationsTest {
                 "the stale anchor is gone; another mutation's file is not touched");
         assertEquals(2, second.get("synthetic.gaps").lines().filter(line -> !line.startsWith("#")).count(),
                 "each gap once: " + second.get("synthetic.gaps"));
-        assertEquals(sample.gaps().gaps().keySet(), AcceptedGaps.parse(second.get("synthetic.gaps"), "synthetic.gaps",
-                IndependentSdJwtVerifier.PROBLEM_CODES).gaps().keySet(), "the sidecar reads back as the base's gaps");
+        assertEquals(sample.gaps().gaps().keySet(), IndependentSdJwtVerifier.parseGaps(second.get("synthetic.gaps"),
+                "synthetic.gaps").gaps().keySet(), "the sidecar reads back as the base's gaps");
     }
 
     static Map<String, String> contents(Path directory) throws IOException {
