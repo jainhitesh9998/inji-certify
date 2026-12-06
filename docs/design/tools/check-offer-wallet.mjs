@@ -2652,7 +2652,7 @@ await section("20b. what the page refuses rather than ignores: critical extensio
 
     // X.690 sections 8.6 and 11.2: keyUsage is a named bit list, and DER writes a BIT STRING primitive, with its
     // unused-bit count as the first content octet (0 to 7, and 0 when there is no data octet), its padding bits zero, and
-    // its trailing zero octets removed. Every one of those is a second spelling of the same bits, so the BIT STRING is
+    // its trailing zero bits removed. Every one of those is a second spelling of the same bits, so the BIT STRING is
     // validated before a bit is interpreted. Five committed leaves carry digitalSignature written in a shape DER does not
     // allow and each one is signed by the fixture CA (the check below proves the signature is a real one), so the encoding
     // alone is what the page refuses - the reviewer's reproduction was that all of them validated.
@@ -2682,7 +2682,7 @@ await section("20b. what the page refuses rather than ignores: critical extensio
     parseRefuses("a keyUsage BIT STRING whose padding bits are not zero", fixtureDer("keyusage-padding-leaf"),
         /keyUsage names 7 unused bits and its padding bits are not zero/);
     parseRefuses("a keyUsage BIT STRING ending in a zero octet", fixtureDer("keyusage-trailing-zero-leaf"),
-        /keyUsage ends in a zero octet/);
+        /keyUsage ends in a zero bit/);
     parseRefuses("a keyUsage BIT STRING with no unused-bits octet", fixtureDer("keyusage-no-count-leaf"),
         /keyUsage carries no unused-bits octet/);
     parseRefuses("an empty keyUsage BIT STRING that declares unused bits", fixtureDer("keyusage-empty-unused-leaf"),
@@ -2695,6 +2695,22 @@ await section("20b. what the page refuses rather than ignores: critical extensio
             .find((candidate) => X509.oid(der, X509.children(der, candidate)[0]) === "2.5.29.15");
         bytes[X509.children(der, extension).at(-1).contentStart] = 0x23;
     }), /keyUsage is a constructed BIT STRING/);
+    // X.690 section 11.2.2 is about bits, not octets: the last written bit must be set. Two same-length rewrites of the
+    // verifier's `03 02 07 80` (digitalSignature, 7 unused): `03 02 00 80` writes the same bit followed by seven zero
+    // bits, and `03 02 06 80` writes it followed by one zero bit. Neither final octet is zero, and both are refused.
+    const keyUsageRewrite = (unusedBits) => rewritten("verifier", (bytes) => {
+        const der = fixtureDer("verifier");
+        const wrapper = tbsFieldsOf(der).find((field) => field.cls === 2 && field.tag === 3);
+        const extension = X509.children(der, X509.children(der, wrapper)[0])
+            .find((candidate) => X509.oid(der, X509.children(der, candidate)[0]) === "2.5.29.15");
+        const bitString = X509.children(der, extension).at(-1).contentStart;
+        if (hex(bytes.subarray(bitString, bitString + 4)) !== "03020780") throw new Error("verifier keyUsage moved");
+        bytes[bitString + 2] = unusedBits;
+    });
+    parseRefuses("a keyUsage BIT STRING declaring no unused bits whose last seven bits are zero", keyUsageRewrite(0),
+        /keyUsage ends in a zero bit/);
+    parseRefuses("a keyUsage BIT STRING declaring 6 unused bits whose last written bit is zero", keyUsageRewrite(6),
+        /keyUsage ends in a zero bit/);
     equal("and the unrewritten leaf's keyUsage still reads as its one bit",
         [X509.parse(fixtureDer("verifier")).keyUsage, X509.parse(fixtureDer("ca")).keyUsage],
         [["digitalSignature"], ["keyCertSign", "cRLSign"]]);

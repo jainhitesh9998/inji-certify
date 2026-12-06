@@ -366,8 +366,9 @@ var X509 = (function () {
    * - the first content octet is the unused-bit count, so there is at least one, and it is 0 to 7 (section 8.6.2.2);
    * - an empty bit string declares no unused bits (section 8.6.2.3);
    * - the unused (padding) bits of the final octet are zero (section 11.2);
-   * - a named bit list carries no trailing zero octet, because a set bit with the fewest octets is the only encoding of
-   *   the same value (section 11.2.2).
+   * - a named bit list carries no trailing zero bit, so its last written bit (the one just above the padding) is set:
+   *   the fewest bits that hold the highest set bit are the only encoding of the same value (section 11.2.2). That
+   *   refuses a trailing zero octet, an all-zero final octet, and a non-zero final octet with a zero bit above the padding.
    *
    * Every one of those is a second spelling of the same bits, and a reader that skipped them would accept a certificate
    * whose keyUsage says something other than what its bits appear to say: `08 80` declares eight unused bits in a one
@@ -396,8 +397,10 @@ var X509 = (function () {
     if (padding !== 0) {
       throw new Error(what + " names " + unused + " unused bits and its padding bits are not zero (X.690 section 11.2)");
     }
-    if (data[data.length - 1] === 0) {
-      throw new Error(what + " ends in a zero octet, and a named bit list is written with its trailing zero bits removed "
+    // the last bit written, the one just above the padding, must be a set bit: a trailing zero octet ends in a zero bit,
+    // and so does `03 02 06 80`, whose final octet is not zero but whose last written bit is
+    if (((data[data.length - 1] >> unused) & 1) === 0) {
+      throw new Error(what + " ends in a zero bit, and a named bit list is written with its trailing zero bits removed "
         + "(X.690 section 11.2.2)");
     }
     return { data: data, unused: unused };
