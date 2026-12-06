@@ -410,9 +410,10 @@ def verify_chain(token, iaca, at, report):
         report.done("statusList.chain", f"issued by {iaca.subject.rfc4514_string()}")
 
 
-def verify_issuance_chain(token, issuer_auth_chain, report):
+def verify_issuance_chain(token, issuer_auth_chain, report, mdoc_given=False):
     if issuer_auth_chain is None:
-        report.skipped("statusList.issuanceChain", "no --mdoc gives the IssuerAuth chain")
+        report.skipped("statusList.issuanceChain", "the --mdoc's IssuerAuth chain cannot be read (statusList.mso)"
+                       if mdoc_given else "no --mdoc gives the IssuerAuth chain")
         return
     if not token.x5chain:
         report.skipped("statusList.issuanceChain", "no readable x5chain")
@@ -466,7 +467,8 @@ def verify_claims(token, uri, at, report):
 def verify_list(token, uri, idx, expected_status, report):
     if idx is None:
         report.skipped("statusList.list", "no status reference names an index: the credential's status.status_list "
-                                           "could not be read and no --idx was given")
+                                           "is unreadable or absent (statusList.mso says which), and no --idx was "
+                                           "given")
         return
     claims = token.claims or {}
     status_list = claims.get(65533)
@@ -503,11 +505,12 @@ def verify_list(token, uri, idx, expected_status, report):
     report.done("statusList.list", f"{capacity} statuses, status {status} at {idx}")
 
 
-def verify_signer_purpose(token, issuer_auth_chain, report):
+def verify_signer_purpose(token, issuer_auth_chain, report, mdoc_given=False):
     """Credo's `assertStatusListSignerKeyPurpose` (1.4-25): a list key that is not the credential's own key needs the
     status-signing EKU and digitalSignature; a list signed by the mDL's Document Signer needs neither."""
     if issuer_auth_chain is None:
-        report.skipped("statusList.signerPurpose", "no --mdoc to compare the signer with")
+        report.skipped("statusList.signerPurpose", "the --mdoc's IssuerAuth chain cannot be read (statusList.mso)"
+                       if mdoc_given else "no --mdoc to compare the signer with")
         return
     if not token.x5chain or not issuer_auth_chain:
         report.skipped("statusList.signerPurpose", "no readable x5chain")
@@ -609,7 +612,13 @@ def read_mdoc(blob, uri, idx, report):
         report.failed("statusList.mso", "malformed", problem)
         return chain, None
     if reference is None:
-        report.skipped("statusList.mso", "the MSO carries no status.status_list")
+        # valid for the credential (no status, or an IdentifierList only), but this run was handed a list to check
+        # against it: a credential that names no status_list cannot establish the reference, and a SKIP here would
+        # let the CLI exit 0 for a list that is not its list (M-11f review round 3). The Java harness's sample-side
+        # mso check, which has no list in hand, keeps treating an absent reference as valid.
+        report.failed("statusList.mso", "malformed",
+                      "the credential's MSO names no status.status_list, so it names no list and no index: the list "
+                      "supplied is not this credential's list")
         return chain, None
     if uri is not None and reference["uri"] != uri:
         report.failed("statusList.mso", "malformed",
@@ -678,10 +687,10 @@ def verify(body, content_type, uri=None, idx=None, iaca_pem=None, mdoc=None, exp
     verify_x5chain(token, report)
     verify_signature(token, report)
     verify_chain(token, iaca, at, report)
-    verify_issuance_chain(token, issuer_auth_chain, report)
+    verify_issuance_chain(token, issuer_auth_chain, report, mdoc is not None)
     verify_claims(token, uri, at, report)
     verify_list(token, uri, idx, expected_status, report)
-    verify_signer_purpose(token, issuer_auth_chain, report)
+    verify_signer_purpose(token, issuer_auth_chain, report, mdoc is not None)
     return report
 
 

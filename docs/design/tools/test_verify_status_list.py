@@ -84,7 +84,9 @@ class Fixture:
 
     def __init__(self):
         self.iaca_key, self.dsc_key = key(), key()
-        self.iaca = certificate(self.iaca_key, name("Lorem Ipsum Demo IACA"), ca=True)
+        # pathLen 0, as the real IACA (ISO/IEC 18013-5 Annex B): the passing fixture chain then proves an IACA with
+        # pathLen 0 may issue the Document Signer directly (M-11f review round 3)
+        self.iaca = certificate(self.iaca_key, name("Lorem Ipsum Demo IACA"), ca=True, path_length=0)
         self.dsc = certificate(self.dsc_key, name("Lorem Ipsum Demo Document Signer"), issuer=self.iaca.subject,
                                issuer_key=self.iaca_key, eku=[EKU_MDL_DS])
 
@@ -365,7 +367,9 @@ class Case(unittest.TestCase):
                                  ({"status_list": {"uri": URI}}, ["malformed"]),
                                  ({"status_list": {"idx": 3, "uri": ""}}, ["malformed"]),
                                  ({"status_list": "nope"}, ["malformed"]), ("broken", ["malformed"]),
-                                 (None, []), ({"identifier_list": {"id": b"x", "uri": URI}}, [])):
+                                 # a credential that names no Token Status List cannot be the one this list is checked
+                                 # against (M-11f review round 3): absent and IdentifierList-only both fail
+                                 (None, ["malformed"]), ({"identifier_list": {"id": b"x", "uri": URI}}, ["malformed"])):
             self.mdoc_path.write_bytes(self.f.mdoc(status=status))
             report = self.report(self.f.token())
             self.assertEqual(expected, report.problem_codes("statusList.mso"), status)
@@ -475,6 +479,28 @@ class Case(unittest.TestCase):
         self.assertEqual(1, status, printed)
         self.assertIn("FAIL statusList.mso:malformed", printed)
         self.assertNotIn("PASS statusList.list", printed, "no index was established, so the list is not a pass")
+
+    def test_the_command_line_fails_an_mdoc_that_names_no_status_list(self):
+        # with --idx and --uri too: the caller's reference is not the credential's, so nothing establishes it
+        good = self.directory / "no-status-mdoc.cwt"
+        good.write_bytes(self.f.token())
+        for status in (None, {"identifier_list": {"id": b"x", "uri": URI}}):
+            for extra in ([], ["--idx", str(IDX), "--uri", URI]):
+                self.mdoc_path.write_bytes(self.f.mdoc(status=status))
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    exit_status = v.main(["--list", str(good), "--content-type", v.MEDIA_TYPE, "--mdoc",
+                                          str(self.mdoc_path), "--iaca", str(self.iaca_path), "--at", NOW.isoformat()]
+                                         + extra)
+                printed = output.getvalue()
+                self.assertEqual(1, exit_status, (status, extra, printed))
+                self.assertIn("FAIL statusList.mso:malformed", printed)
+
+    def test_an_unreadable_mdoc_is_named_in_the_checks_it_leaves_undecided(self):
+        self.mdoc_path.write_bytes(b"not an IssuerSigned")
+        report = self.report(self.f.token())
+        for check in ("statusList.issuanceChain", "statusList.signerPurpose"):
+            self.assertIn("cannot be read", report.unchecked[check], check)
 
     # ---- what the run did not give the tool to decide ------------------------------------------------------------
 
