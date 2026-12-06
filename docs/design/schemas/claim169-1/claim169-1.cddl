@@ -19,6 +19,12 @@
 ; 8.3.2.1.2.2). Every rule below cites the Claim 169 key it carries, or says
 ; "profile rule" where the restriction is ours and not Claim 169's (Claim 169
 ; section 3.1: "All the fields here are optional").
+;
+; Keys 16 "Binary Image" and 17 "Binary Image Format" are not in the profile:
+; Claim 169 1.2.1 marks both "Deprecated - Use Object #62 instead", and the
+; owner dropped them on 2026-12-07 (N-01 finding F-N01-1, option (b); D-N2).
+; The map below is closed, so an element for either is refused like any
+; other unknown element; the face travels only in key 62.
 
 claim169-1-elements = {
   ; ---- mandatory in the profile (profile rule) ----
@@ -44,7 +50,6 @@ claim169-1-elements = {
   ? "locationCode" => c169-locationCode,          ; key 21
   ? "legalStatus" => c169-legalStatus,            ; key 22
   c169-secondary-name,                            ; keys 19 and 20
-  c169-deprecated-photo,                          ; keys 16 and 17 (deprecated in 1.2.1)
 }
 
 ; Key 19 requires key 20 (profile rule: a secondary-language name is
@@ -54,18 +59,6 @@ c169-secondary-name = (
   "secondaryLanguage" => c169-language            ; key 20
   //
   ? "secondaryLanguage" => c169-language          ; key 20
-)
-
-; Keys 16 and 17 are "Deprecated - Use Object #62 instead" in 1.2.1 and are
-; kept only because D-N2 lists keys 1 to 17 (see README, finding F-N01-1).
-; Key 16 requires key 17 (profile rule); key 17 is fixed to 1 (JPEG) by the
-; JPEG-only rule. Claim 169 1.2.1 types key 16 as tstr; a JPEG in an mdoc is
-; a bstr (profile rule, as the reference decoder does).
-c169-deprecated-photo = (
-  "photo" => bstr,                                ; key 16
-  "photoFormat" => 1                              ; key 17: 1 = JPEG
-  //
-  ()
 )
 
 ; ---- value types ----

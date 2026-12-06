@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:io.mosip.certify:profile:claim169-1:schema",
   "title": "claim169-1: national-ID claims using the MOSIP Claim 169 vocabulary (SD-JWT VC)",
-  "description": "Validates the JSON object an SD-JWT VC payload becomes after its disclosures are processed (RFC 9901 section 7.1; _sd and _sd_alg removed). Written by hand from MOSIP '169 - QR Code Specifications' 1.2.1 (5 May 2026), section 3.1, and draft-ietf-oauth-sd-jwt-vc-28 section 2.2.2.3; never generated from Java. Claim names follow the canonical decode schema of the reference decoder claim169 0.3.0 (idpass/claim-169). Rules marked 'profile rule' restrict Claim 169, whose section 3.1 makes every field optional. Patterns, not 'format' or 'contentEncoding', carry each check, because the 2020-12 format and content vocabularies are annotations unless a validator opts in.",
+  "description": "Validates the JSON object an SD-JWT VC payload becomes after its disclosures are processed (RFC 9901 section 7.1; _sd and _sd_alg removed). Written by hand from MOSIP '169 - QR Code Specifications' 1.2.1 (5 May 2026), section 3.1, and draft-ietf-oauth-sd-jwt-vc-28 section 2.2.2.3; never generated from Java. Claim names follow the canonical decode schema of the reference decoder claim169 0.3.0 (idpass/claim-169). Rules marked 'profile rule' restrict Claim 169, whose section 3.1 makes every field optional. Claim 169 keys 16 'Binary Image' and 17 'Binary Image Format' ('Deprecated - Use Object #62 instead' in 1.2.1) are not in the profile (owner decision 2026-12-07, N-01 finding F-N01-1 (b)), so additionalProperties false refuses them like any other unknown claim. Patterns, not 'format' or 'contentEncoding', carry each check, because the 2020-12 format and content vocabularies are annotations unless a validator opts in.",
   "type": "object",
   "allOf": [
     { "$ref": "#/$defs/envelope" },
@@ -15,7 +15,7 @@
     "firstName": true, "middleName": true, "lastName": true,
     "dateOfBirth": true, "gender": true, "address": true, "email": true,
     "phone": true, "nationality": true, "maritalStatus": true,
-    "guardian": true, "photo": true, "photoFormat": true,
+    "guardian": true,
     "secondaryFullName": true, "secondaryLanguage": true,
     "locationCode": true, "legalStatus": true, "countryOfIssuance": true,
     "face": true, "issuingAuthority": true
@@ -70,16 +70,6 @@
         "nationality": { "description": "Claim 169 key 13 'Nationality': Claim 169 allows two- or three-letter ISO 3166 codes; the profile takes ISO 3166-1 alpha-2 (profile rule, D-N29).", "$ref": "#/$defs/iso3166-alpha2" },
         "maritalStatus": { "description": "Claim 169 key 14 'Marital Status': 1 Unmarried, 2 Married, 3 Divorced.", "type": "integer", "enum": [1, 2, 3] },
         "guardian": { "description": "Claim 169 key 15 'Guardian': name or id of the guardian.", "$ref": "#/$defs/nonEmptyString" },
-        "photo": {
-          "description": "Claim 169 key 16 'Binary Image', deprecated in 1.2.1 ('Use Object #62 instead'); kept because D-N2 lists keys 1 to 17. Standard base64 (RFC 4648 section 4).",
-          "deprecated": true,
-          "$ref": "#/$defs/base64Jpeg"
-        },
-        "photoFormat": {
-          "description": "Claim 169 key 17 'Binary Image Format', deprecated in 1.2.1; the profile accepts 1 (JPEG) only.",
-          "deprecated": true,
-          "const": 1
-        },
         "secondaryFullName": { "description": "Claim 169 key 19 'Full Name - Secondary Language'.", "$ref": "#/$defs/nonEmptyString" },
         "secondaryLanguage": { "description": "Claim 169 key 20 'Secondary Language': three-letter ISO 639-3 code.", "$ref": "#/$defs/iso639-3" },
         "locationCode": { "description": "Claim 169 key 21 'Location Code': Geo Location/Code (no format in Claim 169).", "$ref": "#/$defs/nonEmptyString" },
@@ -94,8 +84,7 @@
         "issuingAuthority": { "description": "Not Claim 169: document metadata (doc 21 section 2.3.1).", "$ref": "#/$defs/nonEmptyString" }
       },
       "dependentRequired": {
-        "secondaryFullName": ["secondaryLanguage"],
-        "photo": ["photoFormat"]
+        "secondaryFullName": ["secondaryLanguage"]
       }
     },
     "faceEntry": {

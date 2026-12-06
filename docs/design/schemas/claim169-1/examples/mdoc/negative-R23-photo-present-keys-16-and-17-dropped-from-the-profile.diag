@@ -1,23 +1,4 @@
 {
-  "iss": "https://issuer.example.org/oid4vci",
-  "vct": "https://vct.example.org/national-id/v1.json",
-  "vct#integrity": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-  "cnf": {
-    "jwk": {
-      "kty": "EC",
-      "crv": "P-256",
-      "x": "TCAER19Zvu3OHF4j4W4vfSVoHIP1ILilDls7vCeGemc",
-      "y": "ZxjiWWbZMQGHVWKVQ4hbSIirsVfuecCE6t4jT9F2HZQ"
-    }
-  },
-  "iat": 1764892800,
-  "exp": 1767484800,
-  "status": {
-    "status_list": {
-      "idx": 7,
-      "uri": "https://issuer.example.org/status/1"
-    }
-  },
   "id": "TEST-NID-0001",
   "version": "1.0",
   "language": "eng",
@@ -25,7 +6,7 @@
   "firstName": "Asha",
   "middleName": "Devi",
   "lastName": "Rao",
-  "dateOfBirth": "1990-01-01",
+  "dateOfBirth": 1004("1990-01-01"),
   "gender": 2,
   "address": "12 Example Street\nBengaluru\nKarnataka\n560001",
   "email": "asha.rao@example.org",
@@ -33,7 +14,8 @@
   "nationality": "IN",
   "maritalStatus": 1,
   "guardian": "Ravi Kumar Example",
-  "photo": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
+  "photo": h'FFD8FFE000104A46494600010100000100010000FFD9',
+  "photoFormat": 1,
   "secondaryFullName": "ಆಶಾ ರಾವ್",
   "secondaryLanguage": "kan",
   "locationCode": "7J4VWHP6+XX",
@@ -41,7 +23,7 @@
   "countryOfIssuance": "IN",
   "face": [
     {
-      "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
+      "data": h'FFD8FFE000104A46494600010100000100010000FFD9',
       "format": 0,
       "subFormat": 1,
       "issuer": "Lorem Ipsum Demo (TEST ONLY)"
