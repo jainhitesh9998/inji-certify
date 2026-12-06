@@ -9,7 +9,6 @@ import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
-import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import org.bouncycastle.asn1.x500.X500Name;
@@ -20,34 +19,49 @@ import org.bouncycastle.asn1.x509.GeneralNames;
 import org.bouncycastle.asn1.x509.KeyUsage;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPrivateKey;
+import java.security.interfaces.ECPublicKey;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Base64;
 import java.util.Date;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * A credential the verifier's own tests control end to end: an issuer CA, a leaf it signed (self-issued only when a test
- * asks for it), a holder key, one disclosure and a JWS the fixture signs. Nothing here is Certify's issuer code — these
- * fixtures exist so each check can be made to fail on its own code, which the samples the product emits never do.
+ * asks for it), a holder key, one disclosure and a JWS the fixture signs, and the holder's presentation of it. Nothing
+ * here is Certify's issuer code — these fixtures exist so each check can be made to fail on its own code, which the
+ * samples the product emits never do.
+ *
+ * <p>The leaf carries no basicConstraints extension (absent: not a CA), so Multipaz's {@code validate} runs on it; a test
+ * that needs the empty basicConstraints SEQUENCE BouncyCastle writes for CA:FALSE builds that leaf itself.
  */
 final class SdJwtFixture {
 
     static final String ISS = "https://issuer.example.org";
     static final String VCT = "https://issuer.example.org/vct/fixture/v1.json";
     static final String SAN_URI = ISS;
+    static final String NONCE = "a-fresh-nonce";
+    static final String AUDIENCE = "https://verifier.example.org";
+    private static final AtomicLong SERIAL = new AtomicLong(System.currentTimeMillis());
 
     final KeyPair caKey;
     final X509Certificate ca;
     final KeyPair issuerKey;
     final X509Certificate leaf;
-    final KeyPair holderKey;
-    final JWK holder;
+    final ECKey holder;
     final String disclosure;
     final String disclosureDigest;
 
@@ -56,21 +70,20 @@ final class SdJwtFixture {
         ca = certificate(caKey, "CN=Fixture CA", caKey, true, null, null);
         issuerKey = keyPair();
         leaf = certificate(issuerKey, "CN=Fixture Issuer", caKey, false, "issuer.example.org", SAN_URI);
-        holderKey = keyPair();
-        holder = new ECKey.Builder(Curve.P_256, (java.security.interfaces.ECPublicKey) holderKey.getPublic())
-                .privateKey((java.security.interfaces.ECPrivateKey) holderKey.getPrivate()).build();
-        disclosure = base64Url(("[\"salt-value\",\"fullName\",\"Fixture Holder\"]").getBytes(StandardCharsets.UTF_8));
-        disclosureDigest = base64Url(sha256(disclosure.getBytes(StandardCharsets.UTF_8)));
+        KeyPair holderKey = keyPair();
+        holder = new ECKey.Builder(Curve.P_256, (ECPublicKey) holderKey.getPublic())
+                .privateKey((ECPrivateKey) holderKey.getPrivate()).build();
+        disclosure = disclosure("fullName", "Fixture Holder");
+        disclosureDigest = digest(disclosure);
     }
 
-    /** A credential with the fixture's own claims; the two callbacks change one side each. */
-    String credential(java.util.function.Consumer<org.json.JSONObject> header, java.util.function.Consumer<org.json.JSONObject> body)
-            throws Exception {
-        org.json.JSONObject payload = new org.json.JSONObject();
+    /** The fixture's own claims, with the two callbacks changing one side each. */
+    String credential(Consumer<JSONObject> header, Consumer<JSONObject> body) throws Exception {
+        JSONObject payload = new JSONObject();
         payload.put("iss", ISS);
         payload.put("vct", VCT);
-        payload.put("cnf", new org.json.JSONObject().put("jwk", new org.json.JSONObject(holder.toPublicJWK().toJSONString())));
-        payload.put("_sd", new org.json.JSONArray().put(disclosureDigest));
+        payload.put("cnf", new JSONObject().put("jwk", new JSONObject(holder.toPublicJWK().toJSONString())));
+        payload.put("_sd", new JSONArray().put(disclosureDigest));
         payload.put("dateOfBirth", "1990-01-01");
         if (body != null) {
             body.accept(payload);
@@ -82,21 +95,30 @@ final class SdJwtFixture {
         return credential(null, null);
     }
 
+    /** A credential with exactly {@code payload} and {@code disclosures}, signed by the fixture's leaf. */
+    String issue(JSONObject payload, String... disclosures) throws Exception {
+        return sign(null, payload, issuerKey, leaf) + "~" + (disclosures.length == 0 ? "" : String.join("~", disclosures) + "~");
+    }
+
+    /** The fixture's base claims without any digest: iss, vct and cnf.jwk. */
+    JSONObject claims() {
+        return new JSONObject().put("iss", ISS).put("vct", VCT)
+                .put("cnf", new JSONObject().put("jwk", new JSONObject(holder.toPublicJWK().toJSONString())));
+    }
+
     /** An SD-JWT with the given header and payload JSON, signed by {@code key} over {@code cert}'s x5c. */
-    static String sign(java.util.function.Consumer<org.json.JSONObject> header,
-                       org.json.JSONObject payload, KeyPair key, X509Certificate cert) throws Exception {
-        org.json.JSONObject headerJson = new org.json.JSONObject();
+    static String sign(Consumer<JSONObject> header, JSONObject payload, KeyPair key, X509Certificate cert) throws Exception {
+        JSONObject headerJson = new JSONObject();
         headerJson.put("typ", "dc+sd-jwt");
         headerJson.put("alg", "ES256");
         if (cert != null) {
-            headerJson.put("x5c", new org.json.JSONArray().put(certificateBase64(cert)));
+            headerJson.put("x5c", new JSONArray().put(certificateBase64(cert)));
         }
         if (header != null) {
             header.accept(headerJson);
         }
-        JWTClaimsSet claims = JWTClaimsSet.parse(payload.toString());
-        SignedJWT jwt = new SignedJWT(JWSHeader.parse(headerJson.toString()), claims);
-        jwt.sign(new ECDSASigner((java.security.interfaces.ECPrivateKey) key.getPrivate()));
+        SignedJWT jwt = new SignedJWT(JWSHeader.parse(headerJson.toString()), JWTClaimsSet.parse(payload.toString()));
+        jwt.sign(new ECDSASigner((ECPrivateKey) key.getPrivate()));
         return jwt.serialize();
     }
 
@@ -104,10 +126,10 @@ final class SdJwtFixture {
      * The credential with one header member changed and the signature left as it was: the signature then fails too, which
      * is what a header mutation does. The payload bytes are untouched, so a check that reads only the payload still runs.
      */
-    static String withHeader(String credential, java.util.function.Consumer<org.json.JSONObject> mutate) {
+    static String withHeader(String credential, Consumer<JSONObject> mutate) {
         String[] parts = credential.split("~", -1);
         String[] jws = parts[0].split("\\.");
-        org.json.JSONObject header = headerOf(parts[0]);
+        JSONObject header = new JSONObject(new String(Base64.getUrlDecoder().decode(jws[0]), StandardCharsets.UTF_8));
         mutate.accept(header);
         StringBuilder out = new StringBuilder(base64Url(header.toString().getBytes(StandardCharsets.UTF_8)))
                 .append('.').append(jws[1]).append('.').append(jws[2]);
@@ -117,9 +139,70 @@ final class SdJwtFixture {
         return out.toString();
     }
 
-    /** The presentation's own signing input, for a test that tampers with one disclosed claim. */
-    String presented(String credential, String nonce, String audience, Instant at) {
-        return IndependentSdJwtVerifier.present(credential, holder, nonce, audience, at);
+    // ---- disclosures ---------------------------------------------------------------------------------------------
+
+    /** A disclosure's salt: 16 bytes or more, as RFC 9901 4.2.1 recommends (Multipaz refuses fewer). */
+    static String salt(String label) {
+        return base64Url(("fixture-salt-" + label + "-0123456789").getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** An object-property disclosure {@code [salt, name, value]}. */
+    static String disclosure(String name, Object value) {
+        return base64Url(new JSONArray().put(salt(name)).put(name).put(value).toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** An array-element disclosure {@code [salt, value]}. */
+    static String arrayDisclosure(String label, Object value) {
+        return base64Url(new JSONArray().put(salt(label)).put(value).toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The sha-256 digest that addresses a disclosure. */
+    static String digest(String disclosure) throws Exception {
+        return digest(disclosure, "SHA-256");
+    }
+
+    static String digest(String text, String algorithm) throws Exception {
+        return base64Url(MessageDigest.getInstance(algorithm).digest(text.getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    // ---- the holder's presentation -------------------------------------------------------------------------------
+
+    /** The holder's presentation of {@code credential} at {@code at}, for {@link #NONCE} and {@link #AUDIENCE}. */
+    IndependentSdJwtVerifier.KeyBinding present(String credential, Instant at) throws Exception {
+        return present(credential, holder, at, null, null);
+    }
+
+    /**
+     * A presentation signed by {@code signer}, the KB-JWT header and claims changed by the two callbacks after the
+     * defaults ({@code typ kb+jwt}, ES256; {@code iat}, {@code aud}, {@code nonce}, {@code sd_hash} under the
+     * credential's {@code _sd_alg}). The holder side of the round trip: a wallet signs this, never the issuer.
+     */
+    static IndependentSdJwtVerifier.KeyBinding present(String credential, ECKey signer, Instant at,
+                                                       Consumer<JSONObject> header, Consumer<JSONObject> claims)
+            throws Exception {
+        if (!credential.endsWith("~")) {
+            throw new IllegalArgumentException("only a credential ending in '~' can be presented");
+        }
+        JSONObject payload = new JSONObject(new String(Base64.getUrlDecoder().decode(credential.split("\\.", 3)[1]),
+                StandardCharsets.UTF_8));
+        Object sdAlg = payload.opt("_sd_alg");
+        String algorithm = sdAlg == null || "sha-256".equals(sdAlg) ? "SHA-256" : "sha-384".equals(sdAlg) ? "SHA-384"
+                : "sha-512".equals(sdAlg) ? "SHA-512" : null;
+        if (algorithm == null) {
+            throw new IllegalArgumentException("_sd_alg " + sdAlg + " is not an RFC 9901 hash name");
+        }
+        JSONObject kbHeader = new JSONObject().put("typ", "kb+jwt").put("alg", "ES256");
+        JSONObject kbClaims = new JSONObject().put("iat", at.getEpochSecond()).put("aud", AUDIENCE).put("nonce", NONCE)
+                .put("sd_hash", digest(credential, algorithm));
+        if (header != null) {
+            header.accept(kbHeader);
+        }
+        if (claims != null) {
+            claims.accept(kbClaims);
+        }
+        SignedJWT kbJwt = new SignedJWT(JWSHeader.parse(kbHeader.toString()), JWTClaimsSet.parse(kbClaims.toString()));
+        kbJwt.sign(new ECDSASigner(signer));
+        return new IndependentSdJwtVerifier.KeyBinding(credential + kbJwt.serialize(), NONCE, AUDIENCE);
     }
 
     // ---- key material --------------------------------------------------------------------------------------------
@@ -130,50 +213,62 @@ final class SdJwtFixture {
         return generator.generateKeyPair();
     }
 
-    /** A certificate signed by {@code signer} (itself, when {@code ca} is true), with optional dNSName/URI SANs. */
+    @FunctionalInterface
+    interface Extensions {
+        void add(JcaX509v3CertificateBuilder builder) throws Exception;
+    }
+
+    /**
+     * A CA (self-signed, basicConstraints cA TRUE, keyCertSign) or a leaf the fixture CA signed (no basicConstraints,
+     * keyUsage digitalSignature), with optional dNSName and URI SANs.
+     */
     static X509Certificate certificate(KeyPair key, String subject, KeyPair signer, boolean ca, String dnsName,
                                        String uri) throws Exception {
-        X500Name name = new X500Name(subject);
-        X500Name issuer = ca ? name : new X500Name("CN=Fixture CA");
+        return issue(key, subject, signer, ca ? subject : "CN=Fixture CA", builder -> {
+            if (ca) {
+                builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+                builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+            } else {
+                builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+            }
+            sans(builder, dnsName, uri);
+        });
+    }
+
+    /** A certificate for {@code key} named {@code subject}, issued by {@code issuer} and signed by {@code signer}. */
+    static X509Certificate issue(KeyPair key, String subject, KeyPair signer, String issuer, Extensions extensions)
+            throws Exception {
         Instant now = Instant.now();
-        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(issuer,
-                BigInteger.valueOf(now.toEpochMilli()), Date.from(now.minus(1, ChronoUnit.DAYS)),
-                Date.from(now.plus(365, ChronoUnit.DAYS)), name, key.getPublic());
-        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(ca));
-        builder.addExtension(Extension.keyUsage, true,
-                new KeyUsage(ca ? KeyUsage.keyCertSign : KeyUsage.digitalSignature));
-        if (dnsName != null || uri != null) {
-            GeneralName[] names = uri == null ? new GeneralName[] {new GeneralName(GeneralName.dNSName, dnsName)}
-                    : dnsName == null ? new GeneralName[] {new GeneralName(GeneralName.uniformResourceIdentifier, uri)}
-                    : new GeneralName[] {new GeneralName(GeneralName.dNSName, dnsName),
-                    new GeneralName(GeneralName.uniformResourceIdentifier, uri)};
-            builder.addExtension(Extension.subjectAlternativeName, false, new GeneralNames(names));
+        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(new X500Name(issuer),
+                BigInteger.valueOf(SERIAL.incrementAndGet()), Date.from(now.minus(1, ChronoUnit.DAYS)),
+                Date.from(now.plus(365, ChronoUnit.DAYS)), new X500Name(subject), key.getPublic());
+        extensions.add(builder);
+        BouncyCastleProvider provider = new BouncyCastleProvider();
+        return new JcaX509CertificateConverter().setProvider(provider).getCertificate(builder.build(
+                new JcaContentSignerBuilder("SHA256withECDSA").setProvider(provider).build(signer.getPrivate())));
+    }
+
+    static void sans(JcaX509v3CertificateBuilder builder, String dnsName, String uri) throws Exception {
+        if (dnsName == null && uri == null) {
+            return;
         }
-        return new JcaX509CertificateConverter().setProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider())
-                .getCertificate(builder.build(new JcaContentSignerBuilder("SHA256withECDSA")
-                        .setProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider()).build(signer.getPrivate())));
+        GeneralName[] names = uri == null ? new GeneralName[] {new GeneralName(GeneralName.dNSName, dnsName)}
+                : dnsName == null ? new GeneralName[] {new GeneralName(GeneralName.uniformResourceIdentifier, uri)}
+                : new GeneralName[] {new GeneralName(GeneralName.dNSName, dnsName),
+                new GeneralName(GeneralName.uniformResourceIdentifier, uri)};
+        builder.addExtension(Extension.subjectAlternativeName, false, new GeneralNames(names));
     }
 
     /** A certificate's DER as the JWS {@code x5c} array holds it: standard base64, not base64url (RFC 7515 4.1.6). */
     static String certificateBase64(X509Certificate certificate) {
         try {
-            return java.util.Base64.getEncoder().encodeToString(certificate.getEncoded());
+            return Base64.getEncoder().encodeToString(certificate.getEncoded());
         } catch (java.security.cert.CertificateEncodingException e) {
             throw new IllegalStateException(e);
         }
     }
 
     static String base64Url(byte[] bytes) {
-        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    }
-
-    static byte[] sha256(byte[] bytes) throws Exception {
-        return java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
-    }
-
-    /** The header of a compact serialization, decoded, for a test that changes it without re-signing. */
-    static org.json.JSONObject headerOf(String jws) {
-        return new org.json.JSONObject(new String(java.util.Base64.getUrlDecoder().decode(jws.split("\\.")[0]),
-                StandardCharsets.UTF_8));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 }

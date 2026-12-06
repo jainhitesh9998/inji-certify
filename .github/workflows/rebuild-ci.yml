@@ -285,21 +285,26 @@ jobs:
 
       - name: Independent SD-JWT VC verifier (Multipaz gate)
         # N-02a (G50): every dc+sd-jwt and vc+sd-jwt credential the tests issue is re-verified by
-        # certify-conformance-sdjwt inside the `mvn verify` above -- Multipaz parses the compact serialization, hashes
-        # the disclosures, verifies the issuer JWS and a key-binding JWT, and the JDK PKIX validator anchors the chain.
+        # certify-conformance-sdjwt inside the `mvn verify` above -- Multipaz parses the compact serialization, processes
+        # the disclosures, verifies the issuer JWS and the holder's presentation (the producer's KB-JWT, checked against
+        # cnf.jwk), and the JDK PKIX validator anchors the chain; each sample is verified at its own .clock.
         # This step makes it a named merge gate: the samples must be there with their sidecars, the negative mutations
         # must be there, and the conformance run must have reported no failure. `CI` is set here, so the conformance run
         # also required exactly the expected sample list.
         run: |
           shopt -s nullglob
-          samples=(*/target/sdjwt-samples/*.sdjwt)
+          samples=()
+          for file in */target/sdjwt-samples/*.sdjwt; do
+            # <name>.kb.sdjwt is the holder's presentation of <name>.sdjwt, not a sample of its own
+            [[ "$file" == *.kb.sdjwt ]] || samples+=("$file")
+          done
           if [ ${#samples[@]} -eq 0 ]; then
             echo "no SD-JWT samples under target/sdjwt-samples: the tests that issue credentials did not run"
             exit 1
           fi
           for sample in "${samples[@]}"; do
             base="${sample%.sdjwt}"
-            for sidecar in .holder.jwk .typ .gaps; do
+            for sidecar in .holder.jwk .kb.sdjwt .kb.json .clock .typ .gaps; do
               if [ ! -f "${base}${sidecar}" ]; then
                 echo "${sample} has no ${sidecar} sidecar: the producing test must write it"
                 exit 1

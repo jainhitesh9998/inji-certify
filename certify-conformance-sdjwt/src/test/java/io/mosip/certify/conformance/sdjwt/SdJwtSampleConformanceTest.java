@@ -31,9 +31,10 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * The merge gate of N-02a (gap G50): every SD-JWT VC the product's own tests issue is re-verified here by the independent
- * verifier — Multipaz parses the compact serialization, hashes the disclosures, verifies the issuer JWS and the
- * key-binding JWT, and the samples carry the holder key, the typ the surface declares and (when the deployment has one)
- * the trust anchor for the chain decision. Nothing in this module knows how a credential is written, so a formatter
+ * verifier — Multipaz parses the compact serialization, processes the disclosures, verifies the issuer JWS and checks
+ * the holder's presentation against the credential's {@code cnf.jwk}; the samples carry the holder public key, the
+ * presentation the producer signed with the holder key it held in memory (never on disk), the time the credential was
+ * received, the typ the surface declares and (when the deployment has one) the trust anchor for the chain decision. Nothing in this module knows how a credential is written, so a formatter
  * change cannot make the check agree with itself.
  *
  * <p>Every check runs on the bytes as received; each sample is held to exactly the problem codes its producer declared in
@@ -107,7 +108,7 @@ class SdJwtSampleConformanceTest {
 
     static void verify(Found found) {
         SdJwtSamples.Sample sample = SdJwtSamples.read(found.sdjwt());
-        VerificationReport report = verify(sample, Instant.now());
+        VerificationReport report = verify(sample);
         assertEquals(IndependentSdJwtVerifier.CHECKS,
                 report.checks().stream().map(VerificationReport.Check::name).toList(),
                 found.id() + ": the verifier did not run every check");
@@ -116,10 +117,14 @@ class SdJwtSampleConformanceTest {
                 .flatMap(check -> check.codes().stream().map(code -> check.name() + ":" + code)).toList() + "; " + report);
     }
 
-    /** Every check, on the bytes as received, with the typ the surface declares and the sample's own anchor. */
-    static VerificationReport verify(SdJwtSamples.Sample sample, Instant at) {
-        return new IndependentSdJwtVerifier().verify(sample.compact(), sample.holder(), sample.anchor(), at,
-                Options.strict(sample.typ()));
+    /**
+     * Every check, on the bytes as received, with the typ the surface declares, the sample's own anchor and the holder's
+     * presentation, at the time the producer received the credential ({@code .clock}): validity and the KB-JWT window
+     * are decided at that instant, so a sample verifies the same way whenever the gate runs.
+     */
+    static VerificationReport verify(SdJwtSamples.Sample sample) {
+        return new IndependentSdJwtVerifier().verify(sample.compact(), sample.holder(), sample.anchor(),
+                sample.keyBinding(), sample.clock(), Options.strict(sample.typ()));
     }
 
     static List<Found> found(Optional<Instant> buildStart) {
@@ -130,8 +135,7 @@ class SdJwtSampleConformanceTest {
                 continue;
             }
             try (Stream<Path> files = Files.list(absolute)) {
-                for (Path sdjwt : files.filter(p -> p.getFileName().toString().endsWith(SdJwtSamples.SDJWT))
-                        .sorted().toList()) {
+                for (Path sdjwt : files.filter(SdJwtSamples::isSample).sorted().toList()) {
                     String name = sdjwt.getFileName().toString();
                     String id = directory.getName(0) + "/" + name.substring(0, name.length() - SdJwtSamples.SDJWT.length());
                     found.add(new Found(id, sdjwt, buildStart.map(start -> writtenSince(sdjwt, start)).orElse(true)));

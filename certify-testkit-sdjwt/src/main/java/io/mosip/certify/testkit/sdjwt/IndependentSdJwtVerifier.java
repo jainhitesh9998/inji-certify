@@ -5,16 +5,7 @@
  */
 package io.mosip.certify.testkit.sdjwt;
 
-import com.nimbusds.jose.JOSEObjectType;
-import com.nimbusds.jose.JWSAlgorithm;
-import com.nimbusds.jose.JWSHeader;
-import com.nimbusds.jose.crypto.ECDSASigner;
-import com.nimbusds.jose.jwk.Curve;
-import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.JWK;
-import com.nimbusds.jose.util.Base64URL;
-import com.nimbusds.jwt.JWTClaimsSet;
-import com.nimbusds.jwt.SignedJWT;
 import io.mosip.certify.testkit.mdoc.VerificationReport;
 import kotlin.coroutines.Continuation;
 import kotlin.coroutines.EmptyCoroutineContext;
@@ -23,73 +14,72 @@ import kotlin.jvm.functions.Function2;
 import kotlinx.coroutines.BuildersKt;
 import kotlinx.coroutines.CoroutineScope;
 import kotlinx.io.bytestring.ByteStringKt;
+import kotlinx.serialization.json.Json;
+import kotlinx.serialization.json.JsonElementKt;
+import kotlinx.serialization.json.JsonObject;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 import org.multipaz.crypto.Algorithm;
 import org.multipaz.crypto.Crypto;
-import org.multipaz.crypto.EcCurve;
-import org.multipaz.crypto.EcPublicKey;
-import org.multipaz.crypto.EcPublicKeyDoubleCoordinate;
 import org.multipaz.crypto.JsonWebSignature;
 import org.multipaz.crypto.X509Cert;
-import org.multipaz.crypto.X509CertChain;
 import org.multipaz.sdjwt.Disclosure;
 import org.multipaz.sdjwt.SdJwt;
 import org.multipaz.sdjwt.SdJwtKb;
+import org.multipaz.validation.ValidationFinding;
+import org.multipaz.validation.ValidationResult;
 
 import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.PublicKey;
 import java.security.cert.CertPathValidator;
 import java.security.cert.CertPathValidatorException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.PKIXParameters;
 import java.security.cert.TrustAnchor;
 import java.security.cert.X509Certificate;
-import java.security.interfaces.ECPublicKey;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
-import java.util.Iterator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * An SD-JWT VC verifier built on a library Certify does not maintain, so a formatter change cannot make its own tests
- * pass by agreeing with itself: OpenWallet Foundation <b>Multipaz</b> 0.102.0 reads the compact serialization, hashes the
- * disclosures, verifies the issuer JWS and a key-binding JWT, and parses the {@code x5c} chain; the JDK PKIX validator
- * anchors the chain at the issuer's trust anchor.
+ * pass by agreeing with itself: OpenWallet Foundation <b>Multipaz</b> 0.102.0 reads the compact serialization as received,
+ * processes the disclosures ({@code SdJwt.verify}), validates the credential ({@code SdJwt.validateVc}), verifies the
+ * issuer and key-binding JWS and the holder's presentation ({@code SdJwtKb.verify} against {@code cnf.jwk}); the JDK
+ * reads the {@code x5c} profile and anchors the chain (PKIX).
  *
  * <p><b>Which libraries may not be oracles.</b> Authlete {@code sd-jwt} <i>builds</i> the issuer's SD-JWTs (finding F17
- * in {@code docs/design/21-national-id-and-trust-samples.md}), and Nimbus is the issuer's own JWS library, so neither
- * can verify them here. Multipaz is the only SD-JWT implementation on this classpath; Nimbus appears solely on the
- * <i>holder</i> side of the KB-JWT round trip, where a test signs a wallet presentation. Reading the header and the
- * payload off the wire is JSON and base64url only — no cryptography, and nothing the issuer's code could agree with.
+ * in {@code docs/design/21-national-id-and-trust-samples.md}) and Nimbus is the issuer's own JWS library, so neither
+ * verifies anything here; Nimbus only parses the holder's JWK for a comparison, and the holder-side KB-JWT is signed by
+ * the producing test. Reading the header and payload off the wire is base64url and JSON only.
  *
- * <p>Every rule becomes a named check in a {@link VerificationReport} ({@link #CHECKS}), and every problem a check finds
- * carries a stable code from {@link #PROBLEM_CODES} ({@code x5c.san:issMismatch}, {@code cnf:notJwk}), so an accepted gap
- * names the one defect it accepts and cannot hide another one inside the same check
- * ({@link io.mosip.certify.testkit.mdoc.AcceptedGaps}). Clause by clause: SD-JWT (draft-ietf-oauth-selective-disclosure-jwt,
- * RFC 9901) for the compact serialization, {@code _sd}/{@code _sd_alg} and the KB-JWT; SD-JWT VC
- * (draft-ietf-oauth-sd-jwt-vc) for {@code vct}, {@code cnf} and the {@code iss}/SAN rule; RFC 7800 for {@code cnf};
- * HAIP for the asymmetric-only algorithm set and the anchor-free {@code x5c}; draft-ietf-oauth-status-list for
- * {@code status.status_list}.
+ * <p><b>Two opinions per rule.</b> Each check applies its rule (RFC 9901, SD-JWT VC, RFC 5280, HAIP), and every finding
+ * Multipaz's own {@code validateVc} reports is mapped to the check whose rule it is ({@link #MULTIPAZ_FINDINGS}) and
+ * reported under that check's code: a problem either verifier finds fails the check, so the gate is at least as strict
+ * as Multipaz, and a Multipaz finding without a mapping fails {@code sdjwt.multipaz:unmapped} rather than vanishing. Every
+ * problem carries a stable code ({@link #PROBLEM_CODES}), so a {@code .gaps} line accepts one defect and cannot hide
+ * another in the same check ({@link io.mosip.certify.testkit.mdoc.AcceptedGaps}).
  *
- * <p>See {@code docs/design/21-national-id-and-trust-samples.md} section 5.3 (N-02a, gap G50). Multipaz is pinned in the
- * parent POM; its Kotlin dependencies stay inside {@code certify-testkit-sdjwt}.
+ * <p>See {@code docs/design/21-national-id-and-trust-samples.md} section 5.3 (N-02a, gap G50).
  */
 public final class IndependentSdJwtVerifier {
 
@@ -98,6 +88,7 @@ public final class IndependentSdJwtVerifier {
     public static final String CHECK_ALG = "sdjwt.header.alg";
     public static final String CHECK_X5C = "sdjwt.x5c";
     public static final String CHECK_NO_SELF_SIGNED = "x5c.noSelfSigned";
+    public static final String CHECK_LEAF_PROFILE = "x5c.leafProfile";
     public static final String CHECK_SIGNATURE = "sdjwt.signature";
     public static final String CHECK_ANCHOR = "x5c.anchor";
     public static final String CHECK_SAN = "x5c.san";
@@ -107,11 +98,12 @@ public final class IndependentSdJwtVerifier {
     public static final String CHECK_VALIDITY = "sdjwt.validity";
     public static final String CHECK_STATUS = "sdjwt.status";
     public static final String CHECK_KB = "sdjwt.kb";
+    public static final String CHECK_MULTIPAZ = "sdjwt.multipaz";
 
     /** Every check, in report order. A credential that cannot be split at all reports all of them as failed. */
     public static final List<String> CHECKS = List.of(CHECK_COMPACT, CHECK_TYP, CHECK_ALG, CHECK_X5C,
-            CHECK_NO_SELF_SIGNED, CHECK_SIGNATURE, CHECK_ANCHOR, CHECK_SAN, CHECK_DISCLOSURES, CHECK_VCT, CHECK_CNF,
-            CHECK_VALIDITY, CHECK_STATUS, CHECK_KB);
+            CHECK_NO_SELF_SIGNED, CHECK_LEAF_PROFILE, CHECK_SIGNATURE, CHECK_ANCHOR, CHECK_SAN, CHECK_DISCLOSURES,
+            CHECK_VCT, CHECK_CNF, CHECK_VALIDITY, CHECK_STATUS, CHECK_KB, CHECK_MULTIPAZ);
 
     /**
      * The problem codes each check reports. A code ending in {@code :*} takes a parameter (a certificate index, a
@@ -127,35 +119,42 @@ public final class IndependentSdJwtVerifier {
 
     /** HAIP and SD-JWT VC: asymmetric algorithms only. {@code none} and the HMAC family are never acceptable. */
     public static final List<String> ALLOWED_ALGS = List.of("ES256", "ES384", "ES512", "EdDSA");
-    private static final Set<String> KNOWN_SD_ALGS = Set.of("sha-256", "sha-384", "sha-512");
+    /** RFC 9901 4.1.1: the IANA hash names; anything else is refused, never read as the sha-256 default. */
+    private static final Map<String, Algorithm> SD_ALGS = Map.of("sha-256", Algorithm.SHA256, "sha-384",
+            Algorithm.SHA384, "sha-512", Algorithm.SHA512);
+    /** SD-JWT VC: claims a credential must carry in the clear, never in a disclosure. */
+    private static final Set<String> NOT_DISCLOSABLE = Set.of("iss", "nbf", "exp", "cnf", "vct", "status");
     private static final String DID_JWK_PREFIX = "did:jwk:";
     private static final String KB_TYP = "kb+jwt";
-    /** iat may lead the verifier's clock this far: the samples are signed by a host whose clock may lead the test's. */
+    /** iat and nbf may lead the verifier's clock this far: a sample's issuer and its producer test share one host. */
     private static final long CLOCK_SKEW_SECONDS = 60;
     private static final Pattern CODE = Pattern.compile("([A-Za-z][A-Za-z0-9]*)(?::([A-Za-z0-9_.\\-/]+))?");
-    /** A subject CN that names a host: at least two labels of host characters. */
-    private static final Pattern DNS_NAME = Pattern.compile(
-            "[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+");
 
     private static Map<String, List<String>> problemCodes() {
         Map<String, List<String>> codes = new LinkedHashMap<>();
-        codes.put(CHECK_COMPACT, List.of("notCompact", "noTrailingTilde", "emptyDisclosure"));
+        codes.put(CHECK_COMPACT, List.of("notCompact", "noTrailingTilde", "emptyDisclosure", "whitespace"));
         codes.put(CHECK_TYP, List.of("missing", "wrong"));
         codes.put(CHECK_ALG, List.of("missing", "notAllowed"));
         codes.put(CHECK_X5C, List.of("missing", "notArray", "empty", "unreadable"));
         codes.put(CHECK_NO_SELF_SIGNED, List.of("selfSigned:*"));
+        codes.put(CHECK_LEAF_PROFILE, List.of("isCa", "keyCertSign", "noDigitalSignature"));
         codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid"));
-        codes.put(CHECK_ANCHOR, List.of("noAnchorSupplied", "onlyAnchor", "notIssuedBy:*", "notAnchored", "notValidAt:*",
-                "pkix:*"));
-        codes.put(CHECK_SAN, List.of("noIss", "issMismatch"));
-        codes.put(CHECK_DISCLOSURES, List.of("unknownSdAlg", "nonString", "notDisclosure", "orphan", "duplicateDigest"));
+        codes.put(CHECK_ANCHOR, List.of("noAnchorSupplied", "anchorInX5c", "onlyAnchor", "notIssuedBy:*", "notAnchored",
+                "notValidAt:*", "pkix:*"));
+        codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch"));
+        codes.put(CHECK_DISCLOSURES, List.of("sdAlgNotString", "unknownSdAlg", "notDisclosure", "sdNotArray", "nonString",
+                "duplicateDigest", "duplicateDisclosure", "orphan", "arrayDisclosureInSd", "objectDisclosureInArray",
+                "illegalName", "claimExists", "notDisclosable", "weakSalt", "rejected"));
         codes.put(CHECK_VCT, List.of("missing", "notText"));
         codes.put(CHECK_CNF, List.of("missing", "notObject", "notJwk", "privateKey", "notTheHolderKey"));
-        codes.put(CHECK_VALIDITY, List.of("iatNotNumber", "iatFuture", "expNotNumber", "expBeforeIat"));
+        codes.put(CHECK_VALIDITY, List.of("iatNotNumber", "iatFuture", "nbfNotNumber", "nbfFuture", "expNotNumber",
+                "expired", "expBeforeIat", "expBeforeNbf", "outsideCertValidity"));
         codes.put(CHECK_STATUS, List.of("notObject", "noStatusList", "idxNotInteger", "idxNegative", "uriMissing",
-                "uriNotHttps"));
-        codes.put(CHECK_KB, List.of("notPresentation", "missing", "typ", "alg", "sdHashMismatch", "nonceMismatch",
-                "audMismatch", "iatMissing", "iatFuture", "signatureInvalid", "multipaz"));
+                "uriNotHttps", "unreadable"));
+        codes.put(CHECK_KB, List.of("noPresentation", "notPresentation", "notThisCredential", "noCnfJwk", "typ", "alg",
+                "iatMissing", "iatFuture", "iatTooOld", "audMismatch", "nonceMismatch", "sdHashMismatch", "unknownSdAlg",
+                "signatureInvalid", "multipaz"));
+        codes.put(CHECK_MULTIPAZ, List.of("unmapped"));
         if (!List.copyOf(codes.keySet()).equals(CHECKS)) {
             throw new IllegalStateException("PROBLEM_CODES must list every check in report order");
         }
@@ -173,19 +172,34 @@ public final class IndependentSdJwtVerifier {
     }
 
     /**
+     * A presentation the holder made of this credential: the credential as issued, every disclosure included, then a
+     * {@code kb+jwt} signed with the holder key, and the {@code nonce} and {@code aud} the verifier asked for (RFC 9901
+     * 4.3). The producing test signs it, because only it holds the holder's private key; that key never reaches disk.
+     */
+    public record KeyBinding(String presentation, String nonce, String audience) {
+
+        public KeyBinding {
+            if (presentation == null || nonce == null || audience == null) {
+                throw new IllegalArgumentException("a key-binding presentation needs the presentation, a nonce and an aud");
+            }
+        }
+    }
+
+    /**
      * Verifies an SD-JWT VC as a wallet received it.
      *
-     * @param compactSerialization the credential exactly as issued ({@code <jws>~<disclosure>...~}, or a presentation
-     *                             whose last segment is a KB-JWT)
-     * @param holder               the holder public key the issuance proof carried, or {@code null} when unknown
-     * @param anchor               the issuer's trust anchor, when the deployment has one: an anchor-free {@code x5c}
-     *                             (HAIP) never carries it, so it is supplied out of band
+     * @param received   the credential exactly as issued ({@code <jws>~<disclosure>...~}); its bytes go to Multipaz unchanged
+     * @param holder     the holder public key the issuance proof carried, or {@code null} when unknown
+     * @param anchor     the issuer's trust anchor, when the deployment has one: an anchor-free {@code x5c} (HAIP) never
+     *                   carries it, so it is supplied out of band
+     * @param keyBinding the holder's presentation of this credential; without one {@code sdjwt.kb} fails
+     * @param at         the verification time: the sample's own clock, so a recorded sample verifies as it did when issued
      */
-    public VerificationReport verify(String compactSerialization, JWK holder, Optional<X509Certificate> anchor,
-                                     Instant at, Options options) {
+    public VerificationReport verify(String received, JWK holder, Optional<X509Certificate> anchor,
+                                     Optional<KeyBinding> keyBinding, Instant at, Options options) {
         Doc doc;
         try {
-            doc = Doc.parse(compactSerialization);
+            doc = Doc.parse(received, at);
         } catch (Throwable e) {
             rethrowIfFatal(e);
             String reason = "not run: the credential could not be split (" + describe(e) + ")";
@@ -196,78 +210,26 @@ public final class IndependentSdJwtVerifier {
             }
             return new VerificationReport(unparsed);
         }
+        Map<String, Probe> probes = new LinkedHashMap<>();
+        probes.put(CHECK_COMPACT, doc::structure);
+        probes.put(CHECK_TYP, p -> doc.typ(p, options));
+        probes.put(CHECK_ALG, doc::alg);
+        probes.put(CHECK_X5C, doc::x5c);
+        probes.put(CHECK_NO_SELF_SIGNED, doc::noSelfSigned);
+        probes.put(CHECK_LEAF_PROFILE, doc::leafProfile);
+        probes.put(CHECK_SIGNATURE, doc::signature);
+        probes.put(CHECK_ANCHOR, p -> doc.anchor(p, anchor, at));
+        probes.put(CHECK_SAN, doc::san);
+        probes.put(CHECK_DISCLOSURES, doc::disclosures);
+        probes.put(CHECK_VCT, doc::vct);
+        probes.put(CHECK_CNF, p -> doc.cnf(p, holder));
+        probes.put(CHECK_VALIDITY, p -> doc.validity(p, at));
+        probes.put(CHECK_STATUS, doc::status);
+        probes.put(CHECK_KB, p -> doc.keyBinding(p, keyBinding.orElse(null), at, options.kbMaxAge()));
+        probes.put(CHECK_MULTIPAZ, doc::multipazOpinion);
         List<VerificationReport.Check> checks = new ArrayList<>();
-        checks.add(run(CHECK_COMPACT, doc::structure));
-        checks.add(run(CHECK_TYP, p -> doc.typ(p, options)));
-        checks.add(run(CHECK_ALG, doc::alg));
-        checks.add(run(CHECK_X5C, doc::x5c));
-        checks.add(run(CHECK_NO_SELF_SIGNED, doc::noSelfSigned));
-        checks.add(run(CHECK_SIGNATURE, doc::signature));
-        checks.add(run(CHECK_ANCHOR, p -> doc.anchor(p, anchor, at)));
-        checks.add(run(CHECK_SAN, doc::san));
-        checks.add(run(CHECK_DISCLOSURES, doc::disclosures));
-        checks.add(run(CHECK_VCT, doc::vct));
-        checks.add(run(CHECK_CNF, p -> doc.cnf(p, holder)));
-        checks.add(run(CHECK_VALIDITY, p -> doc.validity(p, at)));
-        checks.add(run(CHECK_STATUS, doc::status));
-        checks.add(run(CHECK_KB, p -> doc.keyBinding(p, at)));
+        probes.forEach((name, probe) -> checks.add(run(name, probe, doc.findings.getOrDefault(name, List.of()))));
         return new VerificationReport(checks);
-    }
-
-    /**
-     * Verifies a key-binding presentation: the issuer's part as received plus a {@code kb+jwt}. The KB-JWT is held to its
-     * own header ({@code typ kb+jwt}, an allowed {@code alg}), its claims ({@code iat}, {@code aud}, {@code nonce},
-     * {@code sd_hash} over the presentation) and its signature by the holder key; when the credential's {@code cnf}
-     * carries a JWK, Multipaz's own {@code SdJwtKb.verify} is the second opinion on the same presentation, and it is what
-     * rejects a wrong nonce, audience or sd_hash.
-     */
-    public VerificationReport verifyKb(String presentation, JWK holder, String nonce, String audience, Instant at) {
-        return new VerificationReport(List.of(run(CHECK_KB, p -> {
-            Presentation kb;
-            try {
-                kb = Presentation.split(presentation);
-            } catch (Throwable e) {
-                rethrowIfFatal(e);
-                p.add("notPresentation", "the presentation does not split into a credential and a kb+jwt: " + describe(e));
-                return null;
-            }
-            return kb.verify(p, holder, nonce, audience, at);
-        })));
-    }
-
-    /**
-     * The presentation a wallet sends: the credential as issued (trailing {@code ~} included) plus a {@code kb+jwt}
-     * signed by {@code holder} over {@code sd_hash}. Signing a presentation is the holder's side, never the issuer's.
-     */
-    public static String present(String credential, JWK holder, String nonce, String audience, Instant at) {
-        String trimmed = credential == null ? "" : credential.strip();
-        if (trimmed.split("~", -1)[0].split("\\.", -1).length != 3) {
-            throw new IllegalArgumentException("not an SD-JWT compact serialization: the first segment is not a JWS");
-        }
-        String presentation = trimmed.endsWith("~") ? trimmed : trimmed + "~";
-        Algorithm digest = digestAlgorithmOf(presentation);
-        String sdHash = base64Url(await(c -> Crypto.INSTANCE.digest(digest, utf8(presentation), c)));
-        ECKey ec;
-        try {
-            ec = holder.toECKey();
-        } catch (RuntimeException e) {
-            throw new IllegalArgumentException("the KB-JWT round trip signs with an EC holder key; got "
-                    + holder.getKeyType(), e);
-        }
-        try {
-            JWSHeader header = new JWSHeader.Builder(JWSAlgorithm.ES256).type(new JOSEObjectType(KB_TYP)).build();
-            JWTClaimsSet claims = new JWTClaimsSet.Builder()
-                    .audience(audience)
-                    .issueTime(Date.from(at))
-                    .claim("nonce", nonce)
-                    .claim("sd_hash", sdHash)
-                    .build();
-            SignedJWT kbJwt = new SignedJWT(header, claims);
-            kbJwt.sign(new ECDSASigner(ec));
-            return presentation + kbJwt.serialize();
-        } catch (com.nimbusds.jose.JOSEException e) {
-            throw new IllegalStateException("cannot sign the KB-JWT", e);
-        }
     }
 
     // ---- the check runner ----------------------------------------------------------------------------------------
@@ -307,10 +269,10 @@ public final class IndependentSdJwtVerifier {
     }
 
     /**
-     * Runs one check. Anything a check throws is that check's {@code error} problem, so one bad credential cannot take
-     * the report down; only a VM failure that leaves nothing to report on propagates.
+     * Runs one check, then adds what Multipaz's {@code validateVc} found under the same rule. Anything a check throws is
+     * that check's {@code error} problem, so one bad credential cannot take the report down.
      */
-    static VerificationReport.Check run(String name, Probe probe) {
+    static VerificationReport.Check run(String name, Probe probe, List<Finding> multipaz) {
         Problems problems = new Problems(name);
         String message = null;
         try {
@@ -322,6 +284,7 @@ public final class IndependentSdJwtVerifier {
             }
             problems.add(ERROR, describe(e));
         }
+        multipaz.forEach(finding -> problems.add(finding.code(), "Multipaz validateVc: " + finding.message()));
         return problems.isEmpty() ? VerificationReport.Check.pass(name, message)
                 : VerificationReport.Check.fail(name, problems.list());
     }
@@ -364,100 +327,30 @@ public final class IndependentSdJwtVerifier {
         });
     }
 
-    /** Multipaz's own {@code SdJwtKb.verify}: sd_hash, nonce, audience, iat and the KB signature against cnf.jwk. */
-    private static void verifyKeyBinding(SdJwtKb kb, org.multipaz.crypto.PublicKey issuerKey,
-                                         Function1<String, Boolean> nonceCheck,
-                                         Function1<String, Boolean> audienceCheck,
-                                         Function1<kotlin.time.Instant, Boolean> iatCheck) {
-        await(c -> kb.verify(issuerKey, nonceCheck, audienceCheck, iatCheck, List.of(), c));
+    /** A JWK as Multipaz reads it ({@code PublicKey.fromJwk}): the holder key the KB-JWT is checked under. */
+    private static org.multipaz.crypto.PublicKey multipazKey(JWK jwk) {
+        return org.multipaz.crypto.PublicKey.Companion.fromJwk(
+                JsonElementKt.getJsonObject(Json.Default.parseToJsonElement(jwk.toPublicJWK().toJSONString())));
+    }
+
+    private static kotlin.time.Instant kotlinInstant(Instant at) {
+        return kotlin.time.Instant.Companion.fromEpochSeconds(at.getEpochSecond(), at.getNano());
     }
 
     // ---- helpers -------------------------------------------------------------------------------------------------
 
-    static byte[] utf8(String text) {
-        return text.getBytes(StandardCharsets.UTF_8);
-    }
-
-    static String base64Url(byte[] bytes) {
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    }
-
     static String text(JSONObject object, String name) {
-        if (object == null || !object.has(name) || object.isNull(name)) {
-            return null;
-        }
-        Object value = object.get(name);
+        Object value = object == null ? null : object.opt(name);
         return value instanceof String string ? string : null;
     }
 
     /** A numeric date, or null when the member is absent or not an integer. */
     static Long numericDate(JSONObject object, String name) {
-        if (object == null || !object.has(name) || object.isNull(name)) {
-            return null;
-        }
-        Object value = object.get(name);
-        if (value instanceof Number number) {
-            double asDouble = number.doubleValue();
-            return asDouble == Math.rint(asDouble) ? number.longValue() : null;
+        Object value = object == null ? null : object.opt(name);
+        if (value instanceof Number number && number.doubleValue() == Math.rint(number.doubleValue())) {
+            return number.longValue();
         }
         return null;
-    }
-
-    private static Algorithm digestAlgorithmOf(String presentation) {
-        try {
-            String payload = presentation.split("~", -1)[0].split("\\.")[1];
-            String sdAlg = text(new JSONObject(new String(Base64.getUrlDecoder().decode(payload),
-                    StandardCharsets.UTF_8)), "_sd_alg");
-            return switch (sdAlg == null ? "sha-256" : sdAlg) {
-                case "sha-384" -> Algorithm.SHA384;
-                case "sha-512" -> Algorithm.SHA512;
-                default -> Algorithm.SHA256;
-            };
-        } catch (RuntimeException e) {
-            return Algorithm.SHA256;
-        }
-    }
-
-    /** An EC public key as Multipaz's {@code EcPublicKey}, for the holder and the KB-JWT. */
-    static EcPublicKey multipazKey(JWK holder) {
-        ECKey ec = holder.toECKey();
-        EcCurve curve = switch (ec.getCurve().getName()) {
-            case "P-256" -> EcCurve.P256;
-            case "P-384" -> EcCurve.P384;
-            case "P-521" -> EcCurve.P521;
-            default -> throw new IllegalArgumentException("unsupported holder curve " + ec.getCurve().getName());
-        };
-        return ecKey(curve, ec.getX().decode(), ec.getY().decode());
-    }
-
-    /**
-     * The same for a certificate's key. Multipaz's own {@code x5c} reader is preferred (it also reads an OKP leaf); this
-     * is the fallback for a credential Multipaz refuses, so that one defect does not silence the signature check.
-     */
-    static EcPublicKey multipazKey(PublicKey key) {
-        if (!(key instanceof ECPublicKey ec)) {
-            throw new IllegalArgumentException("not an EC public key: " + key.getAlgorithm());
-        }
-        int bits = ec.getParams().getCurve().getField().getFieldSize();
-        EcCurve curve = switch (bits) {
-            case 256 -> EcCurve.P256;
-            case 384 -> EcCurve.P384;
-            case 521 -> EcCurve.P521;
-            default -> throw new IllegalArgumentException("unsupported curve of " + bits + " bits");
-        };
-        return ecKey(curve, ec.getW().getAffineX().toByteArray(), ec.getW().getAffineY().toByteArray());
-    }
-
-    private static EcPublicKey ecKey(EcCurve curve, byte[] x, byte[] y) {
-        int size = (curve.getBitSize() + 7) / 8;
-        return new EcPublicKeyDoubleCoordinate(curve, fixedLength(x, size), fixedLength(y, size));
-    }
-
-    private static byte[] fixedLength(byte[] coordinate, int size) {
-        byte[] out = new byte[size];
-        int copy = Math.min(coordinate.length, size);
-        System.arraycopy(coordinate, coordinate.length - copy, out, size - copy, copy);
-        return out;
     }
 
     static String shorten(String value) {
@@ -467,150 +360,284 @@ public final class IndependentSdJwtVerifier {
         return value.length() <= 24 ? value : value.substring(0, 21) + "...";
     }
 
+    private static String base64Url(byte[] bytes) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private static JSONObject base64UrlJson(String segment) {
+        return new JSONObject(new String(Base64.getUrlDecoder().decode(segment), StandardCharsets.UTF_8));
+    }
+
+    // ---- Multipaz's own validation, mapped to the checks ---------------------------------------------------------
+
+    /** One Multipaz finding, mapped to a problem code of the check that owns its rule. */
+    record Finding(String code, String message) {}
+
+    /**
+     * Maps a Multipaz finding message (the prefix of the 0.102.0 text) to the check whose rule it is; a rule with no
+     * check is a finding the gate deliberately does not count, with the reason why.
+     */
+    record FindingRule(Pattern message, String check, String code, String ignoredBecause) {}
+
+    private static FindingRule rule(String message, String check, String code) {
+        return new FindingRule(Pattern.compile(message), check, code, null);
+    }
+
+    private static FindingRule ignore(String message, String because) {
+        return new FindingRule(Pattern.compile(message), null, null, because);
+    }
+
+    /**
+     * Every finding Multipaz 0.102.0's {@code SdJwt.validate}, {@code validateVc} and {@code Disclosure.validate} can
+     * report, first match wins. The parent POM pins Multipaz exactly, and an unmapped message fails
+     * {@code sdjwt.multipaz:unmapped}, so a Multipaz upgrade that rewords a finding is noticed, not lost.
+     */
+    static final List<FindingRule> MULTIPAZ_FINDINGS = List.of(
+            rule("SD-JWT (VC )?header is missing 'typ'", CHECK_TYP, "missing"),
+            rule("SD-JWT header has unrecognized 'typ'|SD-JWT VC header 'typ' must be one of", CHECK_TYP, "wrong"),
+            rule("SD-JWT header is missing 'alg'", CHECK_ALG, "missing"),
+            rule("Unsupported signing algorithm", CHECK_ALG, "notAllowed"),
+            rule("SD-JWT header does not contain 'x5c'", CHECK_X5C, "missing"),
+            rule("SD-JWT 'x5c' certificate chain is empty", CHECK_X5C, "empty"),
+            rule("Issuer certificate in 'x5c' has Basic Constraints CA=true", CHECK_LEAF_PROFILE, "isCa"),
+            rule("Issuer certificate in 'x5c' has KEY_CERT_SIGN", CHECK_LEAF_PROFILE, "keyCertSign"),
+            rule("Issuer certificate in 'x5c' does not have DIGITAL_SIGNATURE", CHECK_LEAF_PROFILE, "noDigitalSignature"),
+            rule("Issuer certificate is (not yet valid|expired)", CHECK_ANCHOR, "notValidAt:0"),
+            rule("SD-JWT issuer signature verification failed|Error verifying SD-JWT issuer signature", CHECK_SIGNATURE,
+                    "invalid"),
+            rule("SD-JWT missing 'iss'", CHECK_SAN, "noIss"),
+            rule("Unsupported digest algorithm in '_sd_alg'", CHECK_DISCLOSURES, "unknownSdAlg"),
+            rule("Element in '_sd' array is not a string|Array digest element '\\.\\.\\.' is not a string",
+                    CHECK_DISCLOSURES, "nonString"),
+            rule("Circular disclosure reference", CHECK_DISCLOSURES, "duplicateDigest"),
+            rule("Duplicate disclosure with digest", CHECK_DISCLOSURES, "duplicateDisclosure"),
+            rule("Orphaned disclosure", CHECK_DISCLOSURES, "orphan"),
+            rule("Array element disclosure .* is referenced in an object '_sd'", CHECK_DISCLOSURES, "arrayDisclosureInSd"),
+            rule("Object property disclosure .* is referenced in an array", CHECK_DISCLOSURES, "objectDisclosureInArray"),
+            rule("Disclosed claim .* collides with existing claim", CHECK_DISCLOSURES, "claimExists"),
+            rule("Disclosure claim name cannot be '|Claim '(_sd|\\.\\.\\.)' cannot be selectively disclosed",
+                    CHECK_DISCLOSURES, "illegalName"),
+            rule("Claim '.*' cannot be selectively disclosed", CHECK_DISCLOSURES, "notDisclosable"),
+            rule("Disclosure salt", CHECK_DISCLOSURES, "weakSalt"),
+            rule("Disclosure claim name cannot be empty|Failed to parse disclosure|Disclosure string cannot be empty",
+                    CHECK_DISCLOSURES, "notDisclosure"),
+            ignore("Digest '.*' referenced in claims tree is missing from SD-JWT disclosures",
+                    "a digest without a disclosure is a decoy or a withheld claim (RFC 9901 4.2.5, 7.1)"),
+            rule("SD-JWT VC missing 'vct'", CHECK_VCT, "missing"),
+            rule("SD-JWT 'cnf' claim is not a JSON object", CHECK_CNF, "notObject"),
+            rule("SD-JWT 'cnf' claim does not contain 'jwk'|Failed to parse public key from 'cnf.jwk'", CHECK_CNF,
+                    "notJwk"),
+            rule("SD-JWT is expired", CHECK_VALIDITY, "expired"),
+            rule("SD-JWT is not yet valid", CHECK_VALIDITY, "nbfFuture"),
+            rule("SD-JWT 'exp' .* must be later than 'nbf'", CHECK_VALIDITY, "expBeforeNbf"),
+            rule("SD-JWT 'exp' .* must be later than 'iat'", CHECK_VALIDITY, "expBeforeIat"),
+            rule("SD-JWT issuance/validity", CHECK_VALIDITY, "outsideCertValidity"),
+            ignore("SD-JWT 'nbf' .* is earlier than 'iat'", "no SD-JWT or JWT rule orders nbf after iat"),
+            ignore("SD-JWT 'exp' .* is after issuer certificate validity",
+                    "no SD-JWT VC or HAIP rule ends a credential with its signer certificate"),
+            rule("SD-JWT VC 'status' claim is not a JSON object", CHECK_STATUS, "notObject"),
+            rule("Failed to parse 'status' claim", CHECK_STATUS, "unreadable"));
+
+    /**
+     * True for the one Multipaz failure the gate expects: {@code X509Cert.getBasicConstraints} takes the first element of
+     * the extension's SEQUENCE, and a leaf that encodes cA FALSE as an empty SEQUENCE (the DER default, valid per RFC
+     * 5280 4.2.1.9; BouncyCastle writes it so) has none.
+     */
+    private static boolean emptyBasicConstraints(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof NoSuchElementException && Arrays.stream(t.getStackTrace()).anyMatch(frame ->
+                    frame.getClassName().equals(X509Cert.class.getName())
+                            && frame.getMethodName().equals("getBasicConstraints"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ---- the parsed credential -----------------------------------------------------------------------------------
 
-    /** A parsed SD-JWT: the wire split and decoded once; every rule is a check on it. */
+    /** A parsed SD-JWT: the wire split and decoded once, Multipaz's reads of it made once; every rule is a check on it. */
     static final class Doc {
 
+        private final String received;
         private final String text;
         private final String issuerJws;
         private final JSONObject header;
         private final JSONObject payload;
         private final List<String> disclosures;
-        private final String kbJwt;
-        private final String presentation;
-        private final boolean trailingTilde;
-        private final List<String> structureProblems = new ArrayList<>();
+        private final List<String> structureProblems;
         private final List<X509Certificate> certificates = new ArrayList<>();
         private String x5cProblem;
-        private Algorithm digestAlgorithm = Algorithm.SHA256;
-        private String sdAlgName = "sha-256";
-        /** Multipaz's model of the same bytes, or why it refused them: the {@code sdjwt.compact} check. */
+        /** The digest algorithm, or null when {@code _sd_alg} is not usable ({@link #sdAlgProblem} says why). */
+        private Algorithm sdAlg;
+        private String sdAlgName;
+        private String sdAlgProblem;
+        /** Multipaz's model of the bytes as received, or why it refused them. */
         private SdJwt multipaz;
         private String multipazFailure;
+        /** Multipaz {@code SdJwt.verify}: the payload with every disclosure processed in, or why it refused. */
+        private JsonObject processed;
+        private String processingFailure;
+        /** Multipaz {@code validateVc}, mapped: by check, plus what it ignored, skipped or failed on. */
+        private final Map<String, List<Finding>> findings = new HashMap<>();
+        private final List<String> ignored = new ArrayList<>();
+        private String validateSkipped;
+        private String validateFailed;
+        private int multipazFindings;
 
-        private Doc(String text, String issuerJws, JSONObject header, JSONObject payload, List<String> disclosures,
-                    String kbJwt, boolean trailingTilde) {
+        private Doc(String received, String text, String issuerJws, List<String> disclosures, List<String> structureProblems) {
+            this.received = received;
             this.text = text;
             this.issuerJws = issuerJws;
-            this.header = header;
-            this.payload = payload;
             this.disclosures = List.copyOf(disclosures);
-            this.kbJwt = kbJwt;
-            this.trailingTilde = trailingTilde;
-            StringBuilder builder = new StringBuilder(issuerJws).append('~');
-            disclosures.forEach(disclosure -> builder.append(disclosure).append('~'));
-            this.presentation = builder.toString();
+            this.structureProblems = List.copyOf(structureProblems);
+            String[] jws = issuerJws.split("\\.", -1);
+            try {
+                this.header = base64UrlJson(jws[0]);
+                this.payload = base64UrlJson(jws[1]);
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException("the issuer JWS header or payload is not base64url JSON: " + describe(e), e);
+            }
         }
 
-        /** Splits the received text: the only failures here are a text that is not an SD-JWT at all. */
-        static Doc parse(String received) {
-            String text = received == null ? "" : received.strip();
+        /** Splits the received text: the only failure here is a text that is not an SD-JWT at all. */
+        static Doc parse(String received, Instant at) {
+            String raw = received == null ? "" : received;
+            String text = raw.strip();
             String[] parts = text.split("~", -1);
-            if (parts.length == 0 || parts[0].isEmpty() || parts[0].split("\\.", -1).length != 3) {
+            if (parts[0].isEmpty() || parts[0].split("\\.", -1).length != 3) {
                 throw new IllegalArgumentException("not <jws>~<disclosure>...~: the first segment is not a JWS");
             }
             boolean trailing = text.endsWith("~");
-            String kbJwt = null;
-            int end = parts.length;
-            if (trailing) {
-                end = parts.length - 1;
-            } else if (parts.length > 1 && parts[parts.length - 1].split("\\.", -1).length == 3) {
-                kbJwt = parts[parts.length - 1];
-                end = parts.length - 1;
-            }
             List<String> disclosures = new ArrayList<>();
-            List<String> structureProblems = new ArrayList<>();
-            for (int i = 1; i < end; i++) {
+            List<String> problems = new ArrayList<>();
+            for (int i = 1; i < (trailing ? parts.length - 1 : parts.length); i++) {
                 if (parts[i].isEmpty()) {
-                    structureProblems.add("emptyDisclosure");
+                    problems.add("emptyDisclosure");
                 } else {
                     disclosures.add(parts[i]);
                 }
             }
-            if (!trailing && kbJwt == null) {
-                structureProblems.add("noTrailingTilde");
+            if (!trailing) {
+                problems.add("noTrailingTilde");
             }
-            Doc doc = new Doc(text, parts[0], json(parts[0], 0), json(parts[0], 1), disclosures, kbJwt, trailing);
-            doc.structureProblems.addAll(structureProblems);
-            doc.readOptional();
+            Doc doc = new Doc(raw, text, parts[0], disclosures, problems);
+            doc.read(at);
             return doc;
         }
 
-        private static JSONObject json(String jws, int index) {
-            try {
-                String segment = jws.split("\\.", -1)[index];
-                return new JSONObject(new String(Base64.getUrlDecoder().decode(segment), StandardCharsets.UTF_8));
-            } catch (RuntimeException e) {
-                throw new IllegalArgumentException("segment " + index + " of the issuer JWS is not base64url JSON: "
-                        + describe(e), e);
-            }
-        }
-
-        /** Everything the checks share that a defect can spoil: {@code _sd_alg}, the x5c, Multipaz's own read. */
-        private void readOptional() {
-            String sdAlg = text(payload, "_sd_alg");
-            if (sdAlg != null) {
-                sdAlgName = sdAlg;
-                digestAlgorithm = switch (sdAlg) {
-                    case "sha-256" -> Algorithm.SHA256;
-                    case "sha-384" -> Algorithm.SHA384;
-                    case "sha-512" -> Algorithm.SHA512;
-                    default -> null;
-                };
+        /** Everything the checks share that a defect can spoil: {@code _sd_alg}, the x5c, Multipaz's own reads. */
+        private void read(Instant at) {
+            Object declared = payload.opt("_sd_alg");
+            if (declared == null) {
+                sdAlg = Algorithm.SHA256;
+                sdAlgName = "sha-256 (RFC 9901 4.1.1: the default when _sd_alg is absent)";
+            } else if (!(declared instanceof String name)) {
+                sdAlgProblem = "sdAlgNotString";
+            } else if (!SD_ALGS.containsKey(name)) {
+                sdAlgProblem = "unknownSdAlg";
+            } else {
+                sdAlg = SD_ALGS.get(name);
+                sdAlgName = name;
             }
             JSONArray x5c = header.optJSONArray("x5c");
-            if (x5c != null) {
-                for (int i = 0; i < x5c.length(); i++) {
-                    try {
-                        certificates.add((X509Certificate) CertificateFactory.getInstance("X.509")
-                                .generateCertificate(new ByteArrayInputStream(Base64.getDecoder().decode(x5c.getString(i)))));
-                    } catch (GeneralSecurityException | RuntimeException e) {
-                        x5cProblem = "x5c entry " + i + " is not a DER certificate: " + describe(e);
-                        certificates.clear();
-                        break;
-                    }
+            for (int i = 0; x5c != null && i < x5c.length(); i++) {
+                try {
+                    certificates.add((X509Certificate) CertificateFactory.getInstance("X.509")
+                            .generateCertificate(new ByteArrayInputStream(Base64.getDecoder().decode(x5c.getString(i)))));
+                } catch (GeneralSecurityException | RuntimeException e) {
+                    x5cProblem = "x5c entry " + i + " is not a DER certificate: " + describe(e);
+                    certificates.clear();
+                    break;
                 }
             }
             try {
-                multipaz = await(c -> SdJwt.Companion.fromCompactSerialization(presentation, c));
+                multipaz = await(c -> SdJwt.Companion.fromCompactSerialization(received, c));
             } catch (Throwable e) {
                 rethrowIfFatal(e);
                 multipazFailure = describe(e);
+                return;
+            }
+            if (sdAlg != null) {
+                try {
+                    processed = await(c -> multipaz.verify(null, c));
+                } catch (Throwable e) {
+                    rethrowIfFatal(e);
+                    processingFailure = describe(e);
+                }
+            }
+            ValidationResult result;
+            try {
+                result = await(c -> multipaz.validateVc(null, kotlinInstant(at), c));
+            } catch (Throwable e) {
+                rethrowIfFatal(e);
+                if (emptyBasicConstraints(e)) {
+                    validateSkipped = "Multipaz SdJwt.validateVc throws " + describe(e) + " in X509Cert.getBasicConstraints: "
+                            + "the leaf encodes cA FALSE as an empty basicConstraints SEQUENCE, the DER default and valid "
+                            + "(RFC 5280 4.2.1.9), which Multipaz 0.102.0 cannot read; the JDK checks stand alone";
+                } else {
+                    validateFailed = describe(e);
+                }
+                return;
+            }
+            for (ValidationFinding finding : result.getFindings()) {
+                map(finding);
             }
         }
 
-        /** Multipaz's own {@code x5c} model, which also reads an OKP leaf certificate Multipaz parsed. */
-        private org.multipaz.crypto.PublicKey multipazLeafKey() {
-            X509CertChain chain = multipaz == null ? null : multipaz.getX5c();
-            if (chain == null || chain.getCertificates().isEmpty()) {
-                return null;
+        private void map(ValidationFinding finding) {
+            multipazFindings++;
+            String message = finding.getSeverity() + ": " + finding.getMessage();
+            for (FindingRule rule : MULTIPAZ_FINDINGS) {
+                if (!rule.message().matcher(finding.getMessage()).lookingAt()) {
+                    continue;
+                }
+                if (rule.check() == null) {
+                    ignored.add(message + " (not counted: " + rule.ignoredBecause() + ")");
+                } else if (sdAlg == null && rule.check().equals(CHECK_DISCLOSURES) && !rule.code().equals("unknownSdAlg")) {
+                    // Multipaz hashes an unknown _sd_alg as sha-256; nothing computed under that fallback is evidence
+                    ignored.add(message + " (not counted: computed under Multipaz's sha-256 fallback for an unusable _sd_alg)");
+                } else {
+                    findings.computeIfAbsent(rule.check(), check -> new ArrayList<>()).add(new Finding(rule.code(), message));
+                }
+                return;
             }
-            X509Cert leaf = chain.getCertificates().get(0);
-            return leaf.getPublicKey();
+            findings.computeIfAbsent(CHECK_MULTIPAZ, check -> new ArrayList<>()).add(new Finding("unmapped", message));
         }
 
-        // ---- check 1 ---------------------------------------------------------------------------------------------
+        private String secondOpinion() {
+            if (multipaz == null) {
+                return "Multipaz could not read the credential, so it gives no second opinion";
+            }
+            return validateSkipped != null ? "the Multipaz second opinion is skipped: " + validateSkipped
+                    : validateFailed != null ? "Multipaz validateVc failed (sdjwt.multipaz says how)"
+                    : "Multipaz validateVc agrees";
+        }
 
-        /** The compact serialization: the trailing {@code ~}, no empty segment, and Multipaz reads it. */
+        // ---- sdjwt.compact ---------------------------------------------------------------------------------------
+
+        /** The compact serialization: no surrounding whitespace, the trailing {@code ~}, no empty segment, Multipaz reads it. */
         String structure(Problems problems) {
+            if (!received.equals(text)) {
+                problems.add("whitespace", "the credential carries whitespace around it; the compact serialization is the "
+                        + "bytes between the first character of the JWS and the last '~', and Multipaz is given them as received");
+            }
             if (structureProblems.contains("noTrailingTilde")) {
-                problems.add("noTrailingTilde", "the presentation ends without '~' and without a kb+jwt: a wallet cannot "
-                        + "tell where the disclosures end");
+                problems.add("noTrailingTilde", "the credential does not end with '~' (RFC 9901 4: <JWS>~<disclosure>~...~)");
             }
             if (structureProblems.contains("emptyDisclosure")) {
-                problems.add("emptyDisclosure", "the presentation has an empty segment ('~~'): an empty disclosure is not "
-                        + "a base64url disclosure");
+                problems.add("emptyDisclosure", "the credential has an empty segment ('~~'): an empty disclosure is not a "
+                        + "base64url disclosure");
             }
             if (multipazFailure != null) {
-                problems.add("notCompact", "Multipaz SdJwt.fromCompactSerialization refuses the presentation: " + multipazFailure);
+                problems.add("notCompact", "Multipaz SdJwt.fromCompactSerialization refuses the bytes as received: "
+                        + multipazFailure);
                 return null;
             }
-            return "Multipaz reads the issuer JWS and " + disclosures.size() + " disclosure(s)"
-                    + (kbJwt == null ? ", trailing '~'" : " plus a kb+jwt");
+            return "Multipaz reads the issuer JWS and " + disclosures.size() + " disclosure(s), trailing '~'";
         }
 
-        // ---- check 2 ---------------------------------------------------------------------------------------------
+        // ---- sdjwt.header.typ, sdjwt.header.alg, sdjwt.x5c -------------------------------------------------------
 
         /** The header {@code typ} the surface declares. */
         String typ(Problems problems, Options options) {
@@ -628,8 +655,6 @@ public final class IndependentSdJwtVerifier {
             return "typ " + typ;
         }
 
-        // ---- check 3 ---------------------------------------------------------------------------------------------
-
         /** The signature algorithm, from the asymmetric allow-list (never none, never HS*). */
         String alg(Problems problems) {
             String alg = text(header, "alg");
@@ -645,33 +670,28 @@ public final class IndependentSdJwtVerifier {
             return "alg " + alg;
         }
 
-        // ---- check 4 ---------------------------------------------------------------------------------------------
-
         /** {@code x5c} present and readable, leaf first (the signature and chain checks hold the order). */
         String x5c(Problems problems) {
-            JSONArray x5c = header.optJSONArray("x5c");
             if (!header.has("x5c")) {
                 problems.add("missing", "the JWS header carries no x5c: a wallet cannot build the issuer's key from the "
                         + "credential (HAIP SD-JWT VC: x5c present, no anchor)");
                 return null;
             }
+            JSONArray x5c = header.optJSONArray("x5c");
             if (x5c == null) {
                 problems.add("notArray", "x5c is not an array of base64-encoded certificates: " + header.get("x5c"));
-                return null;
-            }
-            if (x5c.isEmpty()) {
+            } else if (x5c.isEmpty()) {
                 problems.add("empty", "x5c is an empty array");
-                return null;
-            }
-            if (x5cProblem != null) {
+            } else if (x5cProblem != null) {
                 problems.add("unreadable", x5cProblem);
-                return null;
+            } else {
+                return "x5c carries " + certificates.size() + " certificate(s), leaf "
+                        + certificates.get(0).getSubjectX500Principal();
             }
-            return "x5c carries " + certificates.size() + " certificate(s), leaf "
-                    + certificates.get(0).getSubjectX500Principal();
+            return null;
         }
 
-        // ---- check 5 ---------------------------------------------------------------------------------------------
+        // ---- x5c.noSelfSigned, x5c.leafProfile -------------------------------------------------------------------
 
         /** No self-signed certificate in {@code x5c} (HAIP: the trust anchor stays out of the credential). */
         String noSelfSigned(Problems problems) {
@@ -685,22 +705,48 @@ public final class IndependentSdJwtVerifier {
             return certificates.isEmpty() ? "no x5c certificate to inspect" : "no self-signed certificate in x5c";
         }
 
-        // ---- check 6 ---------------------------------------------------------------------------------------------
+        /**
+         * The signing leaf is an end entity (RFC 5280 4.2.1.9 and 4.2.1.3): basicConstraints cA FALSE or absent, no
+         * keyCertSign, and digitalSignature whenever keyUsage is present. The JDK reading decides; Multipaz's
+         * {@code validate} gives its own opinion on the same three rules.
+         */
+        String leafProfile(Problems problems) {
+            if (certificates.isEmpty()) {
+                return "no x5c leaf to profile";
+            }
+            X509Certificate leaf = certificates.get(0);
+            if (leaf.getBasicConstraints() >= 0) {
+                problems.add("isCa", "the leaf " + leaf.getSubjectX500Principal() + " asserts basicConstraints cA TRUE: a "
+                        + "credential signer is an end entity, never a CA (RFC 5280 4.2.1.9)");
+            }
+            boolean[] usage = leaf.getKeyUsage();
+            if (usage != null && usage.length > 5 && usage[5]) {
+                problems.add("keyCertSign", "the leaf's keyUsage asserts keyCertSign: a key that signs credentials must not "
+                        + "sign certificates (RFC 5280 4.2.1.3)");
+            }
+            if (usage != null && !usage[0]) {
+                problems.add("noDigitalSignature", "the leaf's keyUsage omits digitalSignature, the one use a credential "
+                        + "signature needs (RFC 5280 4.2.1.3)");
+            }
+            return "the JDK reads an end-entity leaf (" + (usage == null ? "no keyUsage" : "keyUsage digitalSignature")
+                    + ", not a CA); " + secondOpinion();
+        }
 
-        /** The issuer JWS verifies with the x5c leaf, through Multipaz's JWS implementation. */
+        // ---- sdjwt.signature, x5c.anchor, x5c.san ----------------------------------------------------------------
+
+        /** The issuer JWS verifies under the {@code x5c} leaf key, as Multipaz reads the leaf and the JWS. */
         String signature(Problems problems) {
-            org.multipaz.crypto.PublicKey key = multipazLeafKey();
-            if (key == null) {
-                if (certificates.isEmpty()) {
-                    problems.add("noCertificate", "no x5c leaf certificate to verify the issuer JWS with");
-                    return null;
-                }
-                try {
-                    key = multipazKey(certificates.get(0).getPublicKey());
-                } catch (RuntimeException e) {
-                    problems.add("noCertificate", "the x5c leaf key cannot be used by Multipaz: " + describe(e));
-                    return null;
-                }
+            if (certificates.isEmpty()) {
+                problems.add("noCertificate", "no x5c leaf certificate to verify the issuer JWS with");
+                return null;
+            }
+            org.multipaz.crypto.PublicKey key;
+            try {
+                key = new X509Cert(ByteStringKt.ByteString(certificates.get(0).getEncoded())).getPublicKey();
+            } catch (Throwable e) {
+                rethrowIfFatal(e);
+                problems.add("noCertificate", "Multipaz cannot read the x5c leaf's key: " + describe(e));
+                return null;
             }
             try {
                 verifyJws(issuerJws, key);
@@ -710,13 +756,10 @@ public final class IndependentSdJwtVerifier {
                         + describe(e));
                 return null;
             }
-            return "verified " + text(header, "alg") + " over the signing input with the x5c leaf"
-                    + (certificates.isEmpty() ? "" : " " + certificates.get(0).getSubjectX500Principal());
+            return "Multipaz verifies " + text(header, "alg") + " under the x5c leaf " + certificates.get(0).getSubjectX500Principal();
         }
 
-        // ---- check 7 ---------------------------------------------------------------------------------------------
-
-        /** Every certificate issued by the next, the last by the supplied anchor, then JDK PKIX. */
+        /** No x5c certificate is the anchor; every certificate is issued by the next, the last by the anchor; then PKIX. */
         String anchor(Problems problems, Optional<X509Certificate> supplied, Instant at) {
             if (supplied.isEmpty()) {
                 problems.add("noAnchorSupplied", "no trust anchor supplied: the chain-to-anchor decision cannot be made "
@@ -724,16 +767,18 @@ public final class IndependentSdJwtVerifier {
                 return null;
             }
             X509Certificate anchor = supplied.get();
-            if (certificates.isEmpty()) {
-                problems.add("pkix:UNSPECIFIED", "x5c carries no certificate to chain to " + anchor.getSubjectX500Principal());
-                return null;
-            }
-            List<X509Certificate> path = new ArrayList<>(certificates);
-            if (path.get(path.size() - 1).equals(anchor)) {
-                path.remove(path.size() - 1);
+            List<X509Certificate> path = new ArrayList<>();
+            for (int i = 0; i < certificates.size(); i++) {
+                if (certificates.get(i).equals(anchor)) {
+                    problems.add("anchorInX5c", "x5c certificate " + i + " is the trust anchor " + anchor.getSubjectX500Principal()
+                            + ": HAIP keeps the anchor out of x5c, self-signed or not");
+                } else {
+                    path.add(certificates.get(i));
+                }
             }
             if (path.isEmpty()) {
-                problems.add("onlyAnchor", "x5c carries only the anchor");
+                problems.add("onlyAnchor", certificates.isEmpty() ? "x5c carries no certificate to chain to "
+                        + anchor.getSubjectX500Principal() : "x5c carries only the anchor");
                 return null;
             }
             for (int i = 0; i + 1 < path.size(); i++) {
@@ -767,13 +812,10 @@ public final class IndependentSdJwtVerifier {
             return "x5c validates to " + anchor.getSubjectX500Principal() + " at " + at;
         }
 
-        // ---- check 8 ---------------------------------------------------------------------------------------------
-
         /**
-         * {@code iss} against the names the leaf carries. A URI SAN equal to {@code iss} passes; otherwise {@code iss}'s
-         * host must equal a dNSName SAN. A leaf with no URI/dNSName SAN makes its claim through a subject CN that is a
-         * DNS name (the pre-SAN practice keymanager's {@code CN=www.example.com} still follows, and the reason N-03
-         * replaces it); a CN that cannot be a host name claims no host, so there is nothing to contradict {@code iss}.
+         * {@code iss} against the leaf's subjectAltName (SD-JWT VC, issuer key validation by X.509): when the leaf carries
+         * a URI SAN, one of them must equal {@code iss} exactly; only a leaf without URI SANs is matched by {@code iss}'s
+         * host against a dNSName SAN. A leaf with no SAN covers no {@code iss}: the subject CN is never consulted.
          */
         String san(Problems problems) {
             String iss = text(payload, "iss");
@@ -781,142 +823,181 @@ public final class IndependentSdJwtVerifier {
                 problems.add("noIss", "the payload carries no iss; nothing names the issuer whose key signed it");
                 return null;
             }
-            if (certificates.isEmpty()) {
-                problems.add("issMismatch", "no x5c leaf certificate to compare iss with");
-                return null;
-            }
-            URI uri;
-            try {
-                uri = new URI(iss);
-            } catch (Exception e) {
-                problems.add("issMismatch", "iss " + iss + " is not a URI: " + describe(e));
-                return null;
-            }
-            String host = uri.getHost();
             Set<String> uriSans = new LinkedHashSet<>();
             Set<String> dnsSans = new LinkedHashSet<>();
-            Collection<List<?>> names;
             try {
-                names = certificates.get(0).getSubjectAlternativeNames();
+                var names = certificates.isEmpty() ? null : certificates.get(0).getSubjectAlternativeNames();
+                for (List<?> name : names == null ? List.<List<?>>of() : names) {
+                    if (Integer.valueOf(6).equals(name.get(0))) {
+                        uriSans.add(String.valueOf(name.get(1)));
+                    } else if (Integer.valueOf(2).equals(name.get(0))) {
+                        dnsSans.add(String.valueOf(name.get(1)));
+                    }
+                }
             } catch (java.security.cert.CertificateParsingException e) {
                 problems.add("issMismatch", "the leaf's subjectAltName cannot be read: " + describe(e));
                 return null;
             }
-            if (names != null) {
-                for (List<?> name : names) {
-                    if (name.size() < 2 || !(name.get(0) instanceof Integer type) || !(name.get(1) instanceof String value)) {
-                        continue;
-                    }
-                    if (type == 6) {
-                        uriSans.add(value);
-                    } else if (type == 2) {
-                        dnsSans.add(value);
-                    }
-                }
-            }
-            if (uriSans.contains(iss)) {
-                return "iss " + iss + " is a URI SAN of the leaf";
-            }
-            if (host != null && dnsSans.stream().anyMatch(name -> name.equalsIgnoreCase(host))) {
-                return "the host of iss (" + host + ") is a dNSName SAN of the leaf";
-            }
-            if (!uriSans.isEmpty() || !dnsSans.isEmpty()) {
-                problems.add("issMismatch", "iss " + iss + " matches no name the leaf carries (URI SANs " + uriSans
-                        + ", dNSName SANs " + dnsSans + ")");
+            if (uriSans.isEmpty() && dnsSans.isEmpty()) {
+                problems.add("noSan", (certificates.isEmpty() ? "there is no x5c leaf" : "the leaf "
+                        + certificates.get(0).getSubjectX500Principal() + " carries no URI or dNSName SAN")
+                        + ", so it covers no iss (" + iss + "): SD-JWT VC binds iss to a SAN and never to the subject CN");
                 return null;
             }
-            String hostClaim = claimedHost(commonName(certificates.get(0)));
-            if (hostClaim != null) {
-                if (host != null && hostClaim.equalsIgnoreCase(host)) {
-                    return "no SAN; the subject CN names the host of iss (" + hostClaim + ")";
+            if (!uriSans.isEmpty()) {
+                if (uriSans.contains(iss)) {
+                    return "iss " + iss + " is a URI SAN of the leaf";
                 }
-                problems.add("issMismatch", "the leaf names " + hostClaim + " in its subject CN (it has no SAN) but iss is "
-                        + iss + ": the certificate does not belong to the issuer identifier it signs for");
+                problems.add("issMismatch", "the leaf's URI SANs " + uriSans + " do not include iss " + iss
+                        + " exactly; with a URI SAN present, a dNSName match on the host does not count");
                 return null;
             }
-            return "the leaf carries no SAN and a subject CN that is not a DNS name, so nothing contradicts iss (" + iss
-                    + "); N-03's issuer CA profile puts a URI SAN equal to iss and a dNSName SAN of its host in the leaf";
+            String host;
+            try {
+                host = new URI(iss).getHost();
+            } catch (Exception e) {
+                host = null;
+            }
+            if (host != null && dnsSans.stream().anyMatch(host::equalsIgnoreCase)) {
+                return "the host of iss (" + host + ") is a dNSName SAN of the leaf, which carries no URI SAN";
+            }
+            problems.add("issMismatch", "iss " + iss + " has no host among the leaf's dNSName SANs " + dnsSans);
+            return null;
         }
 
-        // ---- check 9 ---------------------------------------------------------------------------------------------
+        // ---- sdjwt.disclosures -----------------------------------------------------------------------------------
 
         /**
-         * Every disclosure hashes, under {@code _sd_alg}, into exactly one {@code _sd} digest. A disclosure no
-         * {@code _sd} array carries is an orphan; a digest that appears twice addresses two things at once.
+         * RFC 9901 7.1 over every digest the payload and the disclosures carry: an object {@code _sd} (an array of
+         * strings) and an array element {@code {"...": digest}}, followed into disclosed values too. Each digest appears
+         * once; an object disclosure is referenced only from {@code _sd} and an array disclosure only from {@code ...};
+         * a disclosed name is neither {@code _sd} nor {@code ...} nor already present; every disclosure is referenced.
+         * Multipaz's {@code SdJwt.verify} must then process the same payload.
          */
         String disclosures(Problems problems) {
-            String declared = text(payload, "_sd_alg");
-            if (declared != null && !KNOWN_SD_ALGS.contains(declared)) {
-                problems.add("unknownSdAlg", "_sd_alg " + declared + " is not one of " + KNOWN_SD_ALGS);
+            if (sdAlgProblem != null) {
+                problems.add(sdAlgProblem, "_sd_alg " + payload.opt("_sd_alg") + " is not one of " + SD_ALGS.keySet()
+                        + " (RFC 9901 4.1.1); no digest is computed under another algorithm");
+                return null;
             }
-            if (digestAlgorithm == null) {
-                return null; // unknown _sd_alg: no digest can be computed, and that is the problem reported
-            }
-            Map<String, Integer> digests = new TreeMap<>();
-            collectDigests(payload, digests, problems);
+            Map<String, Disclosure> byDigest = new LinkedHashMap<>();
             for (String disclosure : disclosures) {
                 Disclosure parsed;
-                try {
-                    parsed = Disclosure.Companion.fromDisclosureString(disclosure);
-                } catch (Throwable e) {
-                    rethrowIfFatal(e);
-                    problems.add("notDisclosure", "the segment " + shorten(disclosure) + " is not a [salt, name, value] "
-                            + "disclosure: " + describe(e));
-                    continue;
-                }
                 String digest;
                 try {
-                    digest = await(c -> parsed.calculateDigest(digestAlgorithm, c));
+                    parsed = Disclosure.Companion.fromDisclosureString(disclosure);
+                    digest = await(c -> parsed.calculateDigest(sdAlg, c));
                 } catch (Throwable e) {
                     rethrowIfFatal(e);
-                    problems.add("notDisclosure", "Multipaz cannot hash the disclosure of " + parsed.getClaimName() + ": "
-                            + describe(e));
+                    problems.add("notDisclosure", "the segment " + shorten(disclosure) + " is not a [salt, name, value] or "
+                            + "[salt, value] disclosure Multipaz can read: " + describe(e));
                     continue;
                 }
-                if (digests.getOrDefault(digest, 0) == 0) {
-                    problems.add("orphan", "the disclosure of " + parsed.getClaimName() + " (digest " + shorten(digest)
-                            + ") is in no _sd array: no verifier can match it to a claim");
+                if (byDigest.putIfAbsent(digest, parsed) != null) {
+                    problems.add("duplicateDisclosure", "the disclosure " + shorten(disclosure) + " is sent twice");
                 }
             }
-            for (Map.Entry<String, Integer> entry : digests.entrySet()) {
-                if (entry.getValue() > 1) {
-                    problems.add("duplicateDigest", "the digest " + shorten(entry.getKey()) + " appears " + entry.getValue()
-                            + " times in the _sd arrays: one disclosure would be presented twice");
+            Set<String> seen = new HashSet<>();
+            new DigestWalk(byDigest, seen, problems).object(payload, true);
+            byDigest.forEach((digest, disclosure) -> {
+                if (!seen.contains(digest)) {
+                    problems.add("orphan", "the disclosure " + label(disclosure) + " (digest " + shorten(digest)
+                            + ") is referenced by no _sd or '...' entry, in the payload or in another disclosure");
                 }
+            });
+            if (multipaz != null && processed == null) {
+                problems.add("rejected", "Multipaz SdJwt.verify refuses to process the disclosures: " + processingFailure);
+                return null;
             }
-            return disclosures.size() + " disclosure(s) hash into " + digests.size() + " _sd digest(s) under " + sdAlgName;
+            return byDigest.size() + " disclosure(s) under " + sdAlgName + ", each referenced once"
+                    + (processed == null ? "" : "; Multipaz SdJwt.verify discloses " + processed.keySet());
         }
 
-        private void collectDigests(Object element, Map<String, Integer> digests, Problems problems) {
-            if (element instanceof JSONObject object) {
-                for (Iterator<String> keys = object.keys(); keys.hasNext(); ) {
-                    String key = keys.next();
-                    Object value = object.get(key);
-                    if ("_sd".equals(key) && value instanceof JSONArray array) {
-                        for (int i = 0; i < array.length(); i++) {
-                            Object entry = array.get(i);
-                            if (entry instanceof String digest) {
-                                digests.merge(digest, 1, Integer::sum);
-                            } else {
-                                problems.add("nonString", "an _sd entry is not a base64url digest string: " + entry);
-                            }
+        private static String label(Disclosure disclosure) {
+            return disclosure.isArrayElement() ? "of an array element" : "of " + disclosure.getClaimName();
+        }
+
+        /** The RFC 9901 7.1 walk over clear values and disclosed values alike. */
+        private record DigestWalk(Map<String, Disclosure> byDigest, Set<String> seen, Problems problems) {
+
+            void value(Object value) {
+                if (value instanceof JSONObject object) {
+                    object(object, false);
+                } else if (value instanceof JSONArray array) {
+                    array(array);
+                }
+            }
+
+            void object(JSONObject object, boolean top) {
+                Set<String> names = new HashSet<>(object.keySet());
+                names.remove("_sd");
+                Object sd = object.opt("_sd");
+                if (sd != null && !(sd instanceof JSONArray)) {
+                    problems.add("sdNotArray", "an _sd member is not an array of digests: " + sd);
+                } else if (sd != null) {
+                    for (Object entry : (JSONArray) sd) {
+                        if (entry instanceof String digest) {
+                            reference(digest, names, top, false);
+                        } else {
+                            problems.add("nonString", "an _sd entry is not a base64url digest string: " + entry);
                         }
-                    } else {
-                        collectDigests(value, digests, problems);
                     }
                 }
-            } else if (element instanceof JSONArray array) {
-                for (int i = 0; i < array.length(); i++) {
-                    collectDigests(array.get(i), digests, problems);
+                for (String key : object.keySet()) {
+                    if (!key.equals("_sd")) {
+                        value(object.get(key));
+                    }
                 }
+            }
+
+            void array(JSONArray array) {
+                for (Object element : array) {
+                    if (element instanceof JSONObject object && object.length() == 1 && object.has("...")) {
+                        if (object.get("...") instanceof String digest) {
+                            reference(digest, null, false, true);
+                        } else {
+                            problems.add("nonString", "an array element's '...' is not a digest string: " + object);
+                        }
+                    } else {
+                        value(element);
+                    }
+                }
+            }
+
+            private void reference(String digest, Set<String> names, boolean top, boolean arrayElement) {
+                if (!seen.add(digest)) {
+                    problems.add("duplicateDigest", "the digest " + shorten(digest) + " appears more than once (RFC 9901 "
+                            + "7.1: each digest at most once, directly or through other disclosures)");
+                    return;
+                }
+                Disclosure disclosure = byDigest.get(digest);
+                if (disclosure == null) {
+                    return; // a decoy, or a claim the holder did not disclose
+                }
+                if (arrayElement != disclosure.isArrayElement()) {
+                    problems.add(arrayElement ? "objectDisclosureInArray" : "arrayDisclosureInSd", "the disclosure "
+                            + label(disclosure) + " is referenced from " + (arrayElement ? "a '...' array element" : "an _sd array")
+                            + ": object disclosures belong in _sd, array-element disclosures in '...' (RFC 9901 7.1)");
+                } else if (!arrayElement) {
+                    String name = disclosure.getClaimName();
+                    if (name.equals("_sd") || name.equals("...")) {
+                        problems.add("illegalName", "a disclosure names the claim " + name + " (RFC 9901 4.2.1)");
+                    } else if (!names.add(name)) {
+                        problems.add("claimExists", "the disclosed claim " + name + " already exists in its object (RFC 9901 7.1)");
+                    } else if (top && NOT_DISCLOSABLE.contains(name)) {
+                        problems.add("notDisclosable", "the credential discloses " + name + " selectively; SD-JWT VC keeps "
+                                + NOT_DISCLOSABLE + " in the clear");
+                    }
+                }
+                value(new JSONTokener(disclosure.getClaimValue().toString()).nextValue());
             }
         }
 
-        // ---- check 10 --------------------------------------------------------------------------------------------
+        // ---- sdjwt.vct, cnf, sdjwt.validity, sdjwt.status --------------------------------------------------------
 
         /** {@code vct} present (SD-JWT VC: the credential type is mandatory). */
         String vct(Problems problems) {
-            if (!payload.has("vct") || payload.isNull("vct")) {
+            if (payload.opt("vct") == null || payload.isNull("vct")) {
                 problems.add("missing", "the payload carries no vct: a wallet cannot tell which credential type this is");
                 return null;
             }
@@ -928,14 +1009,12 @@ public final class IndependentSdJwtVerifier {
             return "vct " + vct;
         }
 
-        // ---- check 11 --------------------------------------------------------------------------------------------
-
         /**
          * {@code cnf.jwk} present (RFC 7800, HAIP: {@code cnf} naming only a {@code kid} or a DID leaves a standard
          * SD-JWT VC stack unable to verify the presentation's key binding), and the key it names is the holder's.
          */
         String cnf(Problems problems, JWK holder) {
-            if (!payload.has("cnf") || payload.isNull("cnf")) {
+            if (payload.opt("cnf") == null || payload.isNull("cnf")) {
                 problems.add("missing", "the payload carries no cnf: the credential is not bound to a holder key (RFC 7800)");
                 return null;
             }
@@ -943,7 +1022,7 @@ public final class IndependentSdJwtVerifier {
                 problems.add("notObject", "cnf is not a JSON object: " + payload.get("cnf"));
                 return null;
             }
-            if (cnf.has("jwk") && !cnf.isNull("jwk")) {
+            if (cnf.opt("jwk") != null && !cnf.isNull("jwk")) {
                 JWK named;
                 try {
                     named = JWK.parse(cnf.get("jwk").toString());
@@ -961,54 +1040,75 @@ public final class IndependentSdJwtVerifier {
             }
             String kid = text(cnf, "kid");
             if (kid != null && kid.startsWith(DID_JWK_PREFIX) && holder != null) {
-                try {
-                    String encoded = kid.substring(DID_JWK_PREFIX.length()).split("#")[0].split("\\?")[0];
-                    JWK named = JWK.parse(new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8));
-                    if (!named.toPublicJWK().equals(holder.toPublicJWK())) {
-                        problems.add("notTheHolderKey", "cnf.kid " + shorten(kid) + " is not the did:jwk of the holder key "
-                                + "the issuance proof carried");
-                    }
-                } catch (Exception e) {
-                    problems.add("notTheHolderKey", "cnf.kid " + shorten(kid) + " is not a readable did:jwk: " + describe(e));
+                JWK named = didJwk(kid);
+                if (named == null || !named.toPublicJWK().equals(holder.toPublicJWK())) {
+                    problems.add("notTheHolderKey", "cnf.kid " + shorten(kid) + " is not the did:jwk of the holder key the "
+                            + "issuance proof carried");
                 }
             }
-            problems.add("notJwk", "cnf carries "
-                    + (kid == null ? "neither jwk nor kid" : "only a kid (" + shorten(kid) + ")")
+            problems.add("notJwk", "cnf carries " + (kid == null ? "neither jwk nor kid" : "only a kid (" + shorten(kid) + ")")
                     + ": SD-JWT VC and HAIP bind through cnf.jwk, and a stack without a DID resolver cannot verify this "
                     + "credential's key binding (fixed by N-03)");
             return null;
         }
 
-        // ---- check 12 --------------------------------------------------------------------------------------------
-
-        /** iat and exp when they are present: iat not beyond the skew, exp after iat. */
-        String validity(Problems problems, Instant at) {
-            Long iat = numericDate(payload, "iat");
-            Long exp = numericDate(payload, "exp");
-            boolean hasIat = payload.has("iat") && !payload.isNull("iat");
-            boolean hasExp = payload.has("exp") && !payload.isNull("exp");
-            if (hasIat && iat == null) {
-                problems.add("iatNotNumber", "iat is not a numeric date: " + payload.get("iat"));
-            } else if (iat != null && iat > at.getEpochSecond() + CLOCK_SKEW_SECONDS) {
-                problems.add("iatFuture", "iat " + Instant.ofEpochSecond(iat) + " is more than " + CLOCK_SKEW_SECONDS
-                        + "s after the verifier's " + at);
+        /** The JWK a {@code did:jwk} names, or null when it names none. */
+        private static JWK didJwk(String kid) {
+            try {
+                String encoded = kid.substring(DID_JWK_PREFIX.length()).split("#")[0].split("\\?")[0];
+                return JWK.parse(new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                return null;
             }
-            if (hasExp && exp == null) {
-                problems.add("expNotNumber", "exp is not a numeric date: " + payload.get("exp"));
-            }
-            if (iat != null && exp != null && exp <= iat) {
-                problems.add("expBeforeIat", "exp " + Instant.ofEpochSecond(exp) + " is not after iat "
-                        + Instant.ofEpochSecond(iat));
-            }
-            return (iat == null ? "no iat" : "iat " + Instant.ofEpochSecond(iat)) + ", "
-                    + (exp == null ? "no exp" : "exp " + Instant.ofEpochSecond(exp));
         }
 
-        // ---- check 13 --------------------------------------------------------------------------------------------
+        /** {@code cnf.jwk} as a JWK, or null when {@code cnf} names none. */
+        private JWK cnfJwk() {
+            JSONObject cnf = payload.optJSONObject("cnf");
+            JSONObject jwk = cnf == null ? null : cnf.optJSONObject("jwk");
+            try {
+                return jwk == null ? null : JWK.parse(jwk.toString());
+            } catch (java.text.ParseException e) {
+                return null;
+            }
+        }
+
+        /** iat, nbf and exp when present, at the verification time: issued and valid now, exp after iat and nbf. */
+        String validity(Problems problems, Instant at) {
+            long now = at.getEpochSecond();
+            Long iat = date(problems, "iat");
+            Long nbf = date(problems, "nbf");
+            Long exp = date(problems, "exp");
+            if (iat != null && iat > now + CLOCK_SKEW_SECONDS) {
+                problems.add("iatFuture", "iat " + Instant.ofEpochSecond(iat) + " is more than " + CLOCK_SKEW_SECONDS
+                        + "s after the verification time " + at);
+            }
+            if (nbf != null && nbf > now + CLOCK_SKEW_SECONDS) {
+                problems.add("nbfFuture", "nbf " + Instant.ofEpochSecond(nbf) + " is after the verification time " + at);
+            }
+            if (exp != null && exp <= now) {
+                problems.add("expired", "exp " + Instant.ofEpochSecond(exp) + " is not after the verification time " + at);
+            }
+            if (iat != null && exp != null && exp <= iat) {
+                problems.add("expBeforeIat", "exp " + Instant.ofEpochSecond(exp) + " is not after iat " + Instant.ofEpochSecond(iat));
+            }
+            if (nbf != null && exp != null && exp <= nbf) {
+                problems.add("expBeforeNbf", "exp " + Instant.ofEpochSecond(exp) + " is not after nbf " + Instant.ofEpochSecond(nbf));
+            }
+            return "at " + at + ": iat " + iat + ", nbf " + nbf + ", exp " + exp;
+        }
+
+        private Long date(Problems problems, String name) {
+            Long value = numericDate(payload, name);
+            if (value == null && payload.opt(name) != null) {
+                problems.add(name + "NotNumber", name + " is not a numeric date: " + payload.get(name));
+            }
+            return value;
+        }
 
         /** {@code status.status_list {idx, uri}} when a status entry is present (draft-ietf-oauth-status-list 6.2). */
         String status(Problems problems) {
-            if (!payload.has("status") || payload.isNull("status")) {
+            if (payload.opt("status") == null || payload.isNull("status")) {
                 return "no status entry";
             }
             if (!(payload.get("status") instanceof JSONObject status)) {
@@ -1035,48 +1135,141 @@ public final class IndependentSdJwtVerifier {
             return "status_list idx " + index + ", uri " + uri;
         }
 
-        // ---- check 14 --------------------------------------------------------------------------------------------
+        // ---- sdjwt.kb --------------------------------------------------------------------------------------------
 
         /**
-         * The KB-JWT round trip over this credential's own presentation. The samples bind a DID rather than a JWK, so the
-         * presentation is signed with a throwaway holder key: what is verified is the presentation hash, the KB-JWT's own
-         * claims and its signature. The binding to the credential's {@code cnf} is {@code sdjwt.cnf}'s (and N-03 makes it
-         * pass), and {@code KbJwtRoundTripTest} proves Multipaz's {@code SdJwtKb.verify} accepts and refuses the same
-         * round trip against a credential that does carry {@code cnf.jwk}.
+         * The holder's presentation of this credential (RFC 9901 4.3, 7.3): the credential as issued plus a KB-JWT with
+         * {@code typ kb+jwt}, an allowed {@code alg}, {@code iat} within {@code maxAge} before the verification time,
+         * the expected {@code aud} (a string, or an array that contains it) and {@code nonce}, and {@code sd_hash} over
+         * the presentation up to and including the last {@code ~}. The KB-JWT signature is checked under the key the
+         * credential binds; Multipaz's {@code SdJwtKb.verify} then verifies the same presentation against
+         * {@code cnf.jwk}. A credential that binds no {@code cnf.jwk} never passes ({@code noCnfJwk}).
          */
-        String keyBinding(Problems problems, Instant at) throws Exception {
-            String nonce = "conformance-nonce";
-            String audience = "https://verifier.example.org";
-            JWK holder = ephemeralHolder();
-            return Presentation.split(present(presentation, holder, nonce, audience, at))
-                    .verify(problems, holder, nonce, audience, at);
-        }
-
-        private static String commonName(X509Certificate certificate) {
+        String keyBinding(Problems problems, KeyBinding kb, Instant at, Duration maxAge) {
+            if (kb == null) {
+                problems.add("noPresentation", "no presentation of this credential was supplied, so its key binding is "
+                        + "unverified: the producing test writes <sample>.kb.sdjwt, signed with the holder key it holds");
+                return null;
+            }
+            String presentation = kb.presentation();
+            int last = presentation.lastIndexOf('~');
+            String kbJwt = presentation.substring(last + 1);
+            String[] segments = kbJwt.split("\\.", -1);
+            JSONObject kbHeader;
+            JSONObject claims;
             try {
-                for (javax.naming.ldap.Rdn rdn : new javax.naming.ldap.LdapName(
-                        certificate.getSubjectX500Principal().getName()).getRdns()) {
-                    if ("CN".equalsIgnoreCase(rdn.getType())) {
-                        return String.valueOf(rdn.getValue());
-                    }
+                if (last < 0 || segments.length != 3) {
+                    throw new IllegalArgumentException("the last segment is not a compact JWS");
                 }
-            } catch (javax.naming.InvalidNameException e) {
+                kbHeader = base64UrlJson(segments[0]);
+                claims = base64UrlJson(segments[1]);
+            } catch (RuntimeException e) {
+                problems.add("notPresentation", "the presentation is not <credential>~<kb+jwt>: " + describe(e));
                 return null;
             }
-            return null;
+            String credentialPart = presentation.substring(0, last + 1);
+            if (!credentialPart.equals(text)) {
+                problems.add("notThisCredential", "the presentation's issuer part is not this credential with every "
+                        + "disclosure: the key binding would be verified for other bytes");
+            }
+            if (!KB_TYP.equals(text(kbHeader, "typ"))) {
+                problems.add("typ", "the KB-JWT typ is " + kbHeader.opt("typ") + ", not " + KB_TYP);
+            }
+            if (!ALLOWED_ALGS.contains(String.valueOf(kbHeader.opt("alg")))) {
+                problems.add("alg", "the KB-JWT alg " + kbHeader.opt("alg") + " is not one of " + ALLOWED_ALGS);
+            }
+            Long iat = numericDate(claims, "iat");
+            long earliest = at.minus(maxAge).getEpochSecond();
+            long latest = at.getEpochSecond() + CLOCK_SKEW_SECONDS;
+            if (iat == null) {
+                problems.add("iatMissing", "the KB-JWT carries no numeric iat");
+            } else if (iat > latest) {
+                problems.add("iatFuture", "the KB-JWT iat " + Instant.ofEpochSecond(iat) + " is after " + at);
+            } else if (iat < earliest) {
+                problems.add("iatTooOld", "the KB-JWT iat " + Instant.ofEpochSecond(iat) + " is more than " + maxAge
+                        + " before " + at + ": a replayed presentation");
+            }
+            Object aud = claims.opt("aud");
+            boolean audIsArray = aud instanceof JSONArray;
+            if (!(kb.audience().equals(aud) || audIsArray && ((JSONArray) aud).toList().contains(kb.audience()))) {
+                problems.add("audMismatch", "the KB-JWT aud " + aud + " does not name this verifier (" + kb.audience() + ")");
+            }
+            if (!kb.nonce().equals(claims.opt("nonce"))) {
+                problems.add("nonceMismatch", "the KB-JWT nonce " + claims.opt("nonce") + " is not this session's nonce");
+            }
+            if (sdAlg == null) {
+                problems.add("unknownSdAlg", "sd_hash cannot be checked: _sd_alg " + payload.opt("_sd_alg") + " is not usable, "
+                        + "and no other algorithm stands in for it");
+            } else {
+                String expected = base64Url(await(c -> Crypto.INSTANCE.digest(sdAlg,
+                        credentialPart.getBytes(StandardCharsets.UTF_8), c)));
+                if (!expected.equals(claims.opt("sd_hash"))) {
+                    problems.add("sdHashMismatch", "the KB-JWT sd_hash " + claims.opt("sd_hash") + " is not the " + sdAlgName
+                            + " digest of the presentation up to the last '~' (" + shorten(expected) + ")");
+                }
+            }
+            JWK bound = cnfJwk();
+            JSONObject cnf = payload.optJSONObject("cnf");
+            String kid = cnf == null ? null : text(cnf, "kid");
+            JWK key = bound != null ? bound : kid != null && kid.startsWith(DID_JWK_PREFIX) ? didJwk(kid) : null;
+            if (bound == null) {
+                problems.add("noCnfJwk", "the credential binds no cnf.jwk, so a standard stack (Multipaz SdJwtKb.verify) "
+                        + "cannot verify this presentation" + (key == null ? "; cnf names no did:jwk either, so the "
+                        + "KB-JWT signature is unchecked" : "; the KB-JWT signature is checked under cnf.kid's did:jwk"));
+            }
+            if (key != null) {
+                try {
+                    verifyJws(kbJwt, multipazKey(key));
+                } catch (Throwable e) {
+                    rethrowIfFatal(e);
+                    problems.add("signatureInvalid", "Multipaz JsonWebSignature.verify rejects the KB-JWT under the key the "
+                            + "credential binds: " + describe(e));
+                }
+            }
+            String multipazNote;
+            if (bound == null) {
+                multipazNote = "SdJwtKb.verify not run: no cnf.jwk";
+            } else if (sdAlg == null || processed == null) {
+                multipazNote = "SdJwtKb.verify not run: Multipaz cannot process this credential (sdjwt.disclosures)";
+            } else if (audIsArray) {
+                multipazNote = "SdJwtKb.verify not run: Multipaz 0.102.0 reads aud only as a string, and this aud is an "
+                        + "array (RFC 7519 4.1.3 allows both)";
+            } else {
+                Function1<String, Boolean> nonceCheck = kb.nonce()::equals;
+                Function1<String, Boolean> audienceCheck = kb.audience()::equals;
+                Function1<kotlin.time.Instant, Boolean> iatCheck = instant -> instant.getEpochSeconds() >= earliest
+                        && instant.getEpochSeconds() <= latest;
+                try {
+                    SdJwtKb parsed = await(c -> SdJwtKb.Companion.fromCompactSerialization(presentation, c));
+                    await(c -> parsed.verify(null, nonceCheck, audienceCheck, iatCheck, List.of(), c));
+                    multipazNote = "Multipaz SdJwtKb.verify accepts it against cnf.jwk";
+                } catch (Throwable e) {
+                    rethrowIfFatal(e);
+                    problems.add("multipaz", "Multipaz SdJwtKb.verify rejects the presentation against cnf.jwk: " + describe(e));
+                    return null;
+                }
+            }
+            return "the kb+jwt over " + disclosures.size() + " disclosure(s) verifies (typ, alg, iat, aud, nonce, sd_hash, "
+                    + "signature); " + multipazNote;
         }
 
-        /**
-         * The host name a subject CN claims, when it claims one: keymanager writes {@code www.mosip.io
-         * (CERTIFY_VC_SIGN_EC_R1-EC_SECP256R1_SIGN)}, so a trailing parenthesised label is dropped and what remains is
-         * held to the DNS-name shape. A CN such as the x509-file dev CA's {@code Inji Certify sdjwt-es256} names no host.
-         */
-        private static String claimedHost(String commonName) {
-            if (commonName == null) {
-                return null;
+        // ---- sdjwt.multipaz --------------------------------------------------------------------------------------
+
+        /** Multipaz's {@code validateVc} ran; its findings went to their checks, and an unmapped one fails here. */
+        String multipazOpinion(Problems problems) {
+            if (multipaz == null) {
+                return "not run: Multipaz could not read the credential (sdjwt.compact:notCompact)";
             }
-            String candidate = commonName.replaceFirst("\\s*\\([^)]*\\)\\s*$", "").trim();
-            return DNS_NAME.matcher(candidate).matches() ? candidate : null;
+            if (validateFailed != null) {
+                throw new IllegalStateException("Multipaz SdJwt.validateVc failed: " + validateFailed);
+            }
+            if (validateSkipped != null) {
+                // a note, not a skipped check: the JDK reading of the leaf decides x5c.leafProfile, and every other
+                // check ran on Multipaz's parse and processing; only validateVc's second opinion is missing
+                return "no finding to map, the Multipaz second opinion is skipped: " + validateSkipped;
+            }
+            return "Multipaz SdJwt.validateVc reported " + multipazFindings + " finding(s), each under its check"
+                    + (ignored.isEmpty() ? "" : "; " + String.join("; ", ignored));
         }
 
         private static boolean issuedBy(X509Certificate child, X509Certificate parent) {
@@ -1098,149 +1291,6 @@ public final class IndependentSdJwtVerifier {
             } catch (GeneralSecurityException e) {
                 return false;
             }
-        }
-    }
-
-    /**
-     * A presentation: the issuer's part as sent plus the {@code kb+jwt}. Verifying it is check {@code sdjwt.kb}; the
-     * per-sample check and {@code verifyKb} run exactly this code.
-     */
-    static final class Presentation {
-
-        private final String text;
-        private final String credentialPart;
-        private final String kbJwt;
-        private final JSONObject header;
-        private final JSONObject claims;
-
-        private Presentation(String text, String credentialPart, String kbJwt, JSONObject header, JSONObject claims) {
-            this.text = text;
-            this.credentialPart = credentialPart;
-            this.kbJwt = kbJwt;
-            this.header = header;
-            this.claims = claims;
-        }
-
-        static Presentation split(String received) {
-            String text = received == null ? "" : received.strip();
-            int last = text.lastIndexOf('~');
-            if (last < 0) {
-                throw new IllegalArgumentException("no '~', so no presentation and no kb+jwt");
-            }
-            if (last == text.length() - 1) {
-                throw new IllegalArgumentException("the presentation ends with '~': there is no kb+jwt segment");
-            }
-            String credentialPart = text.substring(0, last + 1);
-            String kbJwt = text.substring(last + 1);
-            String[] segments = kbJwt.split("\\.", -1);
-            if (segments.length != 3) {
-                throw new IllegalArgumentException("the last segment is not a compact JWS");
-            }
-            JSONObject header;
-            JSONObject claims;
-            try {
-                header = new JSONObject(new String(Base64.getUrlDecoder().decode(segments[0]), StandardCharsets.UTF_8));
-                claims = new JSONObject(new String(Base64.getUrlDecoder().decode(segments[1]), StandardCharsets.UTF_8));
-            } catch (RuntimeException e) {
-                throw new IllegalArgumentException("the kb+jwt is not base64url JSON: " + describe(e), e);
-            }
-            return new Presentation(text, credentialPart, kbJwt, header, claims);
-        }
-
-        String verify(Problems problems, JWK holder, String nonce, String audience, Instant at) throws Exception {
-            String typ = text(header, "typ");
-            if (!KB_TYP.equals(typ)) {
-                problems.add("typ", "the KB-JWT typ is " + typ + ", not " + KB_TYP);
-            }
-            String alg = text(header, "alg");
-            if (alg == null || !ALLOWED_ALGS.contains(alg)) {
-                problems.add("alg", "the KB-JWT alg " + alg + " is not one of " + ALLOWED_ALGS);
-            }
-            Long iat = numericDate(claims, "iat");
-            if (iat == null) {
-                problems.add("iatMissing", "the KB-JWT carries no numeric iat");
-            } else if (iat > at.getEpochSecond() + CLOCK_SKEW_SECONDS) {
-                problems.add("iatFuture", "the KB-JWT iat " + Instant.ofEpochSecond(iat) + " is in the future");
-            }
-            if (!audience.equals(text(claims, "aud"))) {
-                problems.add("audMismatch", "the KB-JWT aud " + claims.opt("aud") + " is not this verifier (" + audience + ")");
-            }
-            if (!nonce.equals(text(claims, "nonce"))) {
-                problems.add("nonceMismatch", "the KB-JWT nonce " + claims.opt("nonce") + " is not this session's nonce");
-            }
-            Doc doc;
-            try {
-                doc = Doc.parse(credentialPart);
-            } catch (RuntimeException e) {
-                problems.add("notPresentation", "the issuer's part of the presentation does not parse: " + describe(e));
-                return null;
-            }
-            byte[] expected = await(c -> Crypto.INSTANCE.digest(doc.digestAlgorithm, utf8(credentialPart), c));
-            String sdHash = text(claims, "sd_hash");
-            if (!base64Url(expected).equals(sdHash)) {
-                problems.add("sdHashMismatch", "the KB-JWT sd_hash " + shorten(sdHash) + " is not the digest of the "
-                        + "presentation (" + shorten(base64Url(expected)) + ")");
-            }
-            org.multipaz.crypto.PublicKey key = holder != null ? multipazKey(holder)
-                    : doc.multipaz == null ? null : doc.multipaz.getKbKey();
-            if (key == null) {
-                problems.add("signatureInvalid", "no holder key to verify the KB-JWT with: cnf names no JWK and the caller "
-                        + "supplied none");
-                return null;
-            }
-            try {
-                verifyJws(kbJwt, key);
-            } catch (Throwable e) {
-                rethrowIfFatal(e);
-                problems.add("signatureInvalid", "Multipaz JsonWebSignature.verify rejects the KB-JWT: " + describe(e));
-            }
-            SdJwtKb kb;
-            try {
-                kb = await(c -> SdJwtKb.Companion.fromCompactSerialization(text, c));
-            } catch (Throwable e) {
-                rethrowIfFatal(e);
-                problems.add("notPresentation", "Multipaz does not read the presentation: " + describe(e));
-                return null;
-            }
-            // Multipaz's SdJwtKb.verify binds the KB-JWT to the credential's cnf.jwk, so it is the second opinion exactly
-            // when the holder that signed this presentation is the key the credential names
-            boolean cnfNamesTheSigner = holder != null && doc.multipaz != null
-                    && doc.multipazLeafKey() != null && multipazKey(holder).equals(doc.multipaz.getKbKey());
-            if (cnfNamesTheSigner) {
-                try {
-                    org.multipaz.crypto.PublicKey issuerKey = doc.multipazLeafKey();
-                    long latest = at.getEpochSecond() + CLOCK_SKEW_SECONDS;
-                    Function1<String, Boolean> nonceCheck = candidate -> candidate.equals(nonce);
-                    Function1<String, Boolean> audienceCheck = candidate -> candidate.equals(audience);
-                    Function1<kotlin.time.Instant, Boolean> iatCheck = instant -> instant.getEpochSeconds() <= latest;
-                    verifyKeyBinding(kb, issuerKey, nonceCheck, audienceCheck, iatCheck);
-                } catch (Throwable e) {
-                    rethrowIfFatal(e);
-                    problems.add("multipaz", "Multipaz SdJwtKb.verify rejects the presentation: " + describe(e));
-                }
-            }
-            return "the kb+jwt over this " + doc.disclosures.size() + " disclosure(s) verifies with the holder key"
-                    + (cnfNamesTheSigner ? " and with Multipaz's SdJwtKb.verify against cnf.jwk"
-                    : " (Multipaz SdJwtKb.verify needs cnf.jwk to name a key whose private half the verifier has; this "
-                    + "credential names no JWK, which sdjwt.cnf reports and N-03 fixes)");
-        }
-    }
-
-    /** A throwaway holder key pair for the KB-JWT round trip: the samples bind a DID, not a private key. */
-    private static JWK ephemeralHolder() {
-        try {
-            java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance("EC");
-            generator.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
-            java.security.KeyPair pair = generator.generateKeyPair();
-            ECPublicKey publicKey = (ECPublicKey) pair.getPublic();
-            java.security.interfaces.ECPrivateKey privateKey = (java.security.interfaces.ECPrivateKey) pair.getPrivate();
-            return new ECKey.Builder(Curve.P_256,
-                    Base64URL.encode(fixedLength(publicKey.getW().getAffineX().toByteArray(), 32)),
-                    Base64URL.encode(fixedLength(publicKey.getW().getAffineY().toByteArray(), 32)))
-                    .d(Base64URL.encode(fixedLength(privateKey.getS().toByteArray(), 32)))
-                    .build();
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("cannot generate a holder key for the KB-JWT round trip", e);
         }
     }
 }

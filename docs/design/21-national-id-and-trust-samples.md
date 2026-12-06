@@ -522,16 +522,21 @@ FarmerCredential (ldp_vc, keymanager, Bitstring) is untouched.
   - Sample writers in `PkiSdJwtIssuanceTest`, `IssuanceGoldenTest` (`dc+sd-jwt`) and `D13GoldenReplayTest` (`vc+sd-jwt`).
   - Parent `pom.xml` modules.
 - **Checks** (each with stable problem codes):
-  - Compact syntax and trailing `~`; header `typ dc+sd-jwt` (draft-13 declares `typ:vcSdJwt`); `alg` in the allow-list.
-  - `x5c` present, leaf first, no self-signed certificate, signature by the leaf; chain to the supplied anchor (`x5c.anchor:noAnchorSupplied`).
-  - SAN versus `iss` (`x5c.san:issMismatch`).
-  - Every disclosure hashes into an `_sd` (no orphan, no duplicate digest); `_sd_alg` known.
-  - `vct` present; `cnf.jwk` present (`cnf:notJwk`); `iat`/`exp` sane when present.
+  - Compact syntax and trailing `~`, read by Multipaz from the bytes as received (surrounding whitespace is `sdjwt.compact:whitespace`); header `typ dc+sd-jwt` (draft-13 declares `typ:vcSdJwt`); `alg` in the allow-list.
+  - `x5c` present, leaf first, no self-signed certificate, signature by the leaf; chain to the supplied anchor (`x5c.anchor:noAnchorSupplied`), and no x5c certificate equal to the anchor, self-signed or not (`x5c.anchor:anchorInX5c`).
+  - The signing leaf is an end entity (`x5c.leafProfile:isCa`, `:keyCertSign`, `:noDigitalSignature`; RFC 5280 4.2.1.9 and 4.2.1.3), read by the JDK; Multipaz `validateVc` gives a second opinion, skipped with its reason when Multipaz 0.102.0 cannot read an empty basicConstraints SEQUENCE.
+  - SAN versus `iss`, never the subject CN: a leaf with no URI or dNSName SAN covers no `iss` (`x5c.san:noSan`); with a URI SAN present `iss` must equal one exactly; a dNSName SAN matches the host of an https `iss` only when no URI SAN is present (`x5c.san:issMismatch`).
+  - Disclosures processed by Multipaz `SdJwt.verify` (the oracle for the processed payload), plus the RFC 9901 7.1 rules walked recursively through `_sd`, `...` and disclosed values, one code each: `sdNotArray`, `nonString`, `duplicateDigest`, `duplicateDisclosure`, `orphan`, `arrayDisclosureInSd`, `objectDisclosureInArray`, `illegalName` (`_sd`, `...`), `claimExists`, `notDisclosable` (SD-JWT VC's clear claims); `_sd_alg` a known hash name (`sdAlgNotString`, `unknownSdAlg`; nothing falls back to sha-256).
+  - `vct` present; `cnf.jwk` present (`cnf:notJwk`); `iat`, `nbf` and `exp` held at the verification time (`expired`, `nbfFuture`, `iatFuture`, ordering codes).
   - `status.status_list {idx:uint, uri:https}`.
-  - A KB-JWT round trip: the test signs a KB-JWT with the sample's holder key and Multipaz `SdJwtKb.verify` accepts it.
+  - The holder's presentation: the producer writes `<sample>.kb.sdjwt` (the credential with every disclosure plus a KB-JWT signed in memory with the holder key it generated) and `<sample>.kb.json` (`nonce`, `aud`); the holder private key is never written (I3). The verifier checks `typ kb+jwt`, `alg`, an `iat` window (default 5 minutes before the sample's `.clock`), `aud` (a string, or an array that contains it), `nonce` and `sd_hash`, and the signature under `cnf.jwk`, and Multipaz `SdJwtKb.verify` must accept it against `cnf.jwk`. Without `cnf.jwk` the check reports `sdjwt.kb:noCnfJwk`, never a pass; without a presentation it reports `sdjwt.kb:noPresentation`.
+  - Each sample is verified at its own `.clock`, the instant its producer received it.
   - National-ID typing is not part of N-02a: N-09 adds the JSON Schema, `vct#integrity` and the Claim 169 round trip to this verifier.
-- **Declared gaps today:** keymanager samples `x5c.anchor:noAnchorSupplied`, `x5c.san:issMismatch` (CN=www.example.com), `cnf:notJwk`. The x509-file sample `cnf:notJwk` until N-03.
-- **Negative tests:** mutated samples (a flipped signature byte, a dropped `_sd` digest, an extra disclosure, `typ vc+sd-jwt` on `/oid4vci`, a self-signed leaf, the anchor inside `x5c`) each fail on its code.
+- **Declared gaps today:**
+  - Keymanager samples: `x5c.anchor:noAnchorSupplied`, `x5c.leafProfile:isCa` and `x5c.leafProfile:keyCertSign` (the signing certificate is CA:TRUE pathlen 1 with keyCertSign), `x5c.san:noSan` (the leaf names the deployment only in its CN), `cnf:notJwk` and `sdjwt.kb:noCnfJwk` (F3).
+  - The x509-file sample: `x5c.san:noSan` until N-03/N-04 issue a SAN-bearing signer, `cnf:notJwk` and `sdjwt.kb:noCnfJwk` until N-03.
+  - The plan first named the keymanager SAN gap `x5c.san:issMismatch` (CN=www.example.com); review round 1 corrected it to `x5c.san:noSan`, because a CN is never compared with `iss` (decision log, 2026-12-07).
+- **Negative tests:** mutated samples (a flipped signature byte, a dropped `_sd` digest, an extra disclosure, `typ vc+sd-jwt` on `/oid4vci`, a self-signed leaf, the anchor inside `x5c`) each fail on its code; fixtures the verifier's tests sign themselves fail on every other code, including a presentation signed by another key.
 - **Acceptance:** CI runs the gate as a merge gate; a declared code that is no longer reported fails ("remove it"); G50 is marked fixed in doc 20 once N-02b also lands.
 
 **N-02b Python SD-JWT verifier in CI** (about 450 lines)

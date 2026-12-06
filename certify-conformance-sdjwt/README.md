@@ -4,7 +4,8 @@ The cross-module SD-JWT VC conformance run of **N-02a**
 ([`docs/design/21-national-id-and-trust-samples.md`](../../docs/design/21-national-id-and-trust-samples.md), gap **G50**).
 It knows nothing about how a credential is written: it reads the `dc+sd-jwt` and `vc+sd-jwt` samples the service's tests
 record and verifies each one with [`certify-testkit-sdjwt`](../certify-testkit-sdjwt/README.md) — Multipaz for the compact
-serialization, the disclosure digests, the issuer JWS and the key-binding JWT, JDK PKIX for the chain to the anchor.
+serialization, the disclosure processing, the issuer JWS and the holder's presentation, JDK PKIX for the chain to the
+anchor and the leaf's profile.
 
 **Test-only.** Never published (`maven.deploy.skip`, `skipPublishing`), and it must never appear on the runtime
 classpath of `certify-service`.
@@ -19,18 +20,22 @@ classpath of `certify-service`.
 | `certify-service/D13GoldenReplayTest-d13` | the draft-13 surface: `typ vc+sd-jwt`, 0.14.0 wire compatibility (decision log 2026-09-19) |
 | `certify-service/PkiSdJwtIssuanceTest-x509file` | the `x509-file` dev CA: an anchor-free `x5c` to a configured CA the sample hands over as `.anchor.pem` |
 
-Each sample is `<name>.sdjwt` (the compact serialization exactly as received) plus `<name>.holder.jwk` (the holder key the
-issuance proof carried), `<name>.typ` (the `typ` that surface declares), `<name>.gaps` and, when the deployment has a
-trust anchor, `<name>.anchor.pem`.
+Each sample is `<name>.sdjwt` (the compact serialization exactly as received) plus `<name>.holder.jwk` (the holder
+**public** key the issuance proof carried), `<name>.kb.sdjwt` (the holder's presentation: the credential with every
+disclosure and a `kb+jwt` the producing test signed in memory with the holder key it generated, whose private half is
+never written) with `<name>.kb.json` (the `nonce` and `aud` it answers), `<name>.clock` (the instant the producer
+received the credential: the sample is verified at that time), `<name>.typ` (the `typ` that surface declares),
+`<name>.gaps` and, when the deployment has a trust anchor, `<name>.anchor.pem`. A `.kb.sdjwt` ends in `.sdjwt` but is
+never read as a sample of its own.
 
 Declared gaps, per the N-02a specification:
 
 | Sample | Declared gaps | Why |
 | --- | --- | --- |
-| the four keymanager samples | `x5c.anchor:noAnchorSupplied`, `x5c.san:issMismatch`, `cnf:notJwk` | the `x5c` is the master-signed leaf alone and no trust anchor exists to hand over (G13); its subject names the deployment's common name instead of a SAN; the formatter binds the holder as `cnf.kid` (F17) |
-| `PkiSdJwtIssuanceTest-x509file` | `cnf:notJwk` | the chain to the dev CA passes with the sample's anchor; the holder binding is the same `cnf.kid` |
+| the five keymanager samples (`IssuanceGoldenTest-*`, `IssuanceGoldenCoreTest-*`, `D13GoldenReplayTest-d13`) | `x5c.anchor:noAnchorSupplied`, `x5c.leafProfile:isCa`, `x5c.leafProfile:keyCertSign`, `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk` | the `x5c` is the master-signed leaf alone and no trust anchor exists to hand over (G13); that leaf is itself a CA (CA:TRUE pathlen 1, keyCertSign); it names the deployment only in its subject CN, which never covers `iss`; the formatter binds the holder as `cnf.kid` (F3), so the presentation cannot be verified the standard way |
+| `PkiSdJwtIssuanceTest-x509file` | `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk` | the chain to the dev CA passes with the sample's anchor and the leaf is an end entity; the dev signer carries no SAN until N-03/N-04 issue a SAN-bearing one; the holder binding is the same `cnf.kid` |
 
-N-03 closes all three and deletes the lines.
+N-03 and N-04 close them and delete the lines; a closed gap that stays declared fails the gate.
 
 ## Run it after the tests that write the samples
 
@@ -51,14 +56,17 @@ fails.
 
 - every current sample, verified as received, reports exactly the problem codes its `.gaps` sidecar declares: a reported
   `<check>:<code>` the sidecar does not list fails, a listed one no longer reported fails with "gap no longer present,
-  remove ... from <sample>.gaps", and a skipped check fails. Every check runs on every sample, and the report must carry
-  all fourteen in order;
+  remove ... from <sample>.gaps", and a skipped check fails. Every check runs on every sample, at the sample's `.clock`
+  and with its presentation, and the report must carry all sixteen in order;
 - with `CI` set: exactly the samples in `EXPECTED_SAMPLES`, all written after the build started;
 - `SdJwtMutationsTest` writes seven mutations of recorded samples to `target/sdjwt-mutations/`, each with the `.expect`
   file that names the problem it must fail on, and proves each one fails there. Because the issuer's private keys are not
   available here, a mutation that changes the header or the payload also breaks the signature; the expected code is still
-  asserted, and a mutation exists only to prove a check can fail. The Python verifier of N-02b reads the same directory,
-  with the base sample's `.holder.jwk`, `.typ` and `.gaps` copied beside each mutation.
+  asserted, and a mutation exists only to prove a check can fail. A mutation carries no presentation (the holder signed
+  the bytes it presented, which a mutation changes), so `sdjwt.kb:noPresentation` is reported beside the expected code.
+  The Python verifier of N-02b reads the same directory, with the base sample's `.holder.jwk`, `.clock`, `.typ`, `.gaps`
+  and `.anchor.pem` copied beside each mutation; every file of a mutation is deleted before it is written again, so a
+  rerun writes the same set and the same bytes.
 
 | Mutation | Fails on |
 | --- | --- |
