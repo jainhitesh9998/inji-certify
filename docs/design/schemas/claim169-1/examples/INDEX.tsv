@@ -24,6 +24,7 @@ negative-R20-phone-without-plus-sign-mosip-sandbox-form	both	phone without plus 
 negative-R21-phone-with-hyphens-not-e-123-international-notation	both	phone with hyphens (not E.123 international notation)
 negative-R22-secondaryfullname-without-secondarylanguage	both	secondaryFullName without secondaryLanguage
 negative-R23-photo-present-keys-16-and-17-dropped-from-the-profile	both	photo present (keys 16 and 17 dropped from the profile)
+negative-R23b-photoformat-without-photo-key-17-dropped-from-the-profile	both	photoFormat without photo (key 17 dropped from the profile)
 negative-R25-face-is-a-single-map-not-an-array-as-the-claim-169-example-c	both	face is a single map, not an array (as the Claim 169 example CWT)
 negative-R26-face-is-an-empty-array	both	face is an empty array
 negative-R27-face-format-1-template	both	face format 1 (Template)
