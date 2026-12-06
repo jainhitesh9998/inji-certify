@@ -235,6 +235,21 @@ class SdJwtVerifierRulesTest {
     }
 
     /**
+     * Review round 3, nit: {@code "iss": null} is a present member, not an absent one. A JSON null is no StringOrURI
+     * (RFC 7519 4.1.1), so it is {@code issMismatch}, never the OPTIONAL pass an absent {@code iss} gets.
+     */
+    @Test
+    void aNullIssIsPresentAndNotAStringOrUri() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String nullIss = SdJwtFixture.signRaw(base(fixture).put("iss", JSONObject.NULL).toString(), fixture.issuerKey,
+                fixture.leaf) + "~" + fixture.disclosure + "~";
+        VerificationReport report = verify(fixture, nullIss, Optional.of(fixture.ca), Options.strict());
+        assertEquals(List.of("x5c.san:issMismatch"), failures(report), report.toString());
+        assertProblem(report, IndependentSdJwtVerifier.CHECK_SAN, "issMismatch", "iss is null",
+                "the null is named, not read as an absent iss");
+    }
+
+    /**
      * Review round 2, m1: SD-JWT VC -28 2.2.2.3 makes iss OPTIONAL and, with x5c, the issuer is the leaf's subject (2.5):
      * an absent iss passes, Multipaz's "missing 'iss'" finding included, unless the verifier's policy demands one.
      */
@@ -254,24 +269,36 @@ class SdJwtVerifierRulesTest {
                 "a present iss under the leaf's URI SAN passes the stricter policy too");
     }
 
-    /** Review round 1, m1: with a URI SAN present, iss must equal one exactly; a dNSName host match only counts without one. */
+    /**
+     * Review round 3, MA-2: the owner's decision D-N15 (and -08 3.5, doc 21 R3): a present {@code iss} is bound by a URI
+     * SAN exactly equal to it <i>or</i>, for an https {@code iss}, by a dNSName SAN equal to its host. Either form
+     * suffices, whatever the other SANs say; a leaf whose SANs match neither way is {@code issMismatch}.
+     */
     @Test
-    void aUriSanMustEqualIssExactlyEvenWhenTheHostMatches() throws Exception {
+    void issIsBoundByAUriSanOrByTheDnsNameOfAnHttpsIss() throws Exception {
         SdJwtFixture fixture = new SdJwtFixture();
         String oid4vci = "https://issuer.example.org/oid4vci";
         X509Certificate both = SdJwtFixture.certificate(fixture.issuerKey, "CN=Fixture Issuer", fixture.caKey, false,
                 "issuer.example.org", oid4vci);
-        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, both, "https://issuer.example.org/other"));
-        assertEquals(List.of(), sanCodes(fixture, both, oid4vci));
+        assertEquals(List.of(), sanCodes(fixture, both, oid4vci), "the URI SAN equals iss");
+        assertEquals(List.of(), sanCodes(fixture, both, "https://issuer.example.org/other"),
+                "the URI SAN differs from iss, and the dNSName equals the host of the https iss: D-N15 accepts either");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, both, "https://elsewhere.example.org/oid4vci"),
+                "neither the URI SAN nor the dNSName matches");
         X509Certificate dnsOnly = SdJwtFixture.certificate(fixture.issuerKey, "CN=Fixture Issuer", fixture.caKey, false,
                 "issuer.example.org", null);
         assertEquals(List.of(), sanCodes(fixture, dnsOnly, "https://issuer.example.org/other"),
-                "without a URI SAN, the dNSName SAN covers every iss on its host");
+                "the dNSName SAN covers every https iss on its host");
         assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, dnsOnly, "https://elsewhere.example.org/other"));
-        // review round 2, m3: a dNSName binds only an https iss
+        // review round 2, m3: a dNSName binds only an https iss, with a URI SAN beside it or not
         assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, dnsOnly, "http://issuer.example.org/other"),
                 "an http iss on the dNSName host is not covered");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, both, "http://issuer.example.org/oid4vci"));
         assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, dnsOnly, "dns:issuer.example.org"));
+        X509Certificate uriOnly = SdJwtFixture.certificate(fixture.issuerKey, "CN=Fixture Issuer", fixture.caKey, false,
+                null, oid4vci);
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, uriOnly, "https://issuer.example.org/oid4vci/"),
+                "a URI SAN matches iss exactly, not by prefix");
     }
 
     /** Review round 2, nit: a SAN extension the JDK cannot parse is reported as unreadable, not as a mismatch or no SAN. */
@@ -432,6 +459,47 @@ class SdJwtVerifierRulesTest {
         }
     }
 
+    /**
+     * Review round 3, m-b: -28 2.2.2.3 keeps the clear claims "including any of their subclaims" out of Disclosures, so a
+     * disclosure anywhere under one is {@code notDisclosable}: {@code status.status_list}, {@code cnf.jwk}, an
+     * {@code aka_vcts} element. A subclaim of a claim that may be disclosed (an address's city) stays allowed.
+     */
+    @Test
+    void aClaimKeptInTheClearKeepsItsSubclaimsInTheClear() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String statusList = SdJwtFixture.disclosure("status_list", new JSONObject().put("idx", 1)
+                .put("uri", "https://issuer.example.org/status/1"));
+        VerificationReport status = verify(fixture, fixture.issue(fixture.claims().put("status", new JSONObject()
+                .put("_sd", new JSONArray().put(SdJwtFixture.digest(statusList)))), statusList), Optional.of(fixture.ca),
+                Options.strict());
+        assertProblem(status, CHECK_DISCLOSURES, "notDisclosable", "the disclosure of status_list is inside status,",
+                "status.status_list disclosed");
+        assertEquals(List.of("sdjwt.disclosures:notDisclosable"), failures(status).stream()
+                .filter(code -> code.startsWith(CHECK_DISCLOSURES)).toList(), status.toString());
+
+        String jwk = SdJwtFixture.disclosure("jwk", new JSONObject(fixture.holder.toPublicJWK().toJSONString()));
+        JSONObject cnfPayload = fixture.claims().put("cnf", new JSONObject()
+                .put("_sd", new JSONArray().put(SdJwtFixture.digest(jwk))));
+        VerificationReport cnf = verify(fixture, fixture.issue(cnfPayload, jwk), Optional.of(fixture.ca), Options.strict());
+        assertProblem(cnf, CHECK_DISCLOSURES, "notDisclosable", "the disclosure of jwk is inside cnf,", "cnf.jwk disclosed");
+        assertEquals(List.of("cnf:holderKeyUnresolvable", "sdjwt.disclosures:notDisclosable", "sdjwt.kb:noCnfJwk",
+                "sdjwt.kb:signatureUnchecked"), failures(cnf),
+                "a disclosed cnf.jwk is no bound key: the clear cnf names none" + System.lineSeparator() + cnf);
+
+        String older = SdJwtFixture.arrayDisclosure("older", "https://issuer.example.org/vct/older");
+        VerificationReport aka = verify(fixture, fixture.issue(fixture.claims().put("aka_vcts", new JSONArray()
+                .put(new JSONObject().put("...", SdJwtFixture.digest(older)))), older), Optional.of(fixture.ca),
+                Options.strict());
+        assertEquals(List.of("sdjwt.disclosures:notDisclosable"), failures(aka), aka.toString());
+        assertProblem(aka, CHECK_DISCLOSURES, "notDisclosable", "the disclosure of an array element is inside aka_vcts,",
+                "an aka_vcts element disclosed");
+
+        String city = SdJwtFixture.disclosure("city", "Bengaluru");
+        assertEquals(List.of(), failures(fixture, fixture.issue(fixture.claims().put("address", new JSONObject()
+                .put("_sd", new JSONArray().put(SdJwtFixture.digest(city)))), city), Options.strict()),
+                "a subclaim of a claim that may be disclosed may be disclosed too");
+    }
+
     /** Review round 1, m5: an unusable _sd_alg is reported, and nothing is ever computed under a sha-256 stand-in. */
     @Test
     void anUnusableSdAlgNeverFallsBackToSha256() throws Exception {
@@ -468,12 +536,16 @@ class SdJwtVerifierRulesTest {
                 "with no cnf there is no holder key, so the presentation's signature is unchecked");
         String holderDid = "did:jwk:" + SdJwtFixture.base64Url(
                 fixture.holder.toPublicJWK().toJSONString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        assertEquals(List.of("cnf:notJwk", "sdjwt.kb:noCnfJwk"), failures(fixture, fixture.credential(null,
-                body -> body.put("cnf", new JSONObject().put("kid", holderDid))), Options.strict()),
-                "the did:jwk names the holder, so the only defects are that cnf carries no JWK and the binding cannot be "
-                        + "verified the standard way");
+        VerificationReport kidOnly = verify(fixture, fixture.credential(null,
+                body -> body.put("cnf", new JSONObject().put("kid", holderDid))), Optional.of(fixture.ca), Options.strict());
+        assertEquals(List.of("cnf:kidOnly", "sdjwt.kb:noCnfJwk"), failures(kidOnly),
+                "the did:jwk names the holder, so the only defects are that cnf binds through a kid alone and the "
+                        + "binding cannot be verified the standard way");
+        assertProblem(kidOnly, IndependentSdJwtVerifier.CHECK_CNF, "kidOnly", "binds the holder only through the kid",
+                "the verifier's own reading reports it, not only Multipaz's finding: the x509-file sample, whose "
+                        + "validateVc is skipped, depends on it");
         String privateDid = "did:jwk:" + SdJwtFixture.base64Url(fixture.holder.toJSONString().getBytes(StandardCharsets.UTF_8));
-        assertEquals(List.of("cnf:notJwk", "cnf:privateKey", "sdjwt.kb:noCnfJwk"), failures(fixture, fixture.credential(
+        assertEquals(List.of("cnf:kidOnly", "cnf:privateKey", "sdjwt.kb:noCnfJwk"), failures(fixture, fixture.credential(
                 null, body -> body.put("cnf", new JSONObject().put("kid", privateDid))), Options.strict()),
                 "review round 2: a did:jwk that encodes the private key is refused like a private cnf.jwk");
         SdJwtFixture other = new SdJwtFixture();
@@ -555,7 +627,7 @@ class SdJwtVerifierRulesTest {
      * Review round 2, M-A: a cnf.kid that is no did:jwk names no key the verifier can resolve, so nobody checks the
      * presentation's signature. That is {@code cnf:holderKeyUnresolvable} and {@code sdjwt.kb:signatureUnchecked}, and the
      * second can never be declared: the keymanager samples' gap set (SdJwtSampleWriter.KEYMANAGER_GAPS, whose binding
-     * lines are {@code cnf:notJwk} and {@code sdjwt.kb:noCnfJwk}) does not cover a presentation another holder signed.
+     * lines are {@code cnf:kidOnly} and {@code sdjwt.kb:noCnfJwk}) does not cover a presentation another holder signed.
      */
     @Test
     void aKidThatIsNoDidJwkLeavesThePresentationUncheckedAndThatIsNeverAccepted() throws Exception {
@@ -565,20 +637,15 @@ class SdJwtVerifierRulesTest {
                 null, null);
         VerificationReport report = verifier.verify(credential, fixture.holder, Optional.of(fixture.ca),
                 Optional.of(foreign), at, Options.strict());
-        List<String> expected = List.of("cnf:holderKeyUnresolvable", "cnf:notJwk", "sdjwt.kb:noCnfJwk",
+        List<String> expected = List.of("cnf:holderKeyUnresolvable", "cnf:kidOnly", "sdjwt.kb:noCnfJwk",
                 "sdjwt.kb:signatureUnchecked");
         assertEquals(expected, failures(report), report.toString());
         assertProblem(report, CHECK_KB, "signatureUnchecked", "nobody checked the KB-JWT's signature", "the reason");
-        AcceptedGaps keymanager = IndependentSdJwtVerifier.parseGaps("x5c.anchor:noAnchorSupplied # G13\n"
-                + "x5c.leafProfile:isCa # keymanager CA:TRUE\n"
-                + "x5c.leafProfile:keyCertSign # keymanager keyCertSign\n"
-                + "x5c.san:noSan # no SAN\n"
-                + "cnf:notJwk # F3\n"
-                + "sdjwt.kb:noCnfJwk # F3\n", "keymanager.gaps");
+        AcceptedGaps keymanager = keymanagerGaps();
         AssertionError underKeymanager = assertThrows(AssertionError.class, () -> keymanager.assertMatches(report, "kid"));
         assertTrue(underKeymanager.getMessage().contains("not an accepted gap of kid: sdjwt.kb:signatureUnchecked"),
                 underKeymanager.getMessage());
-        AcceptedGaps everythingElse = IndependentSdJwtVerifier.parseGaps("cnf:notJwk # F3\n"
+        AcceptedGaps everythingElse = IndependentSdJwtVerifier.parseGaps("cnf:kidOnly # F3\n"
                 + "cnf:holderKeyUnresolvable # a bare kid\n"
                 + "sdjwt.kb:noCnfJwk # F3\n", "everything-else.gaps");
         AssertionError alone = assertThrows(AssertionError.class, () -> everythingElse.assertMatches(report, "kid"));
@@ -589,14 +656,77 @@ class SdJwtVerifierRulesTest {
         // the holder's own signature changes nothing: unchecked is unchecked
         assertEquals(expected, failures(verifier.verify(credential, fixture.holder, Optional.of(fixture.ca),
                 Optional.of(fixture.present(credential, at)), at, Options.strict())));
-        // cnf with neither jwk nor kid, and a did:jwk that does not decode, resolve no key either
-        for (JSONObject cnf : List.of(new JSONObject().put("x5t#S256", "AAAA"),
-                new JSONObject().put("kid", "did:jwk:bm90LWEtandr"))) {
-            String other = fixture.credential(null, body -> body.put("cnf", cnf));
-            assertEquals(expected, failures(verifier.verify(other, fixture.holder, Optional.of(fixture.ca),
-                    Optional.of(SdJwtFixture.present(other, new SdJwtFixture().holder, at, null, null)), at,
-                    Options.strict())), cnf.toString());
+        // a did:jwk that does not decode resolves no key either; a cnf with neither jwk nor kid is not kid-only
+        String undecodable = fixture.credential(null, body -> body.put("cnf",
+                new JSONObject().put("kid", "did:jwk:bm90LWEtandr")));
+        assertEquals(expected, failures(verifier.verify(undecodable, fixture.holder, Optional.of(fixture.ca),
+                Optional.of(SdJwtFixture.present(undecodable, new SdJwtFixture().holder, at, null, null)), at,
+                Options.strict())));
+        String neither = fixture.credential(null, body -> body.put("cnf", new JSONObject().put("x5t#S256", "AAAA")));
+        assertEquals(List.of("cnf:holderKeyUnresolvable", "sdjwt.kb:noCnfJwk", "sdjwt.kb:signatureUnchecked"),
+                failures(verifier.verify(neither, fixture.holder, Optional.of(fixture.ca), Optional.of(
+                        SdJwtFixture.present(neither, new SdJwtFixture().holder, at, null, null)), at, Options.strict())));
+    }
+
+    /**
+     * Review round 3, MA-1: a {@code cnf.jwk} that is present but no JWK binds no key, and the kid beside it is never
+     * consulted. The repro: {@code cnf} carries {@code {"kty":"EC"}} next to another holder's {@code did:jwk}, and that
+     * other holder signs the presentation. Falling back to the kid verified it under the unvetted key and reported only
+     * {@code cnf:notJwk} and {@code sdjwt.kb:noCnfJwk}, which the keymanager gap lines accepted. Now the KB-JWT is
+     * unchecked, and both {@code cnf:jwkMalformed} and {@code sdjwt.kb:signatureUnchecked} are never declarable.
+     */
+    @Test
+    void aMalformedCnfJwkNeverFallsBackToTheKid() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        String otherDid = "did:jwk:" + SdJwtFixture.base64Url(
+                other.holder.toPublicJWK().toJSONString().getBytes(StandardCharsets.UTF_8));
+        String credential = fixture.credential(null, body -> body.put("cnf", new JSONObject()
+                .put("jwk", new JSONObject().put("kty", "EC")).put("kid", otherDid)));
+        VerificationReport report = verifier.verify(credential, fixture.holder, Optional.of(fixture.ca),
+                Optional.of(SdJwtFixture.present(credential, other.holder, at, null, null)), at, Options.strict());
+        List<String> expected = List.of("cnf:jwkMalformed", "sdjwt.kb:noCnfJwk", "sdjwt.kb:signatureUnchecked");
+        assertEquals(expected, failures(report), report.toString());
+        assertProblem(report, IndependentSdJwtVerifier.CHECK_CNF, "jwkMalformed", "is not consulted",
+                "the kid beside the broken jwk is named and ignored");
+        assertProblem(report, IndependentSdJwtVerifier.CHECK_CNF, "jwkMalformed", "Multipaz validateVc: ",
+                "Multipaz's 'Failed to parse public key from cnf.jwk' agrees under the same code");
+        AssertionError underKeymanager = assertThrows(AssertionError.class, () -> keymanagerGaps()
+                .assertMatches(report, "malformed-jwk"));
+        assertTrue(underKeymanager.getMessage().contains("not an accepted gap of malformed-jwk: cnf:jwkMalformed")
+                && underKeymanager.getMessage().contains("not an accepted gap of malformed-jwk: sdjwt.kb:signatureUnchecked"),
+                underKeymanager.getMessage());
+        IllegalArgumentException declared = assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier
+                .parseGaps("cnf:jwkMalformed # a broken jwk\n", "s.gaps"));
+        assertTrue(declared.getMessage().contains("can never be a .gaps line"), declared.getMessage());
+        // the holder's own signature changes nothing: no key is bound, so nothing was checked
+        assertEquals(expected, failures(verifier.verify(credential, fixture.holder, Optional.of(fixture.ca),
+                Optional.of(fixture.present(credential, at)), at, Options.strict())));
+        // every unreadable jwk value, with the other holder's kid beside it, binds no key
+        for (Object jwk : List.of(JSONObject.NULL, new JSONObject(), new JSONObject().put("kty", "EC").put("crv", "P-256"),
+                new JSONArray())) {
+            String broken = fixture.credential(null, body -> body.put("cnf", new JSONObject().put("jwk", jwk)
+                    .put("kid", otherDid)));
+            List<String> reported = failures(verifier.verify(broken, fixture.holder, Optional.of(fixture.ca),
+                    Optional.of(SdJwtFixture.present(broken, other.holder, at, null, null)), at, Options.strict()));
+            assertTrue(reported.containsAll(expected) && !reported.contains("cnf:kidOnly"), jwk + ": " + reported);
         }
+        // without any jwk member the did:jwk is the bound key: the other holder's presentation verifies under it, and
+        // cnf says it is not the holder key the issuance proof carried
+        String kidOnly = fixture.credential(null, body -> body.put("cnf", new JSONObject().put("kid", otherDid)));
+        assertEquals(List.of("cnf:kidOnly", "cnf:notTheHolderKey", "sdjwt.kb:noCnfJwk"), failures(verifier.verify(kidOnly,
+                fixture.holder, Optional.of(fixture.ca), Optional.of(SdJwtFixture.present(kidOnly, other.holder, at, null,
+                        null)), at, Options.strict())));
+    }
+
+    /** The binding lines and the issuer-certificate lines the keymanager samples declare (SdJwtSampleWriter.KEYMANAGER_GAPS). */
+    static AcceptedGaps keymanagerGaps() {
+        return IndependentSdJwtVerifier.parseGaps("x5c.anchor:noAnchorSupplied # G13\n"
+                + "x5c.leafProfile:isCa # keymanager CA:TRUE\n"
+                + "x5c.leafProfile:keyCertSign # keymanager keyCertSign\n"
+                + "x5c.san:noSan # no SAN\n"
+                + "cnf:kidOnly # F3\n"
+                + "sdjwt.kb:noCnfJwk # F3\n", "keymanager.gaps");
     }
 
     /**

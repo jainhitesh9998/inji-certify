@@ -34,12 +34,16 @@ Declared gaps, per the N-02a specification:
 
 | Sample | Declared gaps | Why |
 | --- | --- | --- |
-| the five keymanager samples (`IssuanceGoldenTest-*`, `IssuanceGoldenCoreTest-*`, `D13GoldenReplayTest-d13`) | `x5c.anchor:noAnchorSupplied`, `x5c.leafProfile:isCa`, `x5c.leafProfile:keyCertSign`, `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk` | the `x5c` is the master-signed leaf alone and no trust anchor exists to hand over (G13); that leaf is itself a CA (CA:TRUE pathlen 1, keyCertSign); it names the deployment only in its subject CN, which never covers `iss`; the formatter binds the holder as `cnf.kid` (F3), so the presentation cannot be verified the standard way |
-| `PkiSdJwtIssuanceTest-x509file` | `x5c.san:noSan`, `cnf:notJwk`, `sdjwt.kb:noCnfJwk`, `sdjwt.multipaz:validateSkipped` | the chain to the dev CA passes with the sample's anchor and the leaf is an end entity; the dev signer carries no SAN until N-03/N-04 issue a SAN-bearing one; the holder binding is the same `cnf.kid`; the leaf encodes cA FALSE as an empty basicConstraints SEQUENCE, which Multipaz 0.102.0 cannot read, so `validateVc`'s second opinion does not run |
+| the five keymanager samples (`IssuanceGoldenTest-*`, `IssuanceGoldenCoreTest-*`, `D13GoldenReplayTest-d13`) | `x5c.anchor:noAnchorSupplied`, `x5c.leafProfile:isCa`, `x5c.leafProfile:keyCertSign`, `x5c.san:noSan`, `cnf:kidOnly`, `sdjwt.kb:noCnfJwk` | the `x5c` is the master-signed leaf alone and no trust anchor exists to hand over (G13); that leaf is itself a CA (CA:TRUE pathlen 1, keyCertSign); it names the deployment only in its subject CN, which never covers `iss`; the formatter binds the holder as `cnf.kid` (F3), so the presentation cannot be verified the standard way |
+| `PkiSdJwtIssuanceTest-x509file` | `x5c.san:noSan`, `cnf:kidOnly`, `sdjwt.kb:noCnfJwk`, `sdjwt.multipaz:validateSkipped` | the chain to the dev CA passes with the sample's anchor and the leaf is an end entity; the dev signer carries no SAN until N-03/N-04 issue a SAN-bearing one; the holder binding is the same `cnf.kid`; the leaf encodes cA FALSE as an empty basicConstraints SEQUENCE, which Multipaz 0.102.0 cannot read, so `validateVc`'s second opinion does not run |
 
 N-03 and N-04 close them and delete the lines; a closed gap that stays declared fails the gate. Every sample's
-`cnf.kid` is a `did:jwk`, so the presentation's signature is checked under the key it encodes; a `cnf` from which no
-holder key can be resolved reports `sdjwt.kb:signatureUnchecked`, which no sidecar may declare.
+`cnf.kid` is a `did:jwk` and its `cnf` has no `jwk` member, so the presentation's signature is checked under the key the
+kid encodes; a `cnf` from which no holder key can be resolved reports `sdjwt.kb:signatureUnchecked`, and a `cnf.jwk` that
+is no JWK reports `cnf:jwkMalformed` (its kid is never consulted). Neither, nor `sdjwt.kb:noPresentation`,
+`sdjwt.kb:notPresentation` or `cnf:privateKey`, may be declared by any sidecar (`IndependentSdJwtVerifier.NEVER_DECLARABLE`).
+The mutations are held to their `.expect` code only: each carries no presentation, so it also reports the never-declarable
+`sdjwt.kb:noPresentation`, which its copied `.gaps` could never accept.
 
 ## Run it after the tests that write the samples
 

@@ -10,6 +10,8 @@ import io.mosip.certify.testkit.mdoc.IndependentMdocVerifier;
 import io.mosip.certify.testkit.mdoc.IndependentStatusListVerifier;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,7 +48,7 @@ class ProblemCodeRegistryTest {
     void theSpecsChecksAndGapCodesAreAllThere() {
         assertCode("x5c.anchor", "noAnchorSupplied");
         assertCode("x5c.san", "issMismatch");
-        assertCode("cnf", "notJwk");
+        assertCode("cnf", "kidOnly");
         assertCode("x5c.noSelfSigned", "selfSigned:0");
         assertCode("sdjwt.header.alg", "notAllowed");
         assertCode("sdjwt.header.typ", "wrong");
@@ -59,7 +61,6 @@ class ProblemCodeRegistryTest {
         assertCode("x5c.leafProfile", "noDigitalSignature");
         assertCode("x5c.anchor", "anchorInX5c");
         assertCode("sdjwt.kb", "noCnfJwk");
-        assertCode("sdjwt.kb", "noPresentation");
         assertCode("sdjwt.compact", "whitespace");
         // review round 2: the codes of M-A, m4 and the SAN nit
         assertCode("cnf", "holderKeyUnresolvable");
@@ -74,6 +75,8 @@ class ProblemCodeRegistryTest {
             assertCode("sdjwt.validity", code);
         }
         assertTrue(!IndependentSdJwtVerifier.isProblemCode("cnf", "notAJwk"), "an unregistered code never passes");
+        assertTrue(!IndependentSdJwtVerifier.isProblemCode("cnf", "notJwk"),
+                "review round 3 split notJwk into kidOnly (declarable) and jwkMalformed (never declarable)");
         assertTrue(!IndependentSdJwtVerifier.isProblemCode("x5c.noSelfSigned", "selfSigned:"),
                 "a parameterised code without its parameter is refused");
     }
@@ -98,9 +101,11 @@ class ProblemCodeRegistryTest {
 
     @Test
     void aSidecarIsReadWithThisGateRegistryAndRefusesAnythingElse() {
-        AcceptedGaps gaps = IndependentSdJwtVerifier.parseGaps("# a comment\ncnf:notJwk # the formatter writes cnf.kid; "
+        AcceptedGaps gaps = IndependentSdJwtVerifier.parseGaps("# a comment\ncnf:kidOnly # the formatter writes cnf.kid; "
                 + "N-03\n", "a-sdtwt-sample.gaps");
-        assertEquals(Set.of("cnf:notJwk"), gaps.gaps().keySet());
+        assertEquals(Set.of("cnf:kidOnly"), gaps.gaps().keySet());
+        assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier.parseGaps("cnf:notJwk # F3\n",
+                "s.gaps"), "the code review round 3 split is gone: a stale sidecar fails loudly");
         assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier.parseGaps("cnf # N-03\n", "s.gaps"),
                 "a bare check name is refused");
         assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier.parseGaps("cnf:notAJwk # N-03\n",
@@ -111,54 +116,94 @@ class ProblemCodeRegistryTest {
     }
 
     /**
-     * Review round 2, M-A: a presentation whose KB-JWT signature no key could check is reported as
-     * {@code sdjwt.kb:signatureUnchecked}, a registered code the verifier reports, and the gap registry refuses it as a
-     * {@code .gaps} line however it is offered: parsed, added, or carried over by {@code plus}.
+     * Review rounds 2 and 3: the problems that mean a rule was never verified, or that the sample must not exist, are
+     * registered codes the verifier reports, and the gap registry refuses each as a {@code .gaps} line however it is
+     * offered: parsed, added, or carried over by {@code plus}.
      */
     @Test
-    void signatureUncheckedIsReportedButCanNeverBeDeclared() {
-        assertEquals(Set.of("sdjwt.kb:signatureUnchecked"), IndependentSdJwtVerifier.NEVER_DECLARABLE);
-        assertTrue(IndependentSdJwtVerifier.isProblemCode("sdjwt.kb", "signatureUnchecked"),
-                "the verifier reports it, so it is in the registry");
-        IllegalArgumentException parsed = assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier
-                .parseGaps("cnf:notJwk # F3\nsdjwt.kb:signatureUnchecked # the formatter writes a bare kid\n", "s.gaps"));
-        assertTrue(parsed.getMessage().contains("s.gaps line 2") && parsed.getMessage().contains("can never be a .gaps line"),
-                parsed.getMessage());
-        IllegalArgumentException added = assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier
-                .noGaps().gap("sdjwt.kb", "signatureUnchecked", "a reason"));
-        assertTrue(added.getMessage().contains("can never be a .gaps line"), added.getMessage());
-        assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier.noGaps().gap("cnf", "notJwk", "F3")
-                .plus(IndependentSdJwtVerifier.noGaps().gap("sdjwt.kb", "noCnfJwk", "F3"))
-                .gap("sdjwt.kb", "signatureUnchecked", "a reason"), "a list built from others keeps the refusal");
-        // its neighbours stay declarable: only the code that means "nobody checked" is refused
-        assertEquals(Set.of("cnf:holderKeyUnresolvable", "sdjwt.kb:noCnfJwk"), IndependentSdJwtVerifier.parseGaps(
-                "cnf:holderKeyUnresolvable # N-03\nsdjwt.kb:noCnfJwk # F3\n", "s.gaps").gaps().keySet());
+    void theNeverDeclarableProblemsAreReportedButCanNeverBeDeclared() {
+        List<String> neverDeclarable = List.of("sdjwt.kb:signatureUnchecked", "sdjwt.kb:noPresentation",
+                "sdjwt.kb:notPresentation", "cnf:jwkMalformed", "cnf:privateKey");
+        for (String key : neverDeclarable) {
+            String check = key.substring(0, key.indexOf(':'));
+            String code = key.substring(key.indexOf(':') + 1);
+            assertTrue(IndependentSdJwtVerifier.isProblemCode(check, code), key + ": the verifier reports it, so it is "
+                    + "in the registry");
+            IllegalArgumentException parsed = assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier
+                    .parseGaps("cnf:kidOnly # F3\n" + key + " # a reason\n", "s.gaps"), key);
+            assertTrue(parsed.getMessage().contains("s.gaps line 2") && parsed.getMessage().contains("can never be a "
+                    + ".gaps line"), parsed.getMessage());
+            IllegalArgumentException added = assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier
+                    .noGaps().gap(check, code, "a reason"), key);
+            assertTrue(added.getMessage().contains("can never be a .gaps line"), added.getMessage());
+            assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier.noGaps().gap("cnf", "kidOnly", "F3")
+                    .plus(IndependentSdJwtVerifier.noGaps().gap("sdjwt.kb", "noCnfJwk", "F3"))
+                    .gap(check, code, "a reason"), key + ": a list built from others keeps the refusal");
+        }
+        assertEquals(Set.copyOf(neverDeclarable), IndependentSdJwtVerifier.NEVER_DECLARABLE, "and nothing else");
+        // their neighbours stay declarable: only the codes that mean "nobody checked" or "must not ship" are refused
+        assertEquals(Set.of("cnf:holderKeyUnresolvable", "cnf:kidOnly", "sdjwt.kb:noCnfJwk"), IndependentSdJwtVerifier
+                .parseGaps("cnf:holderKeyUnresolvable # N-03\ncnf:kidOnly # F3\nsdjwt.kb:noCnfJwk # F3\n", "s.gaps")
+                .gaps().keySet());
     }
 
     /** Review round 2, M-A: a never-declarable entry must be a code of the registry it protects, so a typo cannot protect nothing. */
     @Test
     void aNeverDeclarableEntryMustBeARegisteredCode() {
-        IllegalArgumentException typo = assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.none(
+        IllegalArgumentException typo = assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(
                 IndependentSdJwtVerifier.PROBLEM_CODES, Set.of("sdjwt.kb:signatureUnchekced")));
         assertTrue(typo.getMessage().contains("sdjwt.kb:signatureUnchekced"), typo.getMessage());
-        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.none(IndependentSdJwtVerifier.PROBLEM_CODES,
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(IndependentSdJwtVerifier.PROBLEM_CODES,
                 Set.of("signatureUnchecked")), "a bare code without its check is refused");
-        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.none(IndependentSdJwtVerifier.PROBLEM_CODES,
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(IndependentSdJwtVerifier.PROBLEM_CODES,
                 Set.of("mso.docType:mismatch")), "only a code of the extra registry can be marked");
+    }
+
+    /**
+     * Review round 3, m-d: the never-declarable set travels with the codes ({@link AcceptedGaps.Registry}), so no entry
+     * point reads a sidecar under this gate's codes without it. The verifier's registry owns its checks: a registry of
+     * the same codes with a smaller set, or one that redefines one of its checks, is refused, and the equal one is the
+     * verifier's own. No public {@code AcceptedGaps} method takes a bare code table any more.
+     */
+    @Test
+    void aRegistryCannotBeHandedOverWithoutItsNeverDeclarableSet() {
+        AcceptedGaps.Registry registry = IndependentSdJwtVerifier.GAP_REGISTRY;
+        assertEquals(IndependentSdJwtVerifier.PROBLEM_CODES, registry.codes());
+        assertEquals(IndependentSdJwtVerifier.NEVER_DECLARABLE, registry.neverDeclarable());
+        IllegalArgumentException empty = assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(
+                IndependentSdJwtVerifier.PROBLEM_CODES, Set.of()));
+        assertTrue(empty.getMessage().contains("cannot redefine another's checks or drop a never-declarable problem"),
+                empty.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(IndependentSdJwtVerifier.PROBLEM_CODES,
+                Set.of("sdjwt.kb:signatureUnchecked")), "a subset of the set is refused too");
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(Map.of("sdjwt.kb",
+                List.of("signatureUnchecked", "noCnfJwk")), Set.of()), "a hand-made table over one of the gate's checks");
+        assertTrue(registry == AcceptedGaps.Registry.of(IndependentSdJwtVerifier.PROBLEM_CODES,
+                IndependentSdJwtVerifier.NEVER_DECLARABLE), "the equal registry is the verifier's own");
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.parse("sdjwt.kb:signatureUnchecked # x\n",
+                "s.gaps", AcceptedGaps.Registry.of(IndependentSdJwtVerifier.PROBLEM_CODES,
+                        IndependentSdJwtVerifier.NEVER_DECLARABLE)));
+        List<String> bareTables = Arrays.stream(AcceptedGaps.class.getMethods())
+                .filter(method -> Modifier.isStatic(method.getModifiers()))
+                .filter(method -> Arrays.asList(method.getParameterTypes()).contains(Map.class))
+                .map(method -> method.getName() + Arrays.toString(method.getParameterTypes())).toList();
+        assertEquals(List.of(), bareTables, "an AcceptedGaps entry point that takes a bare code table would let a caller "
+                + "leave the never-declarable set behind");
     }
 
     /** Review round 1, m7: a second registry may add checks, never redefine one the mDoc gate owns. */
     @Test
     void anExtraRegistryThatOverlapsTheMdocChecksIsRefused() {
-        IllegalArgumentException overlap = assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.none(
+        IllegalArgumentException overlap = assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(
                 Map.of("mso.docType", List.of("anything"), "sdjwt.kb", List.of("noCnfJwk")), Set.of()));
         assertTrue(overlap.getMessage().contains("[mso.docType]"), overlap.getMessage());
-        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.none(Map.of("statusList.mso", List.of("x")),
-                Set.of()), "the status list's checks belong to the mDoc gate too");
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(Map.of("statusList.mso",
+                List.of("x")), Set.of()), "the status list's checks belong to the mDoc gate too");
         Map<String, List<String>> sdJwtWithDocType = new LinkedHashMap<>(IndependentSdJwtVerifier.PROBLEM_CODES);
         sdJwtWithDocType.put("mso.docType", List.of("mismatch", "lenient"));
-        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.parse("mso.docType:lenient # x\n", "s.gaps",
-                sdJwtWithDocType, Set.of()), "an overlapping registry could otherwise widen what an mDoc sidecar may declare");
+        assertThrows(IllegalArgumentException.class, () -> AcceptedGaps.Registry.of(sdJwtWithDocType,
+                IndependentSdJwtVerifier.NEVER_DECLARABLE),
+                "an overlapping registry could otherwise widen what an mDoc sidecar may declare");
     }
 
     /** Review round 1, m7: the public Gap constructor holds a gap to the mDoc registries, as it did before N-02a. */

@@ -289,7 +289,8 @@ jobs:
         # the issuer JWS under the x5c leaf key and processes the disclosures (SdJwt.verify), and verifies the producer's
         # KB-JWT signature under the holder key cnf binds (JsonWebSignature.verify; every product sample binds a did:jwk
         # cnf.kid, so SdJwtKb.verify, which needs cnf.jwk, runs on the testkit's fixtures only until N-03); a cnf that
-        # resolves no holder key is sdjwt.kb:signatureUnchecked, which no .gaps line may declare. The JDK PKIX validator
+        # resolves no holder key (a malformed cnf.jwk never falls back to the kid) is sdjwt.kb:signatureUnchecked, and
+        # no .gaps line may declare it, noPresentation, notPresentation, cnf:jwkMalformed or cnf:privateKey. The JDK PKIX validator
         # anchors the chain; each sample is verified at its own .clock.
         # This step makes it a named merge gate: the samples must be there with their sidecars, the negative mutations
         # must be there, and the conformance run must have reported no failure. `CI` is set here, so the conformance run

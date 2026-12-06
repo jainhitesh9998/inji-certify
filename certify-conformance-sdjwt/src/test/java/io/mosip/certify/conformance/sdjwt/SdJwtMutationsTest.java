@@ -48,7 +48,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  * {@code .gaps} and {@code .anchor.pem} sidecars so a reader that knows nothing about this code can verify it the same
  * way. Every earlier file of the mutation is deleted first, so a rerun writes the same set and the same bytes. A
  * mutation carries no presentation: the holder's KB-JWT signs the bytes it presented, which a mutation changes, so
- * {@code sdjwt.kb} reports {@code noPresentation} beside the expected code. Because the issuer's private keys are not
+ * {@code sdjwt.kb} reports {@code noPresentation} beside the expected code. A mutation is held to its {@code .expect}
+ * code only, never to its {@code .gaps}: {@code noPresentation} is never declarable
+ * ({@link IndependentSdJwtVerifier#NEVER_DECLARABLE}), so the copied sidecar could not accept it and must not be asked to. Because the issuer's private keys are not
  * available here, a mutation that changes the payload or header also breaks the signature; the expected code is still
  * asserted, and the mutation is only ever used to prove that its check fires.
  */
@@ -155,7 +157,7 @@ class SdJwtMutationsTest {
                 "eyJhbGciOiJFUzI1NiJ9.e30.c2ln~", new ECKeyGenerator(Curve.P_256).generate().toPublicJWK(),
                 Optional.empty(), Instant.parse("2026-12-07T00:00:00Z"), Options.TYP_DC_SD_JWT,
                 IndependentSdJwtVerifier.noGaps()
-                        .gap("cnf", "notJwk", "the formatter binds cnf.kid")
+                        .gap("cnf", "kidOnly", "the formatter binds cnf.kid")
                         .gap("sdjwt.kb", "noCnfJwk", "no cnf.jwk to verify the presentation against"),
                 Optional.empty());
         Mutation mutation = new Mutation("synthetic", "Synthetic-oid4vci", "sdjwt.signature:invalid", UnaryOperator.identity());
