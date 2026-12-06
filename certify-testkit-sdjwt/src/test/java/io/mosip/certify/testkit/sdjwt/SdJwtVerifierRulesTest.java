@@ -24,7 +24,9 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -323,6 +325,55 @@ class SdJwtVerifierRulesTest {
         }
     }
 
+    /**
+     * Review round 4, nits 2 and 4: a URI SAN is compared with {@code iss} as RFC 5280 7.4 says (scheme and host without
+     * case, RFC 3986 6.2.2.1; the path exactly), a dNSName with the host's labels without case; userinfo in an http(s)
+     * {@code iss} is refused whatever the SANs say (RFC 9110 4.2.4); the host's one trailing dot names the same fully
+     * qualified domain (RFC 3986 3.2.2), while a dNSName ending in a dot is outside RFC 5280 4.2.1.6's preferred name
+     * syntax and binds nothing.
+     */
+    @Test
+    void issAndTheLeafsNamesAreComparedAsRfc5280Says() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        X509Certificate upperDns = san(fixture, "Issuer.Example.ORG", null);
+        assertEquals(List.of(), sanCodes(fixture, upperDns, "https://ISSUER.example.org/x"),
+                "DNS labels compare without case, on both sides");
+        assertEquals(List.of(), sanCodes(fixture, upperDns, "HTTPS://issuer.example.org"), "and so does the scheme");
+        X509Certificate uri = san(fixture, null, "https://Issuer.Example.org/oid4vci");
+        assertEquals(List.of(), sanCodes(fixture, uri, "HTTPS://issuer.EXAMPLE.org/oid4vci"),
+                "RFC 5280 7.4: scheme and host without case");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, uri, "https://issuer.example.org/OID4VCI"),
+                "the path is compared exactly");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, uri, "https://issuer.example.org:8443/oid4vci"),
+                "and so is the port");
+        assertTrue(IndependentSdJwtVerifier.Doc.sameUri("urn:Example:issuer", "URN:Example:issuer"));
+        assertTrue(!IndependentSdJwtVerifier.Doc.sameUri("urn:example:issuer", "urn:Example:issuer"),
+                "an opaque URI's scheme-specific part is compared exactly");
+
+        X509Certificate dns = san(fixture, "issuer.example.org", null);
+        VerificationReport userinfo = verify(fixture, SdJwtFixture.sign(null, base(fixture)
+                .put("iss", "https://user:pw@issuer.example.org/x"), fixture.issuerKey, dns) + "~" + fixture.disclosure + "~",
+                Optional.of(fixture.ca), Options.strict());
+        assertEquals(List.of("x5c.san:issUserinfo"), failures(userinfo), userinfo.toString());
+        assertProblem(userinfo, IndependentSdJwtVerifier.CHECK_SAN, "issUserinfo", "RFC 9110 4.2.4", "the reason");
+        String withUser = "https://user@issuer.example.org/oid4vci";
+        assertEquals(List.of("x5c.san:issUserinfo"), sanCodes(fixture, san(fixture, null, withUser), withUser),
+                "refused even when a URI SAN names that iss exactly");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, dns, "https://evil.example#@issuer.example.org"),
+                "an '@' in the fragment is no userinfo, and the host is evil.example");
+
+        assertEquals(List.of(), sanCodes(fixture, dns, "https://issuer.example.org./x"),
+                "RFC 3986 3.2.2: the rightmost label may be followed by a single '.', the same fully qualified name");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, san(fixture, null, "https://issuer.example.org/x"),
+                "https://issuer.example.org./x"), "a URI SAN is compared as a URI, where the dot is significant");
+        assertEquals(List.of("x5c.san:issMismatch"), sanCodes(fixture, san(fixture, "issuer.example.org.", null),
+                "https://issuer.example.org/x"), "a dNSName ending in '.' is outside the preferred name syntax");
+    }
+
+    static X509Certificate san(SdJwtFixture fixture, String dnsName, String uri) throws Exception {
+        return SdJwtFixture.certificate(fixture.issuerKey, "CN=Fixture Issuer", fixture.caKey, false, dnsName, uri);
+    }
+
     // ---- disclosures (RFC 9901 7.1) ------------------------------------------------------------------------------
 
     @Test
@@ -498,6 +549,95 @@ class SdJwtVerifierRulesTest {
         assertEquals(List.of(), failures(fixture, fixture.issue(fixture.claims().put("address", new JSONObject()
                 .put("_sd", new JSONArray().put(SdJwtFixture.digest(city)))), city), Options.strict()),
                 "a subclaim of a claim that may be disclosed may be disclosed too");
+    }
+
+    /**
+     * Review round 4, minor 3: Multipaz refuses a disclosure by name at every depth (RFC 9901's iss, exp, nbf, cnf, aud,
+     * _sd_alg), while -28 2.2.2.3 and RFC 9901 9.7 restrict the registered top-level claims. A nested claim that only
+     * shares a name ({@code employment.status}, {@code employment.cnf}) may be disclosed: Multipaz's finding is recorded as
+     * not counted, with the reason. The same names disclosed at the top level still fail, on the verifier's own finding.
+     */
+    @Test
+    void aNestedClaimNamedLikeAClearClaimMayBeDisclosed() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        for (Object[] claim : new Object[][] {{"status", "active"}, {"cnf", "a confirmation number"},
+                {"iss", "https://employer.example.org"}, {"aud", "payroll"}, {"nbf", 1_700_000_000L},
+                {"exp", 1_900_000_000L}, {"vct", "employee"}}) {
+            String name = (String) claim[0];
+            String nested = SdJwtFixture.disclosure(name, claim[1]);
+            VerificationReport report = verify(fixture, fixture.issue(fixture.claims().put("employment", new JSONObject()
+                    .put("_sd", new JSONArray().put(SdJwtFixture.digest(nested)))), nested), Optional.of(fixture.ca),
+                    Options.strict());
+            assertEquals(List.of(), failures(report), "employment." + name + System.lineSeparator() + report);
+            if (!"status".equals(name) && !"vct".equals(name)) {
+                assertMessage(report, CHECK_MULTIPAZ, "Claim '" + name + "' cannot be selectively disclosed");
+                assertMessage(report, CHECK_MULTIPAZ, "not counted: Multipaz refuses the name at every depth");
+            }
+            JSONObject top = fixture.claims();
+            top.remove(name);
+            String disclosed = SdJwtFixture.disclosure(name, claim[1]);
+            VerificationReport topLevel = verify(fixture, fixture.issue(top.put("_sd", new JSONArray()
+                    .put(SdJwtFixture.digest(disclosed))), disclosed), Optional.of(fixture.ca), Options.strict());
+            assertTrue(failures(topLevel).contains("sdjwt.disclosures:notDisclosable"), name + " at the top level: " + topLevel);
+            assertProblem(topLevel, CHECK_DISCLOSURES, "notDisclosable", "the credential discloses " + name + " selectively",
+                    "the verifier's own finding, not only Multipaz's");
+            if (!"status".equals(name) && !"vct".equals(name)) {
+                assertProblem(topLevel, CHECK_DISCLOSURES, "notDisclosable", "Multipaz validateVc: ",
+                        "Multipaz's finding counts where the verifier's own walk refuses the same name");
+            }
+        }
+        // under a claim kept in the clear, a name Multipaz refuses counts too: the walk refuses that disclosure
+        String cnfUnderStatus = SdJwtFixture.disclosure("cnf", "x");
+        VerificationReport underStatus = verify(fixture, fixture.issue(fixture.claims().put("status", new JSONObject()
+                .put("status_list", new JSONObject().put("idx", 1).put("uri", "https://issuer.example.org/status/1"))
+                .put("_sd", new JSONArray().put(SdJwtFixture.digest(cnfUnderStatus)))), cnfUnderStatus),
+                Optional.of(fixture.ca), Options.strict());
+        assertEquals(List.of("sdjwt.disclosures:notDisclosable"), failures(underStatus), underStatus.toString());
+        assertProblem(underStatus, CHECK_DISCLOSURES, "notDisclosable", "Multipaz validateVc: ", "status.cnf");
+        String sdAlg = SdJwtFixture.disclosure("_sd_alg", "sha-256");
+        VerificationReport nestedSdAlg = verify(fixture, fixture.issue(fixture.claims().put("employment", new JSONObject()
+                .put("_sd", new JSONArray().put(SdJwtFixture.digest(sdAlg)))), sdAlg), Optional.of(fixture.ca),
+                Options.strict());
+        assertEquals(List.of("sdjwt.disclosures:notDisclosable"), failures(nestedSdAlg),
+                "RFC 9901 4.1.1 keeps _sd_alg out of every nested object, so this name is refused at any depth"
+                        + System.lineSeparator() + nestedSdAlg);
+        assertProblem(nestedSdAlg, CHECK_DISCLOSURES, "notDisclosable", "RFC 9901 4.1.1", "the verifier's own finding");
+    }
+
+    /**
+     * Review round 4, nit 3: a claim -28 2.2.2.3 keeps in the clear, subclaims included, carries no digest at all: an
+     * {@code _sd} array or a {@code ...} element under it is {@code notDisclosable} even when it is a decoy that no
+     * disclosure answers. A decoy under a claim that may be disclosed stays allowed (RFC 9901 4.2.5).
+     */
+    @Test
+    void aClaimKeptInTheClearCarriesNoDigestAtAll() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        JSONArray decoy = new JSONArray().put(SdJwtFixture.digest("a decoy"));
+        JSONObject cnf = fixture.claims();
+        cnf.getJSONObject("cnf").put("_sd", decoy);
+        JSONObject statusList = new JSONObject().put("idx", 1).put("uri", "https://issuer.example.org/status/1");
+        Map<String, JSONObject> payloads = new LinkedHashMap<>();
+        payloads.put("cnf._sd", cnf);
+        payloads.put("status._sd", fixture.claims().put("status", new JSONObject().put("status_list", statusList)
+                .put("_sd", decoy)));
+        payloads.put("status.status_list._sd", fixture.claims().put("status", new JSONObject().put("status_list",
+                new JSONObject(statusList.toString()).put("_sd", decoy))));
+        payloads.put("an empty status._sd", fixture.claims().put("status", new JSONObject().put("status_list", statusList)
+                .put("_sd", new JSONArray())));
+        payloads.put("aka_vcts '...'", fixture.claims().put("aka_vcts", new JSONArray().put("https://issuer.example.org/v0")
+                .put(new JSONObject().put("...", decoy.getString(0)))));
+        payloads.forEach((where, payload) -> {
+            try {
+                VerificationReport report = verify(fixture, fixture.issue(payload), Optional.of(fixture.ca), Options.strict());
+                assertEquals(List.of("sdjwt.disclosures:notDisclosable"), failures(report), where + System.lineSeparator()
+                        + report);
+                assertProblem(report, CHECK_DISCLOSURES, "notDisclosable", "decoy or not", where);
+            } catch (Exception e) {
+                throw new IllegalStateException(where, e);
+            }
+        });
+        assertEquals(List.of(), failures(fixture, fixture.issue(fixture.claims().put("address", new JSONObject()
+                .put("country", "IN").put("_sd", decoy))), Options.strict()), "a decoy under a disclosable claim");
     }
 
     /** Review round 1, m5: an unusable _sd_alg is reported, and nothing is ever computed under a sha-256 stand-in. */
@@ -717,6 +857,86 @@ class SdJwtVerifierRulesTest {
         assertEquals(List.of("cnf:kidOnly", "cnf:notTheHolderKey", "sdjwt.kb:noCnfJwk"), failures(verifier.verify(kidOnly,
                 fixture.holder, Optional.of(fixture.ca), Optional.of(SdJwtFixture.present(kidOnly, other.holder, at, null,
                         null)), at, Options.strict())));
+    }
+
+    /**
+     * Review round 4, minor 1: RFC 7800 3.1, cnf "MUST represent only a single proof-of-possession key". The review's
+     * worst case, {@code {jwk: the holder's public key, kid: did:jwk(the holder's PRIVATE key)}}, gave an empty report and
+     * so published a private key (I3); now the kid beside a jwk is decoded and held to the holder-key checks, a kid or a
+     * {@code jkt} naming another key is {@code keysDisagree}, and a second key method is {@code multipleMethods}. All
+     * three are never declarable.
+     */
+    @Test
+    void cnfRepresentsOneProofOfPossessionKey() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        String holderDid = did(fixture.holder.toPublicJWK());
+
+        VerificationReport privateKid = presented(fixture, fixture.holder, holderCnf(fixture).put("kid", did(fixture.holder)));
+        assertEquals(List.of("cnf:privateKey"), failures(privateKid), privateKid.toString());
+        assertProblem(privateKid, IndependentSdJwtVerifier.CHECK_CNF, "privateKey", "the did:jwk in cnf.kid",
+                "the kid's private key is named, though cnf.jwk is the holder's public key");
+        // even beside an unreadable jwk, which binds nothing, the private key in the kid is reported
+        assertTrue(failures(presented(fixture, fixture.holder, new JSONObject().put("jwk", new JSONObject().put("kty", "EC"))
+                .put("kid", did(fixture.holder)))).contains("cnf:privateKey"));
+
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture).put("kid", holderDid))),
+                "a did:jwk of the jwk's own key is the same key");
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture).put("kid", holderDid + "#0"))),
+                "with a DID URL fragment too");
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture).put("kid", "holder-key-1"))),
+                "a kid that is no did:jwk only identifies the jwk (RFC 7517 4.5)");
+
+        JSONObject otherKid = holderCnf(fixture).put("kid", did(other.holder.toPublicJWK()));
+        VerificationReport disagree = presented(fixture, fixture.holder, otherKid);
+        assertEquals(List.of("cnf:keysDisagree", "cnf:notTheHolderKey"), failures(disagree), disagree.toString());
+        assertProblem(disagree, IndependentSdJwtVerifier.CHECK_CNF, "keysDisagree", "names another key", "the reason");
+        assertEquals(List.of("cnf:keysDisagree", "cnf:notTheHolderKey", "sdjwt.kb:multipaz", "sdjwt.kb:signatureInvalid"),
+                failures(presented(fixture, other.holder, otherKid)),
+                "the KB-JWT is checked under cnf.jwk alone, never under the kid's key");
+        assertEquals(List.of("cnf:keysDisagree"), failures(presented(fixture, fixture.holder, holderCnf(fixture)
+                .put("kid", "did:jwk:bm90LWEtandr"))), "a did:jwk that decodes to no key cannot be shown to be cnf.jwk");
+
+        String thumbprint = fixture.holder.toPublicJWK().computeThumbprint().toString();
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture).put("jkt", thumbprint))),
+                "a jkt that is cnf.jwk's RFC 7638 thumbprint names the same key");
+        assertEquals(List.of("cnf:keysDisagree"), failures(presented(fixture, fixture.holder, holderCnf(fixture)
+                .put("jkt", other.holder.toPublicJWK().computeThumbprint().toString()))));
+
+        for (Object[] method : new Object[][] {{"jku", "https://issuer.example.org/holder/jwks.json"},
+                {"jwe", "eyJhbGciOiJSU0EtT0FFUCJ9.a.b.c.d"}, {"x5t#S256", "bwcK0esc3ACC3DB2Y5_lESsXE8o9ltc05O89jdN-dg2"},
+                {"osc", new JSONObject().put("ms", "f9af838368e353e78888e1426bd94e6f")}}) {
+            VerificationReport report = presented(fixture, fixture.holder, holderCnf(fixture).put((String) method[0], method[1]));
+            assertEquals(List.of("cnf:multipleMethods"), failures(report), method[0] + " beside jwk: " + report);
+        }
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture)
+                .put("x5u", "https://issuer.example.org/holder.pem"))),
+                "x5u is no JWT Confirmation Method (IANA registry), so it names no proof-of-possession key");
+        assertTrue(failures(presented(fixture, fixture.holder, new JSONObject().put("jwe", "a.b.c.d.e")
+                .put("jku", "https://issuer.example.org/holder/jwks.json"))).contains("cnf:multipleMethods"),
+                "at most one of jwk, jwe and jku, with or without jwk");
+
+        for (String code : List.of("keysDisagree", "multipleMethods", "privateKey")) {
+            IllegalArgumentException declared = assertThrows(IllegalArgumentException.class, () -> IndependentSdJwtVerifier
+                    .parseGaps("cnf:" + code + " # a reason\n", "s.gaps"), code);
+            assertTrue(declared.getMessage().contains("can never be a .gaps line"), declared.getMessage());
+        }
+    }
+
+    /** The fixture's own {@code cnf}: the holder's public key as {@code jwk}. */
+    static JSONObject holderCnf(SdJwtFixture fixture) {
+        return new JSONObject().put("jwk", new JSONObject(fixture.holder.toPublicJWK().toJSONString()));
+    }
+
+    static String did(JWK key) {
+        return "did:jwk:" + SdJwtFixture.base64Url(key.toJSONString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The fixture credential with {@code cnf}, presented with a KB-JWT {@code signer} signed. */
+    VerificationReport presented(SdJwtFixture fixture, com.nimbusds.jose.jwk.ECKey signer, JSONObject cnf) throws Exception {
+        String credential = fixture.credential(null, body -> body.put("cnf", cnf));
+        return verifier.verify(credential, fixture.holder, Optional.of(fixture.ca),
+                Optional.of(SdJwtFixture.present(credential, signer, at, null, null)), at, Options.strict());
     }
 
     /** The binding lines and the issuer-certificate lines the keymanager samples declare (SdJwtSampleWriter.KEYMANAGER_GAPS). */

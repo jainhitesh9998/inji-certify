@@ -152,8 +152,10 @@ public final class AcceptedGaps {
      * <p>The first registry that names a check owns it for the life of the JVM: a later {@link #of} naming any of the
      * same checks must bring the same table and the same never-declarable set, and then returns the owner; anything else
      * is refused. A verifier makes its registry in its own static initialiser
-     * ({@code IndependentSdJwtVerifier.GAP_REGISTRY}), which the JVM runs before any caller can read that verifier's
-     * code table, so a registry of those codes with a smaller never-declarable set can never be made.
+     * ({@code IndependentSdJwtVerifier.GAP_REGISTRY}). A smaller registry over its checks can still be made before that
+     * class initialises (a compile-time constant such as its check names is inlined and initialises nothing); the
+     * verifier's own {@link #of} is then refused, the verifier class fails to load ({@code ExceptionInInitializerError}),
+     * and no report of it can be made in that JVM: the ordering fails safe, it does not fail open.
      */
     public static final class Registry {
 

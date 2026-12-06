@@ -121,8 +121,8 @@ public final class IndependentSdJwtVerifier {
     public static final Map<String, List<String>> PROBLEM_CODES = problemCodes();
 
     /**
-     * The problems no {@code .gaps} line may ever declare, because each means a rule was not verified at all or the
-     * sample must not exist:
+     * The problems no {@code .gaps} line may ever declare, because each means a rule was not verified at all, the bytes
+     * were forged or bound to another credential or key, or the sample must not exist:
      * <ul>
      *   <li>{@code sdjwt.kb:signatureUnchecked}: no holder key could be resolved from {@code cnf}, so nobody checked the
      *       KB-JWT's signature; a presentation another holder signed would look the same, and accepting the code would
@@ -131,20 +131,31 @@ public final class IndependentSdJwtVerifier {
      *       segment is no JWS, so no key-binding rule ran.</li>
      *   <li>{@code cnf:jwkMalformed}: {@code cnf.jwk} is present but is no JWK, so no key is bound and the kid beside it is
      *       not consulted; declaring it would accept a credential whose presentation no vetted key checked.</li>
-     *   <li>{@code cnf:privateKey}: the credential carries the holder's private key; a sample that declared it would
-     *       publish that key (invariant I3).</li>
+     *   <li>{@code sdjwt.signature:invalid}, {@code sdjwt.kb:signatureInvalid}, {@code sdjwt.kb:notThisCredential},
+     *       {@code sdjwt.kb:sdHashMismatch} and {@code cnf:notTheHolderKey}: a signature that does not verify, a
+     *       presentation of other bytes, or a credential bound to a key the issuance proof did not carry. A gate may never
+     *       accept any of them (decision log 2026-12-07, review round 4; non-negotiable 2).</li>
+     *   <li>{@code cnf:keysDisagree} and {@code cnf:multipleMethods}: {@code cnf} represents more than one
+     *       proof-of-possession key, which RFC 7800 3.1 forbids; which key decides would be the verifier's guess.</li>
+     *   <li>{@code cnf:privateKey}: the credential carries a private key, in {@code cnf.jwk} or in a {@code did:jwk}
+     *       {@code cnf.kid}; a sample that declared it would publish that key (invariant I3).</li>
      * </ul>
      * The set travels with the codes as {@link #GAP_REGISTRY}, so no sidecar can be read under this gate's codes without
      * it ({@link AcceptedGaps.Registry}).
      */
     public static final Set<String> NEVER_DECLARABLE = Collections.unmodifiableSet(new LinkedHashSet<>(List.of(
             CHECK_KB + ":signatureUnchecked", CHECK_KB + ":noPresentation", CHECK_KB + ":notPresentation",
-            CHECK_CNF + ":jwkMalformed", CHECK_CNF + ":privateKey")));
+            CHECK_CNF + ":jwkMalformed", CHECK_SIGNATURE + ":invalid", CHECK_KB + ":signatureInvalid",
+            CHECK_KB + ":notThisCredential", CHECK_KB + ":sdHashMismatch", CHECK_CNF + ":notTheHolderKey",
+            CHECK_CNF + ":keysDisagree", CHECK_CNF + ":multipleMethods", CHECK_CNF + ":privateKey")));
 
     /**
-     * This gate's codes and its never-declarable problems as one value. It is made here, while this class initialises
-     * and so before any caller can read {@link #PROBLEM_CODES}, and {@link AcceptedGaps.Registry#of} then refuses any
-     * other registry over these checks: a registry of these codes with a smaller never-declarable set cannot be made.
+     * This gate's codes and its never-declarable problems as one value, made while this class initialises.
+     * {@link AcceptedGaps.Registry#of} lets the first registry over a check own it, and refuses any later one with other
+     * codes or a smaller never-declarable set. A registry of these checks with a smaller set can still be made
+     * <i>before</i> this class initialises (a constant such as {@link #CHECK_KB} is inlined by the compiler and does
+     * not initialise it); this initialiser's own {@code Registry.of} is then refused, the class fails to load
+     * ({@code ExceptionInInitializerError}), and no report of this verifier can be made in that JVM: it fails safe.
      */
     public static final AcceptedGaps.Registry GAP_REGISTRY = AcceptedGaps.Registry.of(PROBLEM_CODES, NEVER_DECLARABLE);
 
@@ -175,6 +186,22 @@ public final class IndependentSdJwtVerifier {
      */
     static final Set<String> NOT_DISCLOSABLE = Set.of("iss", "nbf", "exp", "cnf", "vct", "vct#integrity", "aka_vcts",
             "status");
+    /**
+     * RFC 9901 9.7's security-critical claim that -28 does not list: {@code aud}, refused as a whole top-level disclosure
+     * (an individual array entry MAY be disclosable, 9.7). Multipaz refuses it disclosed, so the gate keeps doing so at
+     * the top level, where it is the JWT's own {@code aud}.
+     */
+    static final String SECURITY_CRITICAL_AUD = "aud";
+    /** RFC 9901 4.1.1: {@code _sd_alg} "MUST appear at the top level" and "MUST NOT be used in any object nested within". */
+    static final String SD_ALG = "_sd_alg";
+    /**
+     * The JWT Confirmation Methods (IANA registry; RFC 7800 3.2 to 3.5, RFC 8705 3.1, RFC 9203 3.2.1, RFC 9449 6) that
+     * each carry or point to a proof-of-possession key of their own. RFC 7800 3.1: {@code cnf} "MUST represent only a
+     * single proof-of-possession key", so at most one may be present. {@code kid} and {@code jkt} only name a key and are
+     * compared with {@code cnf.jwk} instead; {@code x5u} is no confirmation method at all.
+     */
+    static final List<String> KEY_METHODS = List.of("jwk", "jwe", "jku", "x5t#S256", "osc");
+    private static final Pattern NOT_DISCLOSABLE_FINDING = Pattern.compile("Claim '(.*)' cannot be selectively disclosed");
     private static final String DID_JWK_PREFIX = "did:jwk:";
     private static final String KB_TYP = "kb+jwt";
     /** iat and nbf may lead the verifier's clock this far: a sample's issuer and its producer test share one host. */
@@ -192,13 +219,13 @@ public final class IndependentSdJwtVerifier {
         codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid"));
         codes.put(CHECK_ANCHOR, List.of("noAnchorSupplied", "anchorInX5c", "onlyAnchor", "notIssuedBy:*", "notAnchored",
                 "notValidAt:*", "pkix:*"));
-        codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch", "unreadable"));
+        codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch", "issUserinfo", "unreadable"));
         codes.put(CHECK_DISCLOSURES, List.of("sdAlgNotString", "unknownSdAlg", "notDisclosure", "sdNotArray", "nonString",
                 "duplicateDigest", "duplicateDisclosure", "orphan", "arrayDisclosureInSd", "objectDisclosureInArray",
                 "illegalName", "claimExists", "notDisclosable", "weakSalt", "rejected"));
         codes.put(CHECK_VCT, List.of("missing", "notText"));
         codes.put(CHECK_CNF, List.of("missing", "notObject", "kidOnly", "jwkMalformed", "holderKeyUnresolvable",
-                "privateKey", "notTheHolderKey"));
+                "privateKey", "notTheHolderKey", "keysDisagree", "multipleMethods"));
         codes.put(CHECK_VALIDITY, List.of("iatNotNumber", "iatFuture", "nbfNotNumber", "nbfFuture", "expNotNumber",
                 "expired", "expBeforeIat", "expBeforeNbf", "outsideCertValidity"));
         codes.put(CHECK_STATUS, List.of("notObject", "noStatusList", "idxNotInteger", "idxNegative", "uriMissing",
@@ -478,7 +505,7 @@ public final class IndependentSdJwtVerifier {
             rule("SD-JWT VC missing 'vct'", CHECK_VCT, "missing"),
             rule("SD-JWT 'cnf' claim is not a JSON object", CHECK_CNF, "notObject"),
             // the code for a cnf without jwk is the verifier's own reading of it (Doc.cnfWithoutJwkCode): kidOnly, or no
-            // holder key at all, or a jwk member Multipaz could not see as one
+            // holder key at all
             rule("SD-JWT 'cnf' claim does not contain 'jwk'", CHECK_CNF, "kidOnly"),
             rule("Failed to parse public key from 'cnf.jwk'", CHECK_CNF, "jwkMalformed"),
             rule("SD-JWT is expired", CHECK_VALIDITY, "expired"),
@@ -704,6 +731,11 @@ public final class IndependentSdJwtVerifier {
                 } else if (sdAlg == null && rule.check().equals(CHECK_DISCLOSURES) && !rule.code().equals("unknownSdAlg")) {
                     // Multipaz hashes an unknown _sd_alg as sha-256; nothing computed under that fallback is evidence
                     ignored.add(message + " (not counted: computed under Multipaz's sha-256 fallback for an unusable _sd_alg)");
+                } else if (rule.code().equals("notDisclosable") && nestedNameOnly(finding.getMessage())) {
+                    ignored.add(message + " (not counted: Multipaz refuses the name at every depth, but SD-JWT VC -28 "
+                            + "2.2.2.3 and RFC 9901 9.7 restrict the registered top-level claims and, for -28's, their "
+                            + "subclaims; the verifier's own walk finds no disclosure of that name at the top level or "
+                            + "under such a claim, so it is a claim of a disclosable object)");
                 } else {
                     String code = rule.check().equals(CHECK_CNF) && rule.code().equals("kidOnly") ? cnfWithoutJwkCode()
                             : rule.code();
@@ -712,6 +744,20 @@ public final class IndependentSdJwtVerifier {
                 return;
             }
             findings.computeIfAbsent(CHECK_MULTIPAZ, check -> new ArrayList<>()).add(new Finding("unmapped", message));
+        }
+
+        /**
+         * True when Multipaz's "Claim 'X' cannot be selectively disclosed" names a claim the verifier's own walk did not
+         * refuse: every disclosure of X sits inside an object that may be disclosed ({@code employment.status},
+         * {@code address.cnf}). When the walk could not run, Multipaz's finding counts.
+         */
+        private boolean nestedNameOnly(String multipazMessage) {
+            Matcher matcher = NOT_DISCLOSABLE_FINDING.matcher(multipazMessage);
+            if (!matcher.lookingAt()) {
+                return false;
+            }
+            Walk walk = walk();
+            return walk.failure() == null && !walk.notDisclosable().contains(matcher.group(1));
         }
 
         private String secondOpinion() {
@@ -942,7 +988,11 @@ public final class IndependentSdJwtVerifier {
          * either form suffices, and the subject CN never does. A leaf with no URI or dNSName SAN covers no {@code iss}
          * ({@code noSan}); one whose SANs match neither way is {@code issMismatch}, and so is a present {@code iss} that is
          * not a string (a JSON null included: RFC 7519 4.1.1 makes it a StringOrURI). An absent {@code iss} passes unless
-         * {@link Options#requireIss()}.
+         * {@link Options#requireIss()}. A URI SAN is compared with {@code iss} as RFC 5280 7.4 says: scheme and host
+         * without case, the rest exactly ({@link #sameUri}); a dNSName with the host's labels without case, the host's one
+         * trailing dot (RFC 3986 3.2.2: the same fully qualified name) dropped, while a dNSName ending in a dot is outside
+         * RFC 5280 4.2.1.6's preferred name syntax and binds nothing. An http or https {@code iss} with userinfo is
+         * {@code issUserinfo} (RFC 9110 4.2.4: a recipient treats it as an error), whatever the SANs say.
          */
         String san(Problems problems, Options options) {
             X509Certificate leaf = certificates.isEmpty() ? null : certificates.get(0);
@@ -960,6 +1010,14 @@ public final class IndependentSdJwtVerifier {
                 problems.add("issMismatch", "iss is " + (JSONObject.NULL.equals(declared) ? "null" : "not a string ("
                         + declared + ")") + ": a present iss is a StringOrURI (RFC 7519 4.1.1), so no SAN can cover it; "
                         + "only an absent iss is the OPTIONAL case");
+                return null;
+            }
+            URI issUri = uri(iss);
+            if (issUri != null && issUri.getRawUserInfo() != null && issUri.getScheme() != null
+                    && List.of("http", "https").contains(issUri.getScheme().toLowerCase(java.util.Locale.ROOT))) {
+                problems.add("issUserinfo", "iss " + iss + " carries userinfo before its host: RFC 9110 4.2.4 forbids a "
+                        + "sender to generate it in an http or https URI and has a recipient treat it as an error (it "
+                        + "obscures the authority), so no SAN binds this iss, whatever the leaf names");
                 return null;
             }
             Set<String> uriSans = new LinkedHashSet<>();
@@ -988,27 +1046,58 @@ public final class IndependentSdJwtVerifier {
                         + "SAN equal to it or a dNSName equal to its host, never through the subject CN");
                 return null;
             }
-            if (uriSans.contains(iss)) {
-                return "iss " + iss + " is a URI SAN of the leaf (D-N15)";
+            if (uriSans.stream().anyMatch(san -> sameUri(san, iss))) {
+                return "iss " + iss + " is a URI SAN of the leaf (D-N15; RFC 5280 7.4: scheme and host compared without "
+                        + "case, the rest exactly)";
             }
-            String host = httpsHost(iss);
-            if (host != null && dnsSans.stream().anyMatch(host::equalsIgnoreCase)) {
-                return "the host of the https iss (" + host + ") is a dNSName SAN of the leaf (D-N15)";
+            String host = issUri != null && "https".equalsIgnoreCase(issUri.getScheme()) ? issUri.getHost() : null;
+            // RFC 3986 3.2.2: a fully qualified name's rightmost label "may be followed by a single '.'", the same name
+            String reference = host != null && host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+            if (reference != null && dnsSans.stream().anyMatch(reference::equalsIgnoreCase)) {
+                return "the host of the https iss (" + host + ") is a dNSName SAN of the leaf (D-N15; RFC 9525 6.3: DNS "
+                        + "labels compared without case)";
             }
             problems.add("issMismatch", "iss " + iss + " is neither a URI SAN of the leaf " + uriSans + " nor an https "
                     + "URL whose host is among its dNSName SANs " + dnsSans + " (D-N15: a URI SAN equal to iss or a dNSName "
-                    + "equal to its host; a dNSName binds only an https iss)");
+                    + "equal to its host; a dNSName binds only an https iss, and one ending in '.' is not in the preferred "
+                    + "name syntax RFC 5280 4.2.1.6 requires, so it binds none)");
             return null;
         }
 
-        /** The host of an https {@code iss}, or null when {@code iss} is no https URL with a host. */
-        private static String httpsHost(String iss) {
+        /** {@code text} as a URI, or null when it is none. */
+        private static URI uri(String text) {
             try {
-                URI uri = new URI(iss);
-                return "https".equalsIgnoreCase(uri.getScheme()) ? uri.getHost() : null;
+                return new URI(text);
             } catch (Exception e) {
                 return null;
             }
+        }
+
+        /**
+         * RFC 5280 7.4 (and RFC 3986 6.2.2.1): two URIs are equal when they are, after the scheme and the host are
+         * lowercased; everything else, the path included, is compared exactly. A trailing dot on the host is significant
+         * here: the URI forms differ, and no rule makes them equivalent.
+         */
+        static boolean sameUri(String san, String iss) {
+            if (san.equals(iss)) {
+                return true;
+            }
+            URI a = uri(san);
+            URI b = uri(iss);
+            if (a == null || b == null || a.getScheme() == null || !a.getScheme().equalsIgnoreCase(b.getScheme())) {
+                return false;
+            }
+            if (a.isOpaque() || b.isOpaque()) {
+                return a.isOpaque() && b.isOpaque() && java.util.Objects.equals(a.getRawSchemeSpecificPart(),
+                        b.getRawSchemeSpecificPart()) && java.util.Objects.equals(a.getRawFragment(), b.getRawFragment());
+            }
+            boolean sameAuthority = a.getHost() == null || b.getHost() == null
+                    ? java.util.Objects.equals(a.getRawAuthority(), b.getRawAuthority())
+                    : a.getHost().equalsIgnoreCase(b.getHost()) && a.getPort() == b.getPort()
+                    && java.util.Objects.equals(a.getRawUserInfo(), b.getRawUserInfo());
+            return sameAuthority && java.util.Objects.equals(a.getRawPath(), b.getRawPath())
+                    && java.util.Objects.equals(a.getRawQuery(), b.getRawQuery())
+                    && java.util.Objects.equals(a.getRawFragment(), b.getRawFragment());
         }
 
         // ---- sdjwt.disclosures -----------------------------------------------------------------------------------
@@ -1020,43 +1109,81 @@ public final class IndependentSdJwtVerifier {
          * a disclosed name is neither {@code _sd} nor {@code ...} nor already present; every disclosure is referenced.
          * Multipaz's {@code SdJwt.verify} must then process the same payload.
          */
-        String disclosures(Problems problems) {
+        String disclosures(Problems problems) throws Exception {
             if (sdAlgProblem != null) {
                 problems.add(sdAlgProblem, "_sd_alg " + payload.opt("_sd_alg") + " is not one of " + SD_ALGS.keySet()
                         + " (RFC 9901 4.1.1); no digest is computed under another algorithm");
                 return null;
             }
-            Map<String, Disclosure> byDigest = new LinkedHashMap<>();
-            for (String disclosure : disclosures) {
-                Disclosure parsed;
-                String digest;
-                try {
-                    parsed = Disclosure.Companion.fromDisclosureString(disclosure);
-                    digest = await(c -> parsed.calculateDigest(sdAlg, c));
-                } catch (Throwable e) {
-                    rethrowIfFatal(e);
-                    problems.add("notDisclosure", "the segment " + shorten(disclosure) + " is not a [salt, name, value] or "
-                            + "[salt, value] disclosure Multipaz can read: " + describe(e));
-                    continue;
-                }
-                if (byDigest.putIfAbsent(digest, parsed) != null) {
-                    problems.add("duplicateDisclosure", "the disclosure " + shorten(disclosure) + " is sent twice");
-                }
+            Walk walk = walk();
+            walk.problems().list().forEach(problem -> problems.add(problem.code(), problem.message()));
+            if (walk.failure() instanceof Exception exception) {
+                throw exception;
+            } else if (walk.failure() instanceof Error error) {
+                throw error;
+            } else if (walk.failure() != null) {
+                throw new IllegalStateException(walk.failure());
             }
-            Set<String> seen = new HashSet<>();
-            new DigestWalk(byDigest, seen, problems).object(payload, true, null);
-            byDigest.forEach((digest, disclosure) -> {
-                if (!seen.contains(digest)) {
-                    problems.add("orphan", "the disclosure " + label(disclosure) + " (digest " + shorten(digest)
-                            + ") is referenced by no _sd or '...' entry, in the payload or in another disclosure");
-                }
-            });
             if (multipaz != null && processed == null) {
                 problems.add("rejected", "Multipaz SdJwt.verify refuses to process the disclosures: " + processingFailure);
                 return null;
             }
-            return byDigest.size() + " disclosure(s) under " + sdAlgName + ", each referenced once"
+            return walk.disclosures() + " disclosure(s) under " + sdAlgName + ", each referenced once"
                     + (processed == null ? "" : "; Multipaz SdJwt.verify discloses " + processed.keySet());
+        }
+
+        /**
+         * The verifier's own RFC 9901 7.1 walk: what {@code sdjwt.disclosures} reports, the number of distinct disclosures,
+         * the names of the disclosures it refused as {@code notDisclosable} (against which Multipaz's name-based finding
+         * is weighed, {@link #nestedNameOnly}), or what it threw.
+         */
+        private record Walk(Problems problems, int disclosures, Set<String> notDisclosable, Throwable failure) {}
+
+        private Walk walked;
+
+        /** The walk, made once, on first use: by Multipaz's findings while the credential is read, or by the check. */
+        private Walk walk() {
+            if (walked != null) {
+                return walked;
+            }
+            Problems problems = new Problems(CHECK_DISCLOSURES);
+            Set<String> refused = new HashSet<>();
+            Map<String, Disclosure> byDigest = new LinkedHashMap<>();
+            try {
+                if (sdAlg == null) {
+                    throw new IllegalStateException("no usable _sd_alg to compute digests under");
+                }
+                for (String disclosure : disclosures) {
+                    Disclosure parsed;
+                    String digest;
+                    try {
+                        parsed = Disclosure.Companion.fromDisclosureString(disclosure);
+                        digest = await(c -> parsed.calculateDigest(sdAlg, c));
+                    } catch (Throwable e) {
+                        rethrowIfFatal(e);
+                        problems.add("notDisclosure", "the segment " + shorten(disclosure) + " is not a [salt, name, value] "
+                                + "or [salt, value] disclosure Multipaz can read: " + describe(e));
+                        continue;
+                    }
+                    if (byDigest.putIfAbsent(digest, parsed) != null) {
+                        problems.add("duplicateDisclosure", "the disclosure " + shorten(disclosure) + " is sent twice");
+                    }
+                }
+                Set<String> seen = new HashSet<>();
+                new DigestWalk(byDigest, seen, problems, refused).object(payload, true, null);
+                byDigest.forEach((digest, disclosure) -> {
+                    if (!seen.contains(digest)) {
+                        problems.add("orphan", "the disclosure " + label(disclosure) + " (digest " + shorten(digest)
+                                + ") is referenced by no _sd or '...' entry, in the payload or in another disclosure");
+                    }
+                });
+            } catch (Throwable e) {
+                rethrowIfFatal(e);
+                walked = new Walk(problems, byDigest.size(), Set.copyOf(refused), e);
+                return walked;
+            }
+            walked = new Walk(problems, byDigest.size(), Set.copyOf(refused), null);
+            return walked;
         }
 
         private static String label(Disclosure disclosure) {
@@ -1067,9 +1194,13 @@ public final class IndependentSdJwtVerifier {
          * The RFC 9901 7.1 walk over clear values and disclosed values alike. {@code within} is the top-level claim of
          * {@link #NOT_DISCLOSABLE} the walk is inside, or null: SD-JWT VC -28 2.2.2.3 keeps those claims "including any of
          * their subclaims" out of Disclosures, so a disclosure anywhere under one ({@code status.status_list},
-         * {@code cnf.jwk}, an {@code aka_vcts} element) is {@code notDisclosable} too.
+         * {@code cnf.jwk}, an {@code aka_vcts} element) is {@code notDisclosable} too, and so is any {@code _sd} or
+         * {@code ...} digest there, a decoy included: a claim kept in the clear carries no digest at all. A top-level
+         * {@code aud} (RFC 9901 9.7) and an {@code _sd_alg} at any depth (4.1.1) are refused as disclosures as well.
+         * {@code refused} collects the names of the disclosures refused as {@code notDisclosable}.
          */
-        private record DigestWalk(Map<String, Disclosure> byDigest, Set<String> seen, Problems problems) {
+        private record DigestWalk(Map<String, Disclosure> byDigest, Set<String> seen, Problems problems,
+                                  Set<String> refused) {
 
             void value(Object value, String within) {
                 if (value instanceof JSONObject object) {
@@ -1083,6 +1214,10 @@ public final class IndependentSdJwtVerifier {
                 Set<String> names = new HashSet<>(object.keySet());
                 names.remove("_sd");
                 Object sd = object.opt("_sd");
+                if (sd != null && within != null) {
+                    problems.add("notDisclosable", "an _sd member sits inside " + within + ", which SD-JWT VC -28 2.2.2.3 "
+                            + "keeps in the clear together with any of its subclaims, so it carries no digest, decoy or not");
+                }
                 if (sd != null && !(sd instanceof JSONArray)) {
                     problems.add("sdNotArray", "an _sd member is not an array of digests: " + sd);
                 } else if (sd != null) {
@@ -1104,6 +1239,11 @@ public final class IndependentSdJwtVerifier {
             void array(JSONArray array, String within) {
                 for (Object element : array) {
                     if (element instanceof JSONObject object && object.length() == 1 && object.has("...")) {
+                        if (within != null) {
+                            problems.add("notDisclosable", "a '...' array element sits inside " + within + ", which SD-JWT "
+                                    + "VC -28 2.2.2.3 keeps in the clear together with any of its subclaims, so it carries "
+                                    + "no digest, decoy or not");
+                        }
                         if (object.get("...") instanceof String digest) {
                             reference(digest, null, false, true, within);
                         } else {
@@ -1139,12 +1279,24 @@ public final class IndependentSdJwtVerifier {
                     } else if (top && NOT_DISCLOSABLE.contains(name)) {
                         problems.add("notDisclosable", "the credential discloses " + name + " selectively; SD-JWT VC keeps "
                                 + NOT_DISCLOSABLE + " in the clear");
+                        refused.add(name);
                         clearClaim = name;
+                    } else if (top && name.equals(SECURITY_CRITICAL_AUD)) {
+                        problems.add("notDisclosable", "the credential discloses aud selectively; RFC 9901 9.7 names it "
+                                + "security critical (only individual entries of an aud array MAY be disclosable)");
+                        refused.add(name);
+                    } else if (name.equals(SD_ALG)) {
+                        problems.add("notDisclosable", "a disclosure carries _sd_alg, which RFC 9901 4.1.1 keeps at the top "
+                                + "level of the payload as issued and out of every nested object");
+                        refused.add(name);
                     }
                 }
                 if (within != null) {
                     problems.add("notDisclosable", "the disclosure " + label(disclosure) + " is inside " + within
                             + ", which SD-JWT VC -28 2.2.2.3 keeps in the clear together with any of its subclaims");
+                    if (!disclosure.isArrayElement()) {
+                        refused.add(disclosure.getClaimName());
+                    }
                 }
                 value(new JSONTokener(disclosure.getClaimValue().toString()).nextValue(), clearClaim);
             }
@@ -1169,7 +1321,8 @@ public final class IndependentSdJwtVerifier {
         /**
          * {@code cnf.jwk} present (RFC 7800, HAIP: {@code cnf} naming only a {@code kid} or a DID leaves a standard
          * SD-JWT VC stack unable to verify the presentation's key binding), and the key it names is the holder's. Which
-         * key {@code cnf} binds is {@link #holderKey()}'s: a {@code jwk} member decides alone, readable or not.
+         * key {@code cnf} binds is {@link #holderKey()}'s: a {@code jwk} member decides alone, readable or not. Whatever
+         * binds, {@code cnf} represents one key ({@link #singleKey}).
          */
         String cnf(Problems problems, JWK holder) {
             if (payload.opt("cnf") == null || payload.isNull("cnf")) {
@@ -1182,6 +1335,7 @@ public final class IndependentSdJwtVerifier {
             }
             HolderKey bound = holderKey();
             String kid = text(cnf, "kid");
+            singleKey(problems, cnf, bound, holder);
             if (bound.jwkMember()) {
                 if (bound.key() == null) {
                     problems.add("jwkMalformed", "cnf.jwk is present but is no JWK (" + bound.jwkProblem() + "), so the "
@@ -1193,7 +1347,7 @@ public final class IndependentSdJwtVerifier {
                     return null;
                 }
                 holderKeyChecks(problems, bound.key(), holder, "cnf.jwk");
-                return "cnf.jwk present";
+                return "cnf.jwk present, the one proof-of-possession key cnf represents";
             }
             if (bound.key() == null) {
                 problems.add("holderKeyUnresolvable", "cnf " + (kid == null ? "names neither a jwk nor a kid"
@@ -1209,6 +1363,59 @@ public final class IndependentSdJwtVerifier {
                         + "resolver cannot verify this credential's key binding (fixed by N-03)");
             }
             return null;
+        }
+
+        /**
+         * RFC 7800 3.1: {@code cnf} "MUST represent only a single proof-of-possession key". More than one of
+         * {@link #KEY_METHODS} is {@code multipleMethods}. Beside a {@code jwk} member, a {@code did:jwk} {@code kid} is
+         * decoded and held to the holder-key checks (a private key in it is {@code privateKey}, I3, even beside an
+         * unreadable {@code jwk}) and, unless it is the readable {@code jwk}'s public key, is {@code keysDisagree}; so is
+         * a {@code jkt} (RFC 9449 6.1) that is not the
+         * {@code jwk}'s RFC 7638 thumbprint. Any other {@code kid} only identifies the {@code jwk} (RFC 7517 4.5). The
+         * KB-JWT is checked under {@code cnf.jwk} alone, so a second key could only mislead a verifier that read it.
+         */
+        private static void singleKey(Problems problems, JSONObject cnf, HolderKey bound, JWK holder) {
+            List<String> methods = KEY_METHODS.stream().filter(cnf::has).toList();
+            if (methods.size() > 1) {
+                problems.add("multipleMethods", "cnf carries " + methods + ": RFC 7800 3.1 says cnf \"MUST represent only "
+                        + "a single proof-of-possession key\" (at most one of jwk, jwe and jku; x5t#S256 and osc each name "
+                        + "key material of their own, RFC 8705 3.1, RFC 9203 3.2.1), so which key binds the holder would "
+                        + "be this verifier's guess");
+            }
+            if (!bound.jwkMember()) {
+                return;
+            }
+            JWK jwk = bound.key();
+            String kid = text(cnf, "kid");
+            if (kid != null && kid.startsWith(DID_JWK_PREFIX)) {
+                JWK named = didJwk(kid);
+                String where = "the did:jwk in cnf.kid " + shorten(kid) + " beside cnf.jwk";
+                if (named != null && jwk != null) {
+                    holderKeyChecks(problems, named, holder, where);
+                } else if (named != null && named.isPrivate()) {
+                    // beside an unreadable jwk the kid binds nothing (cnf:jwkMalformed), but its private key is published
+                    holderKeyChecks(problems, named, null, where);
+                }
+                if (jwk != null && (named == null || !named.toPublicJWK().equals(jwk.toPublicJWK()))) {
+                    problems.add("keysDisagree", where + (named == null ? " names no key this verifier can decode"
+                            : " names another key") + ": cnf would represent two proof-of-possession keys, which RFC 7800 "
+                            + "3.1 forbids");
+                }
+            }
+            Object jkt = cnf.opt("jkt");
+            if (jkt != null && jwk != null) {
+                String thumbprint;
+                try {
+                    thumbprint = jwk.computeThumbprint().toString();
+                } catch (Exception e) {
+                    thumbprint = null;
+                }
+                if (!jkt.equals(thumbprint)) {
+                    problems.add("keysDisagree", "cnf.jkt " + shorten(String.valueOf(jkt)) + " is not the RFC 7638 "
+                            + "SHA-256 thumbprint of cnf.jwk (" + shorten(thumbprint) + "): cnf would represent two "
+                            + "proof-of-possession keys, which RFC 7800 3.1 forbids (jkt: RFC 9449 6.1)");
+                }
+            }
         }
 
         /** A bound key is public and the holder's: the key the issuance proof carried, when known. */
@@ -1255,14 +1462,13 @@ public final class IndependentSdJwtVerifier {
 
         /**
          * The code the verifier's own reading gives Multipaz's "cnf does not contain 'jwk'": {@code kidOnly} for a kid,
-         * {@code holderKeyUnresolvable} for neither jwk nor kid, {@code jwkMalformed} for a jwk member Multipaz could not
-         * see as one.
+         * {@code holderKeyUnresolvable} for neither jwk nor kid. Multipaz 0.102.0 emits it only when
+         * {@code cnf.containsKey("jwk")} is false on the issuer-signed payload, the same test {@link #holderKey()} makes
+         * with {@code has("jwk")} on the same bytes (org.json refuses a duplicate key before Multipaz is asked), so a
+         * {@code cnf} with a {@code jwk} member never reaches here (review round 4 removed that dead branch).
          */
         private String cnfWithoutJwkCode() {
             HolderKey bound = holderKey();
-            if (bound.jwkMember()) {
-                return "jwkMalformed";
-            }
             return bound.cnf() != null && text(bound.cnf(), "kid") != null ? "kidOnly" : "holderKeyUnresolvable";
         }
 

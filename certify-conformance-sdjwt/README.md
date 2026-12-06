@@ -41,7 +41,11 @@ N-03 and N-04 close them and delete the lines; a closed gap that stays declared 
 `cnf.kid` is a `did:jwk` and its `cnf` has no `jwk` member, so the presentation's signature is checked under the key the
 kid encodes; a `cnf` from which no holder key can be resolved reports `sdjwt.kb:signatureUnchecked`, and a `cnf.jwk` that
 is no JWK reports `cnf:jwkMalformed` (its kid is never consulted). Neither, nor `sdjwt.kb:noPresentation`,
-`sdjwt.kb:notPresentation` or `cnf:privateKey`, may be declared by any sidecar (`IndependentSdJwtVerifier.NEVER_DECLARABLE`).
+`sdjwt.kb:notPresentation`, a signature that does not verify (`sdjwt.signature:invalid`, `sdjwt.kb:signatureInvalid`),
+a presentation of other bytes (`sdjwt.kb:notThisCredential`, `sdjwt.kb:sdHashMismatch`), a credential bound to another
+key (`cnf:notTheHolderKey`), a `cnf` that represents more than one key (`cnf:keysDisagree`, `cnf:multipleMethods`) or
+a private key (`cnf:privateKey`), may be declared by any sidecar (`IndependentSdJwtVerifier.NEVER_DECLARABLE`). The
+`flipped-signature` mutation still reports `sdjwt.signature:invalid`: it is held to that `.expect` code, never declared.
 The mutations are held to their `.expect` code only: each carries no presentation, so it also reports the never-declarable
 `sdjwt.kb:noPresentation`, which its copied `.gaps` could never accept.
 

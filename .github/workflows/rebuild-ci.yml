@@ -290,7 +290,10 @@ jobs:
         # KB-JWT signature under the holder key cnf binds (JsonWebSignature.verify; every product sample binds a did:jwk
         # cnf.kid, so SdJwtKb.verify, which needs cnf.jwk, runs on the testkit's fixtures only until N-03); a cnf that
         # resolves no holder key (a malformed cnf.jwk never falls back to the kid) is sdjwt.kb:signatureUnchecked, and
-        # no .gaps line may declare it, noPresentation, notPresentation, cnf:jwkMalformed or cnf:privateKey. The JDK PKIX validator
+        # no .gaps line may declare it, noPresentation, notPresentation, cnf:jwkMalformed, a signature that does not
+        # verify (sdjwt.signature:invalid, sdjwt.kb:signatureInvalid), a presentation of other bytes or another key
+        # (sdjwt.kb:notThisCredential, sdjwt.kb:sdHashMismatch, cnf:notTheHolderKey), a cnf of more than one key
+        # (cnf:keysDisagree, cnf:multipleMethods) or cnf:privateKey. The JDK PKIX validator
         # anchors the chain; each sample is verified at its own .clock.
         # This step makes it a named merge gate: the samples must be there with their sidecars, the negative mutations
         # must be there, and the conformance run must have reported no failure. `CI` is set here, so the conformance run

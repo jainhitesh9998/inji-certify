@@ -66,6 +66,8 @@ class ProblemCodeRegistryTest {
         assertCode("cnf", "holderKeyUnresolvable");
         assertCode("sdjwt.multipaz", "validateSkipped");
         assertCode("x5c.san", "unreadable");
+        // review round 4: userinfo in an http(s) iss (RFC 9110 4.2.4)
+        assertCode("x5c.san", "issUserinfo");
         for (String code : List.of("sdAlgNotString", "unknownSdAlg", "sdNotArray", "nonString", "duplicateDisclosure",
                 "arrayDisclosureInSd", "objectDisclosureInArray", "illegalName", "claimExists", "notDisclosable",
                 "weakSalt", "rejected")) {
@@ -116,14 +118,22 @@ class ProblemCodeRegistryTest {
     }
 
     /**
-     * Review rounds 2 and 3: the problems that mean a rule was never verified, or that the sample must not exist, are
-     * registered codes the verifier reports, and the gap registry refuses each as a {@code .gaps} line however it is
-     * offered: parsed, added, or carried over by {@code plus}.
+     * Review rounds 2 to 4: the problems that mean a rule was never verified, that the bytes were forged or bound to
+     * another credential or key (round 4, the coordinator's decision under non-negotiable 2), that {@code cnf} represents
+     * more than one key (round 4, RFC 7800 3.1), or that the sample must not exist, are registered codes the verifier
+     * reports, and the gap registry refuses each as a {@code .gaps} line however it is offered: parsed, added, or carried
+     * over by {@code plus}.
      */
     @Test
     void theNeverDeclarableProblemsAreReportedButCanNeverBeDeclared() {
         List<String> neverDeclarable = List.of("sdjwt.kb:signatureUnchecked", "sdjwt.kb:noPresentation",
-                "sdjwt.kb:notPresentation", "cnf:jwkMalformed", "cnf:privateKey");
+                "sdjwt.kb:notPresentation", "cnf:jwkMalformed", "cnf:privateKey",
+                // review round 4, coordinator: a signature that does not verify, a presentation of other bytes or one
+                // bound to another key
+                "sdjwt.signature:invalid", "sdjwt.kb:signatureInvalid", "sdjwt.kb:notThisCredential",
+                "sdjwt.kb:sdHashMismatch", "cnf:notTheHolderKey",
+                // review round 4, RFC 7800 3.1: cnf represents more than one proof-of-possession key
+                "cnf:keysDisagree", "cnf:multipleMethods");
         for (String key : neverDeclarable) {
             String check = key.substring(0, key.indexOf(':'));
             String code = key.substring(key.indexOf(':') + 1);
