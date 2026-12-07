@@ -548,18 +548,20 @@ class Case(unittest.TestCase):
         self.assertProblems(late, {})
 
     def test_a_malformed_nbf_is_refused(self):
-        # a NumericDate is an integer or a floating-point number without tag 1 (RFC 8392 2); a bool, a negative or a
-        # non-finite one is refused too (NaN compares false with every time, so it would pass a comparison)
+        # a NumericDate is an integer or a floating-point number without tag 1 (RFC 8392 2); a bool or a non-finite one
+        # is refused too (NaN compares false with every time, so it would pass a comparison)
         at = int(NOW.timestamp())
-        for nbf in ("1700000000", str(at), b"\x01", None, [at], {}, True, cbor2.CBORTag(1, at), -1, -0.5,
+        for nbf in ("1700000000", str(at), b"\x01", None, [at], {}, True, cbor2.CBORTag(1, at),
                     float("nan"), float("inf"), float("-inf")):
             claims = self.f.claims()
             claims[5] = nbf  # set directly: claims() drops a None, and a CBOR null is one of the cases
             report = self.report(self.f.token(claims=claims))
             self.assertProblems(report, {"statusList.claims": ["iatFuture"]}, repr(nbf))
             self.assertIn("is not a NumericDate", report.problems["statusList.claims"][0][1], repr(nbf))
-        # 0 is the epoch, a NumericDate, and long past
-        self.assertProblems(self.report(self.f.token(claims=self.f.claims({5: 0}))), {})
+        # 0 is the epoch, a NumericDate, and long past; a negative one is before it (RFC 8392 2 through RFC 7049
+        # 2.4.1 allows a negative numeric date), also long past (M-11f review round 6)
+        for nbf in (0, -1, -0.5, -86400 * 365):
+            self.assertProblems(self.report(self.f.token(claims=self.f.claims({5: nbf}))), {}, repr(nbf))
 
     def test_the_list_is_held_to_bits_1_zlib_and_the_idx(self):
         cases = {

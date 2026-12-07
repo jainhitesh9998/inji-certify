@@ -574,12 +574,14 @@ def verify_claims(token, uri, at, report):
 def numeric_date(value):
     """A NumericDate as RFC 8392 section 2 defines it: an integer or a floating-point number (the claim table of 3.1), with
     tag 1 omitted (a tag 1 decodes to a datetime here, which is neither). A bool is not one although Python makes it an
-    int, and this tool refuses a negative or a non-finite one: NaN compares false with every time, so it would pass."""
+    int, and this tool refuses a non-finite one: NaN compares false with every time, so it would pass. A negative value
+    is a valid NumericDate (RFC 8392 section 2 takes the CBOR numeric-date form, which RFC 7049 section 2.4.1 allows to be
+    negative): it is a time before the epoch, so long past (M-11f review round 6)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     if isinstance(value, float) and not math.isfinite(value):
         return False
-    return value >= 0
+    return True
 
 
 def verify_list(token, uri, idx, expected_status, report):
