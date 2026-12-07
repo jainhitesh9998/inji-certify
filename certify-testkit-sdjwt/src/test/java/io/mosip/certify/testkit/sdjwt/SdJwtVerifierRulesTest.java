@@ -3340,6 +3340,7 @@ class SdJwtVerifierRulesTest {
         assertEquals(2, ((JSONObject) IndependentSdJwtVerifier.Rfc8259.read("{\"a\":{\"b\":1},\"c\":{\"b\":2}}")).length());
         // the diagnostic text of a NumericDate never expands its exponent (round-10 review: 1e500000000 ran out of memory)
         for (String literal : List.of("1e500000000", "-1e500000000", "1e2000000000", "1e-500000000", "-1e-2000000000",
+                "1e100000", "1e300000", "1e1000000", "-1e1000000", "1e10000000", "1e-1000000", // Opus round 10: 1e5..1e7 hung
                 "1e19", "9.99e18", "1e-10", "1e-9")) {
             String text = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
                     () -> IndependentSdJwtVerifier.date(number(literal)), literal);
