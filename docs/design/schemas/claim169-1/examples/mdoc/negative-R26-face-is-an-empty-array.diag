@@ -1,0 +1,9 @@
+{
+  "id": "TEST-NID-0002",
+  "language": "eng",
+  "fullName": "Ravi Kumar Example",
+  "dateOfBirth": 1004("1985-11-30"),
+  "countryOfIssuance": "IN",
+  "face": [],
+  "issuingAuthority": "Lorem Ipsum Demo National ID Authority (TEST ONLY)"
+}
