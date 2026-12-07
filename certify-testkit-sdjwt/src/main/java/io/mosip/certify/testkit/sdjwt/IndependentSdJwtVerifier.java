@@ -35,6 +35,7 @@ import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.KeyPair;
 import java.security.cert.CertPathValidator;
 import java.security.cert.CertPathValidatorException;
 import java.security.cert.CertificateFactory;
@@ -72,8 +73,9 @@ import java.util.regex.Pattern;
  * readable {@code cnf.jwk}, verifies the
  * whole presentation ({@code SdJwtKb.verify}: the KB-JWT under {@code cnf.jwk}, {@code sd_hash}, {@code nonce},
  * {@code aud}, {@code iat} and the issuer JWS under the leaf key). The JDK reads the {@code x5c} profile and anchors the
- * chain (PKIX). The rules are those of draft-ietf-oauth-sd-jwt-vc-28; HAIP 1.0 (9.4) pins -13, which states the same
- * claim and issuer-key rules apart from {@code aka_vcts}.
+ * chain (PKIX), and without an anchor still processes every {@code x5c} certificate under a provisional one. The rules
+ * are those of draft-ietf-oauth-sd-jwt-vc-28; HAIP 1.0 (9.4) pins -13, which states the same claim and issuer-key rules
+ * apart from {@code aka_vcts}.
  *
  * <p><b>Which libraries may not be oracles.</b> Authlete {@code sd-jwt} <i>builds</i> the issuer's SD-JWTs (finding F17
  * in {@code docs/design/21-national-id-and-trust-samples.md}) and Nimbus is the issuer's own JWS library, so neither
@@ -213,6 +215,7 @@ public final class IndependentSdJwtVerifier {
     static final List<String> KEY_METHODS = List.of("jwk", "jwe", "jku", "x5t#S256", "osc");
     private static final Pattern NOT_DISCLOSABLE_FINDING = Pattern.compile("Claim '(.*)' cannot be selectively disclosed");
     private static final String DID_JWK_PREFIX = "did:jwk:";
+    private static final String DID_KEY_PREFIX = "did:key:";
     private static final String KB_TYP = "kb+jwt";
     /** iat and nbf may lead the verifier's clock this far: a sample's issuer and its producer test share one host. */
     private static final long CLOCK_SKEW_SECONDS = 60;
@@ -235,7 +238,7 @@ public final class IndependentSdJwtVerifier {
                 "illegalName", "claimExists", "notDisclosable", "nestedSdAlg", "weakSalt", "rejected"));
         codes.put(CHECK_VCT, List.of("missing", "notText"));
         codes.put(CHECK_CNF, List.of("missing", "notObject", "kidOnly", "jwkMalformed", "holderKeyUnresolvable",
-                "privateKey", "notTheHolderKey", "keysDisagree", "multipleMethods"));
+                "privateKey", "notTheHolderKey", "keysDisagree", "multipleMethods", "didKeyUnresolvable"));
         codes.put(CHECK_VALIDITY, List.of("iatNotNumber", "iatFuture", "nbfNotNumber", "nbfFuture", "expNotNumber",
                 "expired", "expBeforeIat", "expBeforeNbf", "outsideCertValidity"));
         codes.put(CHECK_STATUS, List.of("notObject", "noStatusList", "idxNotInteger", "idxNegative", "uriMissing",
@@ -858,16 +861,34 @@ public final class IndependentSdJwtVerifier {
 
         // ---- x5c.noSelfSigned, x5c.leafProfile -------------------------------------------------------------------
 
-        /** No self-signed certificate in {@code x5c} (HAIP: the trust anchor stays out of the credential). */
+        /**
+         * No self-signed certificate in {@code x5c} (HAIP: the trust anchor stays out of the credential). Self-signed is
+         * RFC 5280 3.2's: a self-issued certificate (subject and issuer the same name, 6.1) whose signature verifies under
+         * the key it binds. A self-issued certificate another key signed, such as a CA's key-rollover certificate, is
+         * no anchor and passes (review round 6).
+         */
         String noSelfSigned(Problems problems) {
             for (int i = 0; i < certificates.size(); i++) {
                 X509Certificate certificate = certificates.get(i);
-                if (certificate.getSubjectX500Principal().equals(certificate.getIssuerX500Principal())) {
+                if (selfSigned(certificate)) {
                     problems.add("selfSigned:" + i, "x5c certificate " + i + " (" + certificate.getSubjectX500Principal()
-                            + ") is self-issued (HAIP: the anchor must not be in x5c)");
+                            + ") is self-signed: it names itself as its issuer and its signature verifies under its own "
+                            + "key (RFC 5280 3.2), which makes it an anchor, and HAIP keeps the anchor out of x5c");
                 }
             }
             return certificates.isEmpty() ? "no x5c certificate to inspect" : "no self-signed certificate in x5c";
+        }
+
+        private static boolean selfSigned(X509Certificate certificate) {
+            if (!selfIssued(certificate)) {
+                return false;
+            }
+            try {
+                certificate.verify(certificate.getPublicKey());
+                return true;
+            } catch (GeneralSecurityException | RuntimeException e) {
+                return false;
+            }
         }
 
         /**
@@ -940,16 +961,19 @@ public final class IndependentSdJwtVerifier {
          * The {@code x5c} chain, then its anchor. RFC 7515 4.1.6 has each certificate after the first be "the one used to
          * certify the previous one", and RFC 5280 6.1 holds each such pair to rules that need no anchor, so they run
          * whether one is supplied or not ({@link #chain}). Only the trust decision is the anchor's: without one it is
-         * {@code noAnchorSupplied}, which stands for that decision alone and hides nothing the chain itself shows; with
-         * one, no {@code x5c} certificate is the anchor (HAIP), the last of the rest is issued by it, it is valid, and the
-         * JDK's PKIX validator agrees.
+         * {@code noAnchorSupplied}, which stands for that decision alone and hides nothing the chain itself shows, the
+         * JDK's RFC 5280 6.1 path processing included ({@link #unanchoredPath}, review round 6); with one, no {@code x5c}
+         * certificate is the anchor (HAIP), the last of the rest is issued by it, it is valid, and the JDK's PKIX
+         * validator agrees.
          */
-        String anchor(Problems problems, Optional<X509Certificate> supplied, Instant at) {
+        String anchor(Problems problems, Optional<X509Certificate> supplied, Instant at) throws GeneralSecurityException {
             chain(problems, at);
             if (supplied.isEmpty()) {
+                unanchoredPath(problems, at);
                 problems.add("noAnchorSupplied", "no trust anchor supplied: the chain-to-anchor decision cannot be made "
-                        + "(HAIP keeps the anchor out of x5c, so the verifier must be given it); the x5c certificates' own "
-                        + "chaining and validity were checked without it");
+                        + "(HAIP keeps the anchor out of x5c, so the verifier must be given it); everything else was checked "
+                        + "without it: the x5c certificates' own chaining and validity, and the JDK's RFC 5280 6.1 path "
+                        + "processing of every x5c certificate, the topmost included");
                 return null;
             }
             X509Certificate anchor = supplied.get();
@@ -1041,6 +1065,140 @@ public final class IndependentSdJwtVerifier {
             }
         }
 
+        /**
+         * RFC 5280 6.1 path processing over the {@code x5c} as received when no anchor is supplied (review round 6). The
+         * JDK's PKIX validator processes every certificate of a path but never its trust anchor's extensions, so making
+         * the topmost {@code x5c} certificate the anchor would leave its unknown critical extensions (6.1.4 (o)) and its
+         * name constraints over the certificates below it (6.1.3 (b), (c); 6.1.4 (g)) unchecked. Instead the JDK is
+         * given the topmost certificate's own TBSCertificate, byte for byte, signed by a provisional key whose public
+         * half, under that certificate's own issuer name, is the provisional anchor ({@link #provisionalCopy}). Every
+         * {@code x5c} certificate is then processed as an anchored run processes it, and a failure is reported under the
+         * anchored run's code ({@code pkix:<reason>}). Only the topmost certificate's signature under its real issuer,
+         * which is the trust decision, is left to {@code noAnchorSupplied}. The copy is never seen outside this method.
+         */
+        private void unanchoredPath(Problems problems, Instant at) throws GeneralSecurityException {
+            if (certificates.isEmpty()) {
+                return;
+            }
+            X509Certificate top = certificates.get(certificates.size() - 1);
+            KeyPair provisional = provisionalKey(top.getSigAlgName());
+            List<X509Certificate> path = new ArrayList<>(certificates.subList(0, certificates.size() - 1));
+            path.add(provisionalCopy(top, provisional.getPrivate()));
+            PKIXParameters parameters = new PKIXParameters(Set.of(new TrustAnchor(top.getIssuerX500Principal(),
+                    provisional.getPublic(), null)));
+            parameters.setRevocationEnabled(false);
+            parameters.setDate(Date.from(at));
+            try {
+                CertPathValidator.getInstance("PKIX").validate(CertificateFactory.getInstance("X.509")
+                        .generateCertPath(new ArrayList<java.security.cert.Certificate>(path)), parameters);
+            } catch (CertPathValidatorException e) {
+                problems.add("pkix:" + e.getReason(), "JDK PKIX over the x5c as received, without an anchor (its topmost "
+                        + "certificate processed as a path certificate under a provisional anchor, so only the trust "
+                        + "decision is left out): " + describe(e));
+            }
+        }
+
+        /** One provisional key per signature family, made once: it signs nothing but {@link #provisionalCopy}'s copies. */
+        private static final Map<String, KeyPair> PROVISIONAL_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /**
+         * A key that can produce a signature of {@code signatureAlgorithm} (the JDK's name for the certificate's
+         * signatureAlgorithm): ECDSA's AlgorithmIdentifier names no curve and RSA's no modulus, so any key of the family
+         * does. A family outside ECDSA, RSA (PKCS #1 v1.5 or PSS) and EdDSA throws, which fails the check with
+         * {@code error}, never a pass.
+         */
+        private static KeyPair provisionalKey(String signatureAlgorithm) {
+            String upper = signatureAlgorithm.toUpperCase(java.util.Locale.ROOT);
+            String family = upper.endsWith("WITHECDSA") ? "EC" : upper.contains("RSA") ? "RSA"
+                    : upper.equals("ED25519") || upper.equals("ED448") ? signatureAlgorithm : null;
+            if (family == null) {
+                throw new IllegalStateException("no provisional key for an x5c certificate signed with "
+                        + signatureAlgorithm + ": the unanchored path cannot be processed");
+            }
+            return PROVISIONAL_KEYS.computeIfAbsent(family, name -> {
+                try {
+                    java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance(name);
+                    if (name.equals("EC")) {
+                        generator.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+                    } else if (name.equals("RSA")) {
+                        generator.initialize(2048);
+                    }
+                    return generator.generateKeyPair();
+                } catch (GeneralSecurityException e) {
+                    throw new IllegalStateException("cannot make a provisional " + name + " key: " + describe(e), e);
+                }
+            });
+        }
+
+        /**
+         * {@code certificate}'s TBSCertificate and signatureAlgorithm exactly as received (RFC 5280 4.1), with a
+         * signatureValue made by {@code key}: the same subject, key, validity and extensions, so the certificates below
+         * it chain to it as they chain to the original, and the JDK processes it as a path certificate.
+         */
+        private static X509Certificate provisionalCopy(X509Certificate certificate, java.security.PrivateKey key)
+                throws GeneralSecurityException {
+            byte[] encoded = certificate.getEncoded();
+            byte[] tbs = certificate.getTBSCertificate();
+            int algorithmAt = derHeaderLength(encoded, 0) + tbs.length;
+            byte[] algorithm = Arrays.copyOfRange(encoded, algorithmAt, algorithmAt + derHeaderLength(encoded, algorithmAt)
+                    + derContentLength(encoded, algorithmAt));
+            java.security.Signature signer = java.security.Signature.getInstance(certificate.getSigAlgName());
+            if (certificate.getSigAlgName().equalsIgnoreCase("RSASSA-PSS")) {
+                java.security.AlgorithmParameters parameters = java.security.AlgorithmParameters.getInstance("RSASSA-PSS");
+                try {
+                    parameters.init(certificate.getSigAlgParams());
+                } catch (java.io.IOException e) {
+                    throw new java.security.InvalidAlgorithmParameterException("unreadable RSASSA-PSS parameters", e);
+                }
+                signer.setParameter(parameters.getParameterSpec(java.security.spec.PSSParameterSpec.class));
+            }
+            signer.initSign(key);
+            signer.update(tbs);
+            byte[] signature = signer.sign();
+            byte[] bitString = new byte[signature.length + 1]; // no unused bits
+            System.arraycopy(signature, 0, bitString, 1, signature.length);
+            java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+            body.writeBytes(tbs);
+            body.writeBytes(algorithm);
+            body.writeBytes(der(0x03, bitString));
+            return (X509Certificate) CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(der(0x30, body.toByteArray())));
+        }
+
+        /** A DER TLV: {@code tag}, the definite length (X.690 8.1.3), {@code content}. */
+        private static byte[] der(int tag, byte[] content) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            out.write(tag);
+            if (content.length < 0x80) {
+                out.write(content.length);
+            } else {
+                byte[] length = java.math.BigInteger.valueOf(content.length).toByteArray();
+                int skip = length[0] == 0 ? 1 : 0;
+                out.write(0x80 | (length.length - skip));
+                out.write(length, skip, length.length - skip);
+            }
+            out.writeBytes(content);
+            return out.toByteArray();
+        }
+
+        private static int derHeaderLength(byte[] der, int at) {
+            int first = der[at + 1] & 0xff;
+            return first < 0x80 ? 2 : 2 + (first & 0x7f);
+        }
+
+        private static int derContentLength(byte[] der, int at) {
+            int first = der[at + 1] & 0xff;
+            if (first < 0x80) {
+                return first;
+            }
+            int length = 0;
+            for (int i = 0; i < (first & 0x7f); i++) {
+                length = (length << 8) | (der[at + 2 + i] & 0xff);
+            }
+            return length;
+        }
+
+        /** RFC 5280 6.1: self-issued when the subject and issuer names match (X500Principal equality, 7.1's comparison). */
         private static boolean selfIssued(X509Certificate certificate) {
             return certificate.getSubjectX500Principal().equals(certificate.getIssuerX500Principal());
         }
@@ -1381,25 +1539,39 @@ public final class IndependentSdJwtVerifier {
                     problems.add(arrayElement ? "objectDisclosureInArray" : "arrayDisclosureInSd", "the disclosure "
                             + label(disclosure) + " is referenced from " + (arrayElement ? "a '...' array element" : "an _sd array")
                             + ": object disclosures belong in _sd, array-element disclosures in '...' (RFC 9901 7.1)");
-                } else if (!arrayElement) {
+                }
+                if (!disclosure.isArrayElement()) {
+                    // Review round 6: a disclosure's name is held to every name rule whatever else is wrong with it.
+                    // Before, a collision with a clear copy (claimExists) or a reference from '...' skipped the rules, so a
+                    // never-disclosable name went unrefused and Multipaz's own finding on it was dropped as a nested name.
                     String name = disclosure.getClaimName();
+                    // referenced from an _sd array, the disclosure is a claim of the object that array sits in
+                    boolean claim = !arrayElement;
                     if (name.equals("_sd") || name.equals("...")) {
                         problems.add("illegalName", "a disclosure names the claim " + name + " (RFC 9901 4.2.1)");
-                    } else if (!names.add(name)) {
-                        problems.add("claimExists", "the disclosed claim " + name + " already exists in its object (RFC 9901 7.1)");
-                    } else if (top && NOT_DISCLOSABLE.contains(name)) {
-                        problems.add("notDisclosable", "the credential discloses " + name + " selectively; SD-JWT VC keeps "
-                                + NOT_DISCLOSABLE + " in the clear");
-                        refused.add(name);
-                        clearClaim = name;
-                    } else if (top && name.equals(SECURITY_CRITICAL_AUD)) {
-                        problems.add("notDisclosable", "the credential discloses aud selectively; RFC 9901 9.7 names it "
-                                + "security critical (only individual entries of an aud array MAY be disclosable)");
-                        refused.add(name);
-                    } else if (name.equals(SD_ALG)) {
-                        problems.add("notDisclosable", "a disclosure carries _sd_alg, which RFC 9901 4.1.1 keeps at the top "
-                                + "level of the payload as issued and out of every nested object");
-                        refused.add(name);
+                    } else {
+                        boolean collides = claim && !names.add(name);
+                        if (collides) {
+                            problems.add("claimExists", "the disclosed claim " + name + " already exists in its object "
+                                    + "(RFC 9901 7.1)");
+                        }
+                        String beside = collides ? ", beside its clear copy" : "";
+                        if (claim && top && NOT_DISCLOSABLE.contains(name)) {
+                            problems.add("notDisclosable", "the credential discloses " + name + " selectively" + beside
+                                    + "; SD-JWT VC keeps " + NOT_DISCLOSABLE + " in the clear");
+                            refused.add(name);
+                            clearClaim = name;
+                        } else if (claim && top && name.equals(SECURITY_CRITICAL_AUD)) {
+                            problems.add("notDisclosable", "the credential discloses aud selectively" + beside + "; RFC "
+                                    + "9901 9.7 names it security critical (only individual entries of an aud array MAY be "
+                                    + "disclosable)");
+                            refused.add(name);
+                        } else if (name.equals(SD_ALG)) {
+                            problems.add("notDisclosable", "the credential discloses _sd_alg selectively" + beside
+                                    + (claim ? "" : ", from an array element") + "; RFC 9901 4.1.1 keeps it at the top level "
+                                    + "of the payload as issued and out of every nested object");
+                            refused.add(name);
+                        }
                     }
                 }
                 if (within != null) {
@@ -1480,8 +1652,10 @@ public final class IndependentSdJwtVerifier {
          * RFC 7800 3.1: {@code cnf} "MUST represent only a single proof-of-possession key". More than one of
          * {@link #KEY_METHODS} is {@code multipleMethods}. Beside a {@code jwk} member, a {@code did:jwk} {@code kid} is
          * decoded and held to the holder-key checks (a private key in it is {@code privateKey}, I3, even beside an
-         * unreadable {@code jwk}) and, unless it is the readable {@code jwk}'s public key, is {@code keysDisagree}. Any
-         * other {@code kid} only identifies the {@code jwk} (RFC 7517 4.5). Without a {@code jwk} member the bound key is
+         * unreadable {@code jwk}) and, unless it is the readable {@code jwk}'s public key, is {@code keysDisagree}; so is a
+         * {@code did:key} kid ({@link #didKey}; review round 6), and one this verifier cannot decode is the declarable
+         * {@code didKeyUnresolvable}. Keys are compared by RFC 7638 thumbprint ({@link #sameKey}). Any other {@code kid}
+         * only identifies the {@code jwk} (RFC 7517 4.5). Without a {@code jwk} member the bound key is
          * the {@code did:jwk} kid's, and any of {@link #KEY_METHODS} beside it names key material of its own that cannot
          * be shown to be that key offline ({@code jku} with a {@code kid} selects a key of its set, RFC 7800 3.5), so it
          * is {@code keysDisagree} too. A {@code jkt} (RFC 9449 6.1) that is not the RFC 7638 thumbprint of the bound key,
@@ -1519,11 +1693,41 @@ public final class IndependentSdJwtVerifier {
                     // beside an unreadable jwk the kid binds nothing (cnf:jwkMalformed), but its private key is published
                     holderKeyChecks(problems, named, null, where);
                 }
-                if (jwk != null && (named == null || !named.toPublicJWK().equals(jwk.toPublicJWK()))) {
+                if (jwk != null && (named == null || !sameKey(named, jwk))) {
                     problems.add("keysDisagree", where + (named == null ? " names no key this verifier can decode"
                             : " names another key") + ": cnf would represent two proof-of-possession keys, which RFC 7800 "
                             + "3.1 forbids");
                 }
+            } else if (kid != null && kid.startsWith(DID_KEY_PREFIX) && jwk != null) {
+                // review round 6: Certify issues did:key holder kids (DIDkeysProofManager), so one is decoded like a
+                // did:jwk; a did:key carries a public key only, so it can never be privateKey
+                DidKey named = didKey(kid);
+                String where = "the did:key in cnf.kid " + shorten(kid) + " beside cnf.jwk";
+                if (named.key() == null) {
+                    problems.add("didKeyUnresolvable", where + " names no key this verifier decodes (" + named.problem()
+                            + "; it decodes a base58btc multibase key with the multicodec of P-256, 0x1200, or Ed25519, "
+                            + "0xed), so it cannot be shown to be cnf.jwk's key: cnf may represent a second "
+                            + "proof-of-possession key (RFC 7800 3.1)");
+                } else {
+                    holderKeyChecks(problems, named.key(), holder, where);
+                    if (!sameKey(named.key(), jwk)) {
+                        problems.add("keysDisagree", where + " names another key: cnf would represent two "
+                                + "proof-of-possession keys, which RFC 7800 3.1 forbids");
+                    }
+                }
+            }
+        }
+
+        /**
+         * RFC 7638: two JWKs name the same public key when their SHA-256 thumbprints, over the required members only,
+         * are equal; a {@code kid}, {@code alg}, {@code use} or {@code key_ops} beside the key changes nothing (RFC 7800
+         * 3.1 binds a key, not a JWK's metadata; review round 6, where {@code JWK.equals} compared the metadata too).
+         */
+        static boolean sameKey(JWK a, JWK b) {
+            try {
+                return a != null && b != null && a.computeThumbprint().equals(b.computeThumbprint());
+            } catch (Exception e) {
+                return false;
             }
         }
 
@@ -1558,7 +1762,7 @@ public final class IndependentSdJwtVerifier {
                 problems.add("privateKey", where + " carries a private key (d): a verifier could sign as the holder, and no "
                         + ".gaps line may declare this (invariant I3)");
             }
-            if (holder != null && !named.toPublicJWK().equals(holder.toPublicJWK())) {
+            if (holder != null && !sameKey(named, holder)) {
                 problems.add("notTheHolderKey", where + " is not the holder key the issuance proof carried");
             }
         }
@@ -1620,6 +1824,114 @@ public final class IndependentSdJwtVerifier {
             } catch (Exception e) {
                 return null;
             }
+        }
+
+        /** The key a {@code did:key} names, or why this verifier cannot read one ({@code key} null). */
+        record DidKey(JWK key, String problem) {}
+
+        /**
+         * The public key a {@code did:key} names (W3C CCG did:key method): after {@code did:key:}, the multibase
+         * base58btc prefix {@code z}, then the unsigned-varint multicodec and the key bytes. Two multicodecs are read:
+         * Ed25519 ({@code 0xed}, 32 bytes, RFC 8032) and P-256 ({@code 0x1200}, the 33-byte compressed point, SEC 1
+         * 2.3.4). Anything else, another multibase, another multicodec (secp256k1, P-384, RSA, ...) or bytes that are no
+         * such key, is named in {@code problem}. A DID URL's path, query and fragment are not part of the key.
+         */
+        static DidKey didKey(String kid) {
+            String identifier = kid.substring(DID_KEY_PREFIX.length()).split("[#?/]", 2)[0];
+            if (!identifier.startsWith("z")) {
+                return new DidKey(null, "the method-specific identifier " + shorten(identifier) + " is not base58btc "
+                        + "multibase (prefix z)");
+            }
+            byte[] bytes = base58(identifier.substring(1));
+            if (bytes == null) {
+                return new DidKey(null, "the multibase value is not base58btc");
+            }
+            long codec = 0;
+            int at = 0;
+            for (int shift = 0; ; shift += 7) {
+                if (at >= bytes.length || shift > 56) {
+                    return new DidKey(null, "the value carries no complete multicodec varint");
+                }
+                int next = bytes[at++] & 0xff;
+                codec |= (long) (next & 0x7f) << shift;
+                if ((next & 0x80) == 0) {
+                    break;
+                }
+            }
+            byte[] key = Arrays.copyOfRange(bytes, at, bytes.length);
+            try {
+                if (codec == 0xed && key.length == 32) {
+                    return new DidKey(new com.nimbusds.jose.jwk.OctetKeyPair.Builder(com.nimbusds.jose.jwk.Curve.Ed25519,
+                            com.nimbusds.jose.util.Base64URL.encode(key)).build(), null);
+                }
+                if (codec == 0x1200 && key.length == 33 && (key[0] == 0x02 || key[0] == 0x03)) {
+                    JWK point = p256(key);
+                    return point != null ? new DidKey(point, null)
+                            : new DidKey(null, "the P-256 compressed point is not on the curve");
+                }
+            } catch (RuntimeException e) {
+                return new DidKey(null, "the key bytes are no key: " + describe(e));
+            }
+            return new DidKey(null, (codec == 0xed || codec == 0x1200 ? "a " + key.length + "-byte key for multicodec 0x"
+                    : "the multicodec 0x") + Long.toHexString(codec) + (codec == 0xed || codec == 0x1200
+                    ? ", not the encoding the did:key method gives it" : " is not P-256 (0x1200) or Ed25519 (0xed)"));
+        }
+
+        private static final String BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+        /** base58btc (the Bitcoin alphabet; each leading '1' a zero byte), or null when {@code text} is not base58. */
+        static byte[] base58(String text) {
+            java.math.BigInteger value = java.math.BigInteger.ZERO;
+            int zeros = 0;
+            for (int i = 0; i < text.length(); i++) {
+                int digit = BASE58.indexOf(text.charAt(i));
+                if (digit < 0) {
+                    return null;
+                }
+                if (digit == 0 && value.signum() == 0) {
+                    zeros++;
+                }
+                value = value.multiply(java.math.BigInteger.valueOf(58)).add(java.math.BigInteger.valueOf(digit));
+            }
+            byte[] magnitude = value.signum() == 0 ? new byte[0] : value.toByteArray();
+            int skip = magnitude.length > 0 && magnitude[0] == 0 ? 1 : 0; // the sign byte toByteArray may add
+            byte[] out = new byte[zeros + magnitude.length - skip];
+            System.arraycopy(magnitude, skip, out, zeros, magnitude.length - skip);
+            return out;
+        }
+
+        /**
+         * The P-256 key a compressed point names (SEC 1 2.3.4): y is the square root of x^3 + ax + b modulo p (p is 3
+         * mod 4, so the root is the (p+1)/4 power) whose parity the prefix gives (0x02 even, 0x03 odd). The curve's
+         * parameters are the JDK's ({@code Curve.P_256.toECParameterSpec()}); null when x names no point on it.
+         */
+        static JWK p256(byte[] compressed) {
+            java.security.spec.ECParameterSpec spec = com.nimbusds.jose.jwk.Curve.P_256.toECParameterSpec();
+            java.math.BigInteger p = ((java.security.spec.ECFieldFp) spec.getCurve().getField()).getP();
+            java.math.BigInteger x = new java.math.BigInteger(1, Arrays.copyOfRange(compressed, 1, compressed.length));
+            if (x.compareTo(p) >= 0) {
+                return null;
+            }
+            java.math.BigInteger rhs = x.pow(3).add(spec.getCurve().getA().multiply(x)).add(spec.getCurve().getB()).mod(p);
+            java.math.BigInteger y = rhs.modPow(p.add(java.math.BigInteger.ONE).shiftRight(2), p);
+            if (!y.multiply(y).mod(p).equals(rhs)) {
+                return null;
+            }
+            if (y.testBit(0) != (compressed[0] == 0x03)) {
+                y = p.subtract(y);
+            }
+            return new com.nimbusds.jose.jwk.ECKey.Builder(com.nimbusds.jose.jwk.Curve.P_256,
+                    com.nimbusds.jose.util.Base64URL.encode(fixedWidth(x)),
+                    com.nimbusds.jose.util.Base64URL.encode(fixedWidth(y))).build();
+        }
+
+        /** A P-256 coordinate as RFC 7518 6.2.1.2 writes it: 32 bytes, big-endian, leading zeros kept. */
+        private static byte[] fixedWidth(java.math.BigInteger coordinate) {
+            byte[] bytes = coordinate.toByteArray();
+            byte[] out = new byte[32];
+            int length = Math.min(bytes.length, 32);
+            System.arraycopy(bytes, bytes.length - length, out, 32 - length, length);
+            return out;
         }
 
         /** iat, nbf and exp when present, at the verification time: issued and valid now, exp after iat and nbf. */

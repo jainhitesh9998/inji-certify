@@ -8,10 +8,14 @@ package io.mosip.certify.testkit.sdjwt;
 import com.nimbusds.jose.jwk.JWK;
 import io.mosip.certify.testkit.mdoc.AcceptedGaps;
 import io.mosip.certify.testkit.mdoc.VerificationReport;
+import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.DERUTF8String;
 import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralSubtree;
 import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.asn1.x509.NameConstraints;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -180,8 +184,10 @@ class SdJwtVerifierRulesTest {
                 fixture.leaf) + "~";
         VerificationReport report = verifier.verify(credential, fixture.holder.toPublicJWK(), Optional.empty(),
                 Optional.of(fixture.present(credential, at)), at, Options.strict());
+        // review round 6: the JDK's path processing runs without an anchor too, and gives the anchored run's code
         assertEquals(List.of("x5c.anchor:issuerNameMismatch", "x5c.anchor:issuerNotCa",
-                "x5c.anchor:issuerSignatureInvalid", "x5c.anchor:noAnchorSupplied"), failures(report), report.toString());
+                "x5c.anchor:issuerSignatureInvalid", "x5c.anchor:noAnchorSupplied", "x5c.anchor:pkix:INVALID_KEY_USAGE"),
+                failures(report), report.toString());
         AcceptedGaps noAnchor = IndependentSdJwtVerifier.parseGaps(
                 "x5c.anchor:noAnchorSupplied # existing keymanager gap\n", "current.gaps");
         AssertionError hidden = assertThrows(AssertionError.class, () -> noAnchor.assertMatches(report, "unrelated-chain"),
@@ -193,7 +199,8 @@ class SdJwtVerifierRulesTest {
         // with the anchor the chain defects keep their codes, beside the anchor's own
         List<String> anchored = codes(fixture, credential, Optional.of(fixture.ca));
         assertTrue(anchored.containsAll(List.of("x5c.anchor:issuerNameMismatch", "x5c.anchor:issuerNotCa",
-                "x5c.anchor:issuerSignatureInvalid", "x5c.anchor:notAnchored")), anchored.toString());
+                "x5c.anchor:issuerSignatureInvalid", "x5c.anchor:notAnchored", "x5c.anchor:pkix:INVALID_KEY_USAGE")),
+                anchored.toString());
     }
 
     /**
@@ -216,19 +223,23 @@ class SdJwtVerifierRulesTest {
         // RFC 5280 6.1.3 (a)(1): the names chain, but another key signed (an impostor named like the issuer)
         X509Certificate impostor = intermediate(SdJwtFixture.keyPair(), "CN=Fixture Intermediate", SdJwtFixture.keyPair(),
                 "CN=Elsewhere", 0);
-        assertEquals(List.of("x5c.anchor:issuerSignatureInvalid", "x5c.anchor:noAnchorSupplied"),
-                chainCodes(fixture, leafKey, Optional.empty(), at, leaf, impostor));
+        assertEquals(List.of("x5c.anchor:issuerSignatureInvalid", "x5c.anchor:noAnchorSupplied",
+                "x5c.anchor:pkix:INVALID_SIGNATURE"), chainCodes(fixture, leafKey, Optional.empty(), at, leaf, impostor),
+                "review round 6: the JDK's path processing runs without an anchor too");
         // (a)(4): the issuer's key signed, but the leaf names another issuer
         X509Certificate misnamed = chainLeaf(leafKey, intermediateKey, "CN=Somebody Else");
-        assertEquals(List.of("x5c.anchor:issuerNameMismatch", "x5c.anchor:noAnchorSupplied"),
-                chainCodes(fixture, leafKey, Optional.empty(), at, misnamed, intermediate));
+        assertEquals(List.of("x5c.anchor:issuerNameMismatch", "x5c.anchor:noAnchorSupplied",
+                "x5c.anchor:pkix:NAME_CHAINING"), chainCodes(fixture, leafKey, Optional.empty(), at, misnamed, intermediate));
+        assertAnchoredAlsoReports(fixture, leafKey, "x5c.anchor:pkix:NAME_CHAINING", misnamed, intermediate);
 
         // 6.1.4 (k): an issuer without basicConstraints cA TRUE; (n): one whose keyUsage omits keyCertSign
         X509Certificate noBasicConstraints = SdJwtFixture.issue(intermediateKey, "CN=Fixture Intermediate", fixture.caKey,
                 "CN=Fixture CA", builder -> builder.addExtension(Extension.keyUsage, true,
                         new KeyUsage(KeyUsage.keyCertSign)));
         VerificationReport notCa = chainReport(fixture, leafKey, Optional.empty(), at, leaf, noBasicConstraints);
-        assertEquals(List.of("x5c.anchor:issuerNotCa", "x5c.anchor:noAnchorSupplied"), failures(notCa), notCa.toString());
+        assertEquals(List.of("x5c.anchor:issuerNotCa", "x5c.anchor:noAnchorSupplied", "x5c.anchor:pkix:NOT_CA_CERT"),
+                failures(notCa), notCa.toString());
+        assertAnchoredAlsoReports(fixture, leafKey, "x5c.anchor:pkix:NOT_CA_CERT", leaf, noBasicConstraints);
         assertProblem(notCa, IndependentSdJwtVerifier.CHECK_ANCHOR, "issuerNotCa", "6.1.4 (k)", "cA");
         X509Certificate noCertSign = SdJwtFixture.issue(intermediateKey, "CN=Fixture Intermediate", fixture.caKey,
                 "CN=Fixture CA", builder -> {
@@ -236,7 +247,9 @@ class SdJwtVerifierRulesTest {
                     builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
                 });
         VerificationReport noSign = chainReport(fixture, leafKey, Optional.empty(), at, leaf, noCertSign);
-        assertEquals(List.of("x5c.anchor:issuerNotCa", "x5c.anchor:noAnchorSupplied"), failures(noSign), noSign.toString());
+        assertEquals(List.of("x5c.anchor:issuerNotCa", "x5c.anchor:noAnchorSupplied", "x5c.anchor:pkix:INVALID_KEY_USAGE"),
+                failures(noSign), noSign.toString());
+        assertAnchoredAlsoReports(fixture, leafKey, "x5c.anchor:pkix:INVALID_KEY_USAGE", leaf, noCertSign);
         assertProblem(noSign, IndependentSdJwtVerifier.CHECK_ANCHOR, "issuerNotCa", "6.1.4 (n)", "keyCertSign");
 
         // (l), (m): a second intermediate below one whose pathLenConstraint is 0
@@ -244,16 +257,19 @@ class SdJwtVerifierRulesTest {
         X509Certificate second = intermediate(secondKey, "CN=Fixture Intermediate 2", intermediateKey,
                 "CN=Fixture Intermediate", 0);
         X509Certificate deepLeaf = chainLeaf(leafKey, secondKey, "CN=Fixture Intermediate 2");
-        assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:pathLenExceeded"),
+        assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:pathLenExceeded", "x5c.anchor:pkix:PATH_TOO_LONG"),
                 chainCodes(fixture, leafKey, Optional.empty(), at, deepLeaf, second, intermediate));
+        assertAnchoredAlsoReports(fixture, leafKey, "x5c.anchor:pkix:PATH_TOO_LONG", deepLeaf, second, intermediate);
         X509Certificate roomier = intermediate(intermediateKey, "CN=Fixture Intermediate", fixture.caKey, "CN=Fixture CA", 1);
         assertEquals(List.of("x5c.anchor:noAnchorSupplied"),
                 chainCodes(fixture, leafKey, Optional.empty(), at, deepLeaf, second, roomier), "pathLenConstraint 1 admits it");
 
         // 6.1.3 (a)(2): every x5c certificate is valid at the verification time, anchor or not
         Instant later = at.plus(800, ChronoUnit.DAYS);
-        assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:notValidAt:0", "x5c.anchor:notValidAt:1"),
-                chainCodes(fixture, leafKey, Optional.empty(), later, leaf, intermediate));
+        assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:notValidAt:0", "x5c.anchor:notValidAt:1",
+                "x5c.anchor:pkix:EXPIRED"), chainCodes(fixture, leafKey, Optional.empty(), later, leaf, intermediate));
+        assertTrue(chainCodes(fixture, leafKey, Optional.of(fixture.ca), later, leaf, intermediate)
+                .contains("x5c.anchor:pkix:EXPIRED"), "the anchored run's code");
 
         // the profile and validity codes are declarable, like the leaf's; the break of the chain itself is not
         assertEquals(Set.of("x5c.anchor:issuerNotCa", "x5c.anchor:pathLenExceeded", "x5c.anchor:notValidAt:1"),
@@ -264,6 +280,13 @@ class SdJwtVerifierRulesTest {
                     .parseGaps("x5c.anchor:" + code + " # a reason\n", "s.gaps"), code);
             assertTrue(declared.getMessage().contains("can never be a .gaps line"), declared.getMessage());
         }
+    }
+
+    /** The same x5c anchored at the fixture root gives the code the unanchored run gave (review round 6). */
+    void assertAnchoredAlsoReports(SdJwtFixture fixture, KeyPair leafKey, String code, X509Certificate... x5c)
+            throws Exception {
+        List<String> anchored = chainCodes(fixture, leafKey, Optional.of(fixture.ca), at, x5c);
+        assertTrue(anchored.contains(code), "anchored: " + anchored);
     }
 
     /** A CA certificate (basicConstraints cA TRUE with {@code pathLength}, keyCertSign) for {@code key}. */
@@ -1275,6 +1298,374 @@ class SdJwtVerifierRulesTest {
                 at, null, claims -> claims.put("aud", new JSONArray().put("https://someone.example.org")
                         .put("https://else.example.org"))), Options.strict()),
                 "an array without this verifier (two members: Nimbus writes a one-member aud as a string)");
+    }
+
+    // ---- review round 6 ------------------------------------------------------------------------------------------
+
+    /**
+     * Review round 6, major 1 (both reviewers): a claim kept in the clear, disclosed a second time beside its clear copy,
+     * reported only {@code claimExists} and {@code rejected}, both declarable: the walk tested the collision before the
+     * name rules, so the name was never refused, and Multipaz's own "cannot be selectively disclosed" finding was then
+     * dropped as a nested name. The name rules run whatever else is wrong with the disclosure (SD-JWT VC -28 2.2.2.3;
+     * RFC 9901 4.1.1, 7.1, 9.7), so {@code notDisclosable} is reported beside {@code claimExists}.
+     */
+    @Test
+    void aClearClaimDisclosedBesideItsClearCopyIsStillNotDisclosable() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        long now = at.getEpochSecond();
+        Map<String, Object[]> claims = new LinkedHashMap<>(); // the name, its clear value and the disclosed one
+        claims.put("iss", new Object[] {SdJwtFixture.ISS, "https://evil.example.org"});
+        claims.put("vct", new Object[] {SdJwtFixture.VCT, "https://evil.example.org/vct"});
+        claims.put("exp", new Object[] {now + 3600, now + 3650 * 86400L});
+        claims.put("cnf", new Object[] {holderCnf(fixture), holderCnf(other)});
+        claims.put("status", new Object[] {statusList(1, "https://issuer.example.org/status/1"),
+                statusList(2, "https://evil.example.org/status/2")});
+        claims.put("vct#integrity", new Object[] {"sha256-WjQ0x3uMEkKJW4kSnrkNbCpqsHL5IOpSrHB0ry/ZKGU=",
+                "sha256-AAAAx3uMEkKJW4kSnrkNbCpqsHL5IOpSrHB0ry/ZKGU="});
+        claims.put("nbf", new Object[] {now - 60, now - 3600});
+        claims.put("aka_vcts", new Object[] {new JSONArray().put("https://issuer.example.org/vct/older"),
+                new JSONArray().put("https://evil.example.org/vct")});
+        claims.put("aud", new Object[] {"https://verifier.example.org/clear", "https://evil.example.org"});
+        claims.put("_sd_alg", new Object[] {"sha-256", "sha-512"});
+        // the names Multipaz 0.102.0 refuses by name (the others are -28's only), whose finding now counts
+        Set<String> multipazRefuses = Set.of("iss", "exp", "nbf", "cnf", "aud", "_sd_alg");
+        claims.forEach((name, values) -> {
+            try {
+                String disclosure = SdJwtFixture.disclosure(name, values[1]);
+                String credential = fixture.issue(fixture.claims().put(name, values[0])
+                        .put("_sd", new JSONArray().put(SdJwtFixture.digest(disclosure))), disclosure);
+                VerificationReport report = verify(fixture, credential, Optional.of(fixture.ca), Options.strict());
+                List<String> reported = failures(report);
+                assertTrue(reported.containsAll(List.of("sdjwt.disclosures:claimExists",
+                        "sdjwt.disclosures:notDisclosable")), name + " beside its clear copy: " + report);
+                assertProblem(report, CHECK_DISCLOSURES, "notDisclosable", "the credential discloses " + name
+                        + " selectively", name + ": the verifier's own walk refuses the name");
+                if (multipazRefuses.contains(name)) {
+                    assertProblem(report, CHECK_DISCLOSURES, "notDisclosable", "Multipaz validateVc: ",
+                            name + ": Multipaz's finding is no longer dropped as a nested name");
+                }
+                assertNotAcceptedUnderTheRest(report, name, "sdjwt.disclosures:notDisclosable");
+            } catch (Exception e) {
+                throw new IllegalStateException(name, e);
+            }
+        });
+        // the reviewers' input exactly: cnf {jwk: A} in the clear, a disclosed cnf {jwk: B}, presented by A
+        String cnfB = SdJwtFixture.disclosure("cnf", holderCnf(other));
+        String credential = fixture.issue(fixture.claims().put("_sd", new JSONArray().put(SdJwtFixture.digest(cnfB))), cnfB);
+        assertEquals(List.of("sdjwt.disclosures:claimExists", "sdjwt.disclosures:notDisclosable",
+                "sdjwt.disclosures:rejected"), failures(fixture, credential, Options.strict()));
+        // and wherever the disclosure is referenced from: an object disclosure named _sd_alg in an array element
+        String sdAlg = SdJwtFixture.disclosure("_sd_alg", "sha-512");
+        VerificationReport inArray = verify(fixture, fixture.issue(fixture.claims().put("nationalities", new JSONArray()
+                .put(new JSONObject().put("...", SdJwtFixture.digest(sdAlg)))), sdAlg), Optional.of(fixture.ca),
+                Options.strict());
+        assertTrue(failures(inArray).containsAll(List.of("sdjwt.disclosures:notDisclosable",
+                "sdjwt.disclosures:objectDisclosureInArray")), inArray.toString());
+    }
+
+    static JSONObject statusList(int index, String uri) {
+        return new JSONObject().put("status_list", new JSONObject().put("idx", index).put("uri", uri));
+    }
+
+    /** A sidecar that declares every declarable code {@code report} carries still refuses it, naming {@code code}. */
+    static void assertNotAcceptedUnderTheRest(VerificationReport report, String sample, String code) {
+        StringBuilder gaps = new StringBuilder();
+        failures(report).stream().filter(reported -> !IndependentSdJwtVerifier.NEVER_DECLARABLE.contains(reported))
+                .forEach(reported -> gaps.append(reported).append(" # declared to prove nothing else hides it\n"));
+        AcceptedGaps declared = IndependentSdJwtVerifier.parseGaps(gaps.toString(), sample + ".gaps");
+        AssertionError refused = assertThrows(AssertionError.class, () -> declared.assertMatches(report, sample),
+                sample + ": " + report);
+        assertTrue(refused.getMessage().contains("not an accepted gap of " + sample + ": " + code), refused.getMessage());
+    }
+
+    /**
+     * Review round 6, major 2 (GPT-6.1 Sol): with no anchor, an RFC 5280 6.1 failure the supplied chain itself shows was
+     * hidden behind the declarable {@code noAnchorSupplied}: an intermediate whose name constraints exclude the leaf's
+     * dNSName (6.1.3 (b), (c)) and one with an unknown critical extension (6.1.4 (o)) gave {@code pkix:INVALID_NAME} and
+     * {@code pkix:UNRECOGNIZED_CRIT_EXT} anchored, and only {@code noAnchorSupplied} without the anchor. The path is now
+     * processed without an anchor too, every x5c certificate the top one included, with the anchored run's codes;
+     * {@code noAnchorSupplied} stands for the trust decision alone, and the anchored results are unchanged.
+     */
+    @Test
+    void pathValidationRunsOverTheX5cWithoutAnAnchor() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        Map<String, SdJwtFixture.Extensions> intermediates = new LinkedHashMap<>();
+        intermediates.put("pkix:INVALID_NAME", builder -> builder.addExtension(Extension.nameConstraints, true,
+                new NameConstraints(new GeneralSubtree[] {new GeneralSubtree(new GeneralName(GeneralName.dNSName,
+                        "permitted.example"))}, null)));
+        intermediates.put("pkix:UNRECOGNIZED_CRIT_EXT", builder -> builder.addExtension(
+                new ASN1ObjectIdentifier("1.3.6.1.4.1.55555.42"), true, new DERUTF8String("must-understand")));
+        for (Map.Entry<String, SdJwtFixture.Extensions> entry : intermediates.entrySet()) {
+            KeyPair intermediateKey = SdJwtFixture.keyPair();
+            X509Certificate intermediate = SdJwtFixture.issue(intermediateKey, "CN=Fixture Intermediate", fixture.caKey,
+                    "CN=Fixture CA", builder -> {
+                        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+                        builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
+                        entry.getValue().add(builder);
+                    });
+            KeyPair leafKey = SdJwtFixture.keyPair();
+            X509Certificate leaf = SdJwtFixture.issue(leafKey, "CN=Fixture Issuer", intermediateKey,
+                    "CN=Fixture Intermediate", builder -> {
+                        builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+                        SdJwtFixture.sans(builder, "issuer.example.org", SdJwtFixture.ISS);
+                    });
+            String code = "x5c.anchor:" + entry.getKey();
+            VerificationReport unanchored = chainReport(fixture, leafKey, Optional.empty(), at, leaf, intermediate);
+            assertEquals(List.of("x5c.anchor:noAnchorSupplied", code), failures(unanchored), unanchored.toString());
+            AcceptedGaps noAnchor = IndependentSdJwtVerifier.parseGaps("x5c.anchor:noAnchorSupplied # keymanager: G13\n",
+                    "unanchored.gaps");
+            AssertionError hidden = assertThrows(AssertionError.class, () -> noAnchor.assertMatches(unanchored, "unanchored"));
+            assertTrue(hidden.getMessage().contains("not an accepted gap of unanchored: " + code), hidden.getMessage());
+            assertEquals(List.of(code), chainCodes(fixture, leafKey, Optional.of(fixture.ca), at, leaf, intermediate),
+                    "the same chain anchored at the root: unchanged");
+        }
+        // the top certificate is processed too when it is the only one: an unknown critical extension in the leaf
+        KeyPair leafKey = SdJwtFixture.keyPair();
+        X509Certificate critical = SdJwtFixture.issue(leafKey, "CN=Fixture Issuer", fixture.caKey, "CN=Fixture CA",
+                builder -> {
+                    builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+                    builder.addExtension(new ASN1ObjectIdentifier("1.3.6.1.4.1.55555.42"), true,
+                            new DERUTF8String("must-understand"));
+                    SdJwtFixture.sans(builder, null, SdJwtFixture.ISS);
+                });
+        assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:pkix:UNRECOGNIZED_CRIT_EXT"),
+                chainCodes(fixture, leafKey, Optional.empty(), at, critical));
+        assertEquals(List.of("x5c.anchor:pkix:UNRECOGNIZED_CRIT_EXT"),
+                chainCodes(fixture, leafKey, Optional.of(fixture.ca), at, critical));
+        // name constraints that admit the leaf's names, and a sound chain, report the trust decision alone
+        KeyPair intermediateKey = SdJwtFixture.keyPair();
+        X509Certificate admits = SdJwtFixture.issue(intermediateKey, "CN=Fixture Intermediate", fixture.caKey,
+                "CN=Fixture CA", builder -> {
+                    builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+                    builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
+                    builder.addExtension(Extension.nameConstraints, true, new NameConstraints(new GeneralSubtree[] {
+                            new GeneralSubtree(new GeneralName(GeneralName.dNSName, "example.org"))}, null));
+                });
+        X509Certificate admitted = SdJwtFixture.issue(leafKey, "CN=Fixture Issuer", intermediateKey,
+                "CN=Fixture Intermediate", builder -> {
+                    builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+                    SdJwtFixture.sans(builder, "issuer.example.org", SdJwtFixture.ISS);
+                });
+        assertEquals(List.of("x5c.anchor:noAnchorSupplied"), chainCodes(fixture, leafKey, Optional.empty(), at,
+                admitted, admits));
+        assertEquals(List.of(), chainCodes(fixture, leafKey, Optional.of(fixture.ca), at, admitted, admits));
+    }
+
+    /**
+     * Review round 6, major 3 (GPT-6.1 Sol): keys were compared with {@code JWK.equals}, which compares optional members
+     * too, so a {@code cnf.jwk} that is the holder's key plus a {@code kid}, {@code alg}, {@code use} or {@code key_ops}
+     * failed the never-declarable {@code cnf:notTheHolderKey}, and beside a {@code did:jwk} of the same key
+     * {@code cnf:keysDisagree}. A public key is its RFC 7638 thumbprint over the required members (RFC 7800 3.1 binds a
+     * key, not a JWK's metadata).
+     */
+    @Test
+    void aKeyIsItsRfc7638ThumbprintNotItsMetadata() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        String plainDid = did(fixture.holder.toPublicJWK());
+        for (Object[] metadata : new Object[][] {{"kid", "holder-key-1"}, {"alg", "ES256"}, {"use", "sig"},
+                {"key_ops", new JSONArray().put("verify")}}) {
+            JSONObject jwk = new JSONObject(fixture.holder.toPublicJWK().toJSONString()).put((String) metadata[0], metadata[1]);
+            assertEquals(List.of(), failures(presented(fixture, fixture.holder, new JSONObject().put("jwk", jwk))),
+                    metadata[0] + " in cnf.jwk names the same key");
+            assertEquals(List.of(), failures(presented(fixture, fixture.holder, new JSONObject().put("jwk", jwk)
+                    .put("kid", plainDid))), metadata[0] + " in cnf.jwk beside a did:jwk of the same key without it");
+            String didWithMetadata = "did:jwk:" + SdJwtFixture.base64Url(jwk.toString().getBytes(StandardCharsets.UTF_8));
+            assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture)
+                    .put("kid", didWithMetadata))), metadata[0] + " in the did:jwk beside a plain cnf.jwk");
+            JSONObject otherJwk = new JSONObject(other.holder.toPublicJWK().toJSONString())
+                    .put((String) metadata[0], metadata[1]);
+            assertEquals(List.of("cnf:notTheHolderKey", "sdjwt.kb:multipaz", "sdjwt.kb:signatureInvalid"),
+                    failures(presented(fixture, fixture.holder, new JSONObject().put("jwk", otherJwk))),
+                    "another key with the same metadata is another key");
+            assertEquals(List.of("cnf:keysDisagree", "cnf:notTheHolderKey"), failures(presented(fixture, fixture.holder,
+                    new JSONObject().put("jwk", jwk).put("kid", did(other.holder.toPublicJWK())))),
+                    "a did:jwk of another key beside the holder's jwk with metadata");
+        }
+        // the issuance proof's key with metadata of its own (a kid, a use) is still the key cnf.jwk names
+        JWK proofKey = new com.nimbusds.jose.jwk.ECKey.Builder(fixture.holder.toPublicJWK()).keyID("proof-key-7")
+                .keyUse(com.nimbusds.jose.jwk.KeyUse.SIGNATURE).build();
+        String credential = fixture.credential();
+        assertEquals(List.of(), failures(verifier.verify(credential, proofKey, Optional.of(fixture.ca),
+                Optional.of(fixture.present(credential, at)), at, Options.strict())));
+    }
+
+    /**
+     * Review round 6, minor 4 (GPT-6.1 Sol), and nit 6 (both reviewers). A self-issued rollover certificate (the CA's
+     * name, its new key, signed by its old key) is self-issued but not self-signed: RFC 5280 3.2 calls a certificate
+     * self-signed when its signature verifies under the key it binds, and only that is the anchor HAIP keeps out of
+     * x5c. It was refused as {@code selfSigned:1} on the name alone, though the JDK's PKIX accepts the chain. It also
+     * sits between the leaf and a CA whose pathLenConstraint is 0, which admits it: a self-issued certificate is not
+     * counted (RFC 5280 6.1.4 (l)), so counting it would be {@code pathLenExceeded}.
+     */
+    @Test
+    void aSelfIssuedRolloverCertificateIsNotSelfSignedAndNotCountedAgainstPathLen() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        KeyPair oldKey = SdJwtFixture.keyPair();
+        KeyPair newKey = SdJwtFixture.keyPair();
+        X509Certificate old = intermediate(oldKey, "CN=Rollover CA", fixture.caKey, "CN=Fixture CA", 0);
+        X509Certificate rollover = intermediate(newKey, "CN=Rollover CA", oldKey, "CN=Rollover CA", 0);
+        KeyPair leafKey = SdJwtFixture.keyPair();
+        X509Certificate leaf = chainLeaf(leafKey, newKey, "CN=Rollover CA");
+        VerificationReport anchored = chainReport(fixture, leafKey, Optional.of(fixture.ca), at, leaf, rollover, old);
+        assertEquals(List.of(), failures(anchored), "the JDK's PKIX accepts the rollover chain, and so does every rule: "
+                + anchored);
+        VerificationReport unanchored = chainReport(fixture, leafKey, Optional.empty(), at, leaf, rollover, old);
+        assertEquals(List.of("x5c.anchor:noAnchorSupplied"), failures(unanchored), unanchored.toString());
+        // a self-signed certificate is still refused, wherever it sits
+        KeyPair intermediateKey = SdJwtFixture.keyPair();
+        X509Certificate intermediate = intermediate(intermediateKey, "CN=Fixture Intermediate", fixture.caKey,
+                "CN=Fixture CA", 0);
+        X509Certificate below = chainLeaf(leafKey, intermediateKey, "CN=Fixture Intermediate");
+        List<String> withRoot = failures(chainReport(fixture, leafKey, Optional.empty(), at, below, intermediate, fixture.ca));
+        assertTrue(withRoot.contains("x5c.noSelfSigned:selfSigned:2") && !withRoot.contains("x5c.noSelfSigned:selfSigned:1"),
+                withRoot.toString());
+    }
+
+    /**
+     * Review round 6, minor 5 (Opus): only a {@code did:jwk} kid was decoded, so a {@code did:key} kid beside a
+     * {@code cnf.jwk} naming another key passed. Certify issues {@code did:key} holder kids (DIDkeysProofManager). The
+     * multibase base58btc key is decoded for P-256 (multicodec 0x1200, a compressed point) and Ed25519 (0xed), compared
+     * by RFC 7638 thumbprint, and another key is {@code keysDisagree}; a {@code did:key} this verifier cannot decode
+     * (another multicodec, or no base58btc key at all) is the declarable {@code cnf:didKeyUnresolvable}, never a pass.
+     */
+    @Test
+    void aDidKeyKidBesideCnfJwkIsDecodedAndHeldToIt() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        String mine = didKeyP256(fixture.holder.toECPublicKey());
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture).put("kid", mine))));
+        assertEquals(List.of(), failures(presented(fixture, fixture.holder, holderCnf(fixture)
+                .put("kid", mine + "#" + mine.substring("did:key:".length())))), "with its DID URL fragment");
+        VerificationReport disagree = presented(fixture, fixture.holder, holderCnf(fixture)
+                .put("kid", didKeyP256(other.holder.toECPublicKey())));
+        assertEquals(List.of("cnf:keysDisagree", "cnf:notTheHolderKey"), failures(disagree), disagree.toString());
+        assertProblem(disagree, IndependentSdJwtVerifier.CHECK_CNF, "keysDisagree", "the did:key in cnf.kid",
+                "the did:key is named");
+        // both y parities of the compressed point decode to the key
+        Set<Boolean> parities = new java.util.HashSet<>();
+        for (int i = 0; i < 16 && parities.size() < 2; i++) {
+            SdJwtFixture holder = new SdJwtFixture();
+            parities.add(holder.holder.toECPublicKey().getW().getAffineY().testBit(0));
+            assertEquals(List.of(), cnfCodes(holder, holderCnf(holder).put("kid", didKeyP256(holder.holder.toECPublicKey()))),
+                    "y odd: " + holder.holder.toECPublicKey().getW().getAffineY().testBit(0));
+        }
+        assertEquals(2, parities.size(), "both parities exercised");
+        // the did:key method's own vectors (the ones Certify's DIDkeysProofManagerTest decodes)
+        JWK p256Vector = JWK.parse("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"-wim35fhXPUsGq78EeP90JV1Fq0YvvYTbc_0kqhB6cQ\","
+                + "\"y\":\"42YsvtOfjrHASU_mJTraPLeEuA-At3YsXQwbRZDpM_A\"}");
+        String p256Did = "did:key:zDnaehKu2hNcmLBhd5iNkh3v6Q4ncq75fT4EXKMtietgzR1bZ";
+        JWK ed25519Vector = JWK.parse("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"1yljzLGYqiHvJxrd0I7_OT7hb-OLqLqqeWxSwJ50m88\"}");
+        String ed25519Did = "did:key:z6MktwAJhFN5fDccQ8k1nDtcTAhaW6YuvVcV5xmjKXH9E6zi";
+        assertEquals(List.of(), cnfCodes(fixture, p256Vector, new JSONObject().put("jwk", jwkJson(p256Vector))
+                .put("kid", p256Did)));
+        assertEquals(List.of(), cnfCodes(fixture, ed25519Vector, new JSONObject().put("jwk", jwkJson(ed25519Vector))
+                .put("kid", ed25519Did)));
+        assertEquals(List.of("keysDisagree", "notTheHolderKey"), cnfCodes(fixture, p256Vector, new JSONObject()
+                .put("jwk", jwkJson(p256Vector)).put("kid", ed25519Did)));
+        assertEquals(List.of("keysDisagree", "notTheHolderKey"), cnfCodes(fixture, ed25519Vector, new JSONObject()
+                .put("jwk", jwkJson(ed25519Vector)).put("kid", p256Did)));
+        // an Ed25519 holder end to end: cnf.jwk and a did:key kid of the same key, a KB-JWT signed with EdDSA
+        KeyPair ed = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        KeyPair edOther = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        JWK edJwk = okp(ed);
+        String edCredential = fixture.credential(null, body -> body.put("cnf", new JSONObject().put("jwk", jwkJson(edJwk))
+                .put("kid", "did:key:z" + base58(concat(new byte[] {(byte) 0xed, 0x01}, raw(ed))))));
+        VerificationReport edReport = verifier.verify(edCredential, edJwk, Optional.of(fixture.ca),
+                Optional.of(eddsaPresentation(edCredential, ed)), at, Options.strict());
+        assertEquals(List.of(), failures(edReport), edReport.toString());
+        assertEquals(List.of("keysDisagree", "notTheHolderKey"), cnfCodes(fixture, edJwk, new JSONObject().put("jwk", jwkJson(edJwk))
+                .put("kid", "did:key:z" + base58(concat(new byte[] {(byte) 0xed, 0x01}, raw(edOther))))));
+        // a did:key this verifier cannot decode is reported, declarably, never passed
+        for (String undecodable : List.of("did:key:zQ3shsijT3Dmb494bwbLqj89Huo6QdYA8U6Xeo391cspCuC1s", // secp256k1
+                "did:key:z0OIl", "did:key:mAQID", "did:key:z" + base58(new byte[] {(byte) 0x80, 0x24, 0x02, 0x01}),
+                "did:key:")) {
+            VerificationReport report = presented(fixture, fixture.holder, holderCnf(fixture).put("kid", undecodable));
+            assertEquals(List.of("cnf:didKeyUnresolvable"), failures(report), undecodable + ": " + report);
+        }
+        assertEquals(Set.of("cnf:didKeyUnresolvable"), IndependentSdJwtVerifier.parseGaps(
+                "cnf:didKeyUnresolvable # a holder key method the verifier does not decode\n", "s.gaps").gaps().keySet());
+    }
+
+    /** The cnf codes for the fixture credential with {@code cnf}, the issuance proof having carried {@code holder}. */
+    List<String> cnfCodes(SdJwtFixture fixture, JWK holder, JSONObject cnf) throws Exception {
+        String credential = fixture.credential(null, body -> body.put("cnf", cnf));
+        return verifier.verify(credential, holder, Optional.of(fixture.ca), Optional.empty(), at, Options.strict())
+                .check(IndependentSdJwtVerifier.CHECK_CNF).codes().stream().sorted().toList();
+    }
+
+    List<String> cnfCodes(SdJwtFixture fixture, JSONObject cnf) throws Exception {
+        return cnfCodes(fixture, fixture.holder.toPublicJWK(), cnf);
+    }
+
+    static JSONObject jwkJson(JWK key) {
+        return new JSONObject(key.toPublicJWK().toJSONString());
+    }
+
+    /** A P-256 key as a did:key: base58btc of the multicodec varint 0x1200 and the compressed point (did:key method). */
+    static String didKeyP256(java.security.interfaces.ECPublicKey key) {
+        byte[] x = fixed(key.getW().getAffineX(), 32);
+        byte prefix = (byte) (key.getW().getAffineY().testBit(0) ? 0x03 : 0x02);
+        return "did:key:z" + base58(concat(new byte[] {(byte) 0x80, 0x24, prefix}, x));
+    }
+
+    static byte[] fixed(java.math.BigInteger value, int length) {
+        byte[] bytes = value.toByteArray();
+        byte[] out = new byte[length];
+        int copy = Math.min(bytes.length, length);
+        System.arraycopy(bytes, bytes.length - copy, out, length - copy, copy);
+        return out;
+    }
+
+    static byte[] concat(byte[]... parts) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            out.writeBytes(part);
+        }
+        return out.toByteArray();
+    }
+
+    /** The test's own base58btc encoder (Bitcoin alphabet), so the verifier's decoder is not checked against itself. */
+    static String base58(byte[] bytes) {
+        String alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        StringBuilder out = new StringBuilder();
+        java.math.BigInteger value = new java.math.BigInteger(1, bytes);
+        java.math.BigInteger base = java.math.BigInteger.valueOf(58);
+        while (value.signum() > 0) {
+            java.math.BigInteger[] division = value.divideAndRemainder(base);
+            out.append(alphabet.charAt(division[1].intValue()));
+            value = division[0];
+        }
+        for (int i = 0; i < bytes.length && bytes[i] == 0; i++) {
+            out.append('1');
+        }
+        return out.reverse().toString();
+    }
+
+    /** An Ed25519 public key's 32 raw bytes: the tail of its X.509 SubjectPublicKeyInfo (RFC 8410). */
+    static byte[] raw(KeyPair ed) {
+        byte[] spki = ed.getPublic().getEncoded();
+        return java.util.Arrays.copyOfRange(spki, spki.length - 32, spki.length);
+    }
+
+    static JWK okp(KeyPair ed) {
+        return new com.nimbusds.jose.jwk.OctetKeyPair.Builder(com.nimbusds.jose.jwk.Curve.Ed25519,
+                com.nimbusds.jose.util.Base64URL.encode(raw(ed))).build();
+    }
+
+    /** The holder's presentation signed with an Ed25519 key (EdDSA, RFC 8037) by the JDK: the wallet's side. */
+    IndependentSdJwtVerifier.KeyBinding eddsaPresentation(String credential, KeyPair ed) throws Exception {
+        String header = SdJwtFixture.base64Url(new JSONObject().put("typ", "kb+jwt").put("alg", "EdDSA").toString()
+                .getBytes(StandardCharsets.UTF_8));
+        String claims = SdJwtFixture.base64Url(new JSONObject().put("iat", at.getEpochSecond())
+                .put("aud", SdJwtFixture.AUDIENCE).put("nonce", SdJwtFixture.NONCE)
+                .put("sd_hash", SdJwtFixture.digest(credential)).toString().getBytes(StandardCharsets.UTF_8));
+        java.security.Signature signer = java.security.Signature.getInstance("Ed25519");
+        signer.initSign(ed.getPrivate());
+        signer.update((header + "." + claims).getBytes(StandardCharsets.US_ASCII));
+        return new IndependentSdJwtVerifier.KeyBinding(credential + header + "." + claims + "."
+                + SdJwtFixture.base64Url(signer.sign()), SdJwtFixture.NONCE, SdJwtFixture.AUDIENCE);
     }
 
     // ---- helpers -------------------------------------------------------------------------------------------------

@@ -43,8 +43,14 @@ kid encodes; a `cnf` from which no holder key can be resolved reports `sdjwt.kb:
 is no JWK reports `cnf:jwkMalformed` (its kid is never consulted). Neither, nor `sdjwt.kb:noPresentation`,
 `sdjwt.kb:notPresentation`, a signature that does not verify (`sdjwt.signature:invalid`, `sdjwt.kb:signatureInvalid`),
 a presentation of other bytes (`sdjwt.kb:notThisCredential`, `sdjwt.kb:sdHashMismatch`), a credential bound to another
-key (`cnf:notTheHolderKey`), a `cnf` that represents more than one key (`cnf:keysDisagree`, `cnf:multipleMethods`) or
-a private key (`cnf:privateKey`), may be declared by any sidecar (`IndependentSdJwtVerifier.NEVER_DECLARABLE`). The
+key (`cnf:notTheHolderKey`), a `cnf` that represents more than one key (`cnf:keysDisagree`, `cnf:multipleMethods`),
+a private key (`cnf:privateKey`), an `x5c` certificate the next one did not issue (`x5c.anchor:issuerNameMismatch`,
+`x5c.anchor:issuerSignatureInvalid`), an `_sd_alg` below the top level (`sdjwt.disclosures:nestedSdAlg`), a disclosed
+clear claim (`sdjwt.disclosures:notDisclosable`, reported beside its clear copy too, review round 6) or an `iss` the
+leaf does not bind (`x5c.san:issMismatch`), may be declared by any sidecar: these are the seventeen codes of
+`IndependentSdJwtVerifier.NEVER_DECLARABLE`. The keymanager samples' `x5c.anchor:noAnchorSupplied` stands for the trust
+decision alone: without an anchor the verifier still runs JDK PKIX over every `x5c` certificate, the topmost under a
+provisional anchor (review round 6), and those samples' single leaf passes it, so their declared gaps are unchanged. The
 `flipped-signature` mutation still reports `sdjwt.signature:invalid`: it is held to that `.expect` code, never declared.
 The mutations are held to their `.expect` code only: each carries no presentation, so it also reports the never-declarable
 `sdjwt.kb:noPresentation`, which its copied `.gaps` could never accept.
