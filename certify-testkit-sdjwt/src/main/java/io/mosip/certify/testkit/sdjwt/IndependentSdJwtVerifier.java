@@ -32,7 +32,9 @@ import org.multipaz.validation.ValidationFinding;
 import org.multipaz.validation.ValidationResult;
 
 import java.io.ByteArrayInputStream;
+import java.math.BigDecimal;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
@@ -206,6 +208,8 @@ public final class IndependentSdJwtVerifier {
     static final String SECURITY_CRITICAL_AUD = "aud";
     /** RFC 9901 4.1.1: {@code _sd_alg} "MUST appear at the top level" and "MUST NOT be used in any object nested within". */
     static final String SD_ALG = "_sd_alg";
+    /** SD-JWT VC -28 2.2.2.2: the credential's other types. */
+    static final String AKA_VCTS = "aka_vcts";
     /**
      * The JWT Confirmation Methods (IANA registry; RFC 7800 3.2 to 3.5, RFC 8705 3.1, RFC 9203 3.2.1, RFC 9449 6) that
      * each carry or point to a proof-of-possession key of their own. RFC 7800 3.1: {@code cnf} "MUST represent only a
@@ -235,14 +239,15 @@ public final class IndependentSdJwtVerifier {
         codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch", "issUserinfo", "unreadable"));
         codes.put(CHECK_DISCLOSURES, List.of("sdAlgNotString", "unknownSdAlg", "notDisclosure", "sdNotArray", "nonString",
                 "duplicateDigest", "duplicateDisclosure", "orphan", "arrayDisclosureInSd", "objectDisclosureInArray",
-                "illegalName", "claimExists", "notDisclosable", "nestedSdAlg", "weakSalt", "rejected"));
-        codes.put(CHECK_VCT, List.of("missing", "notText"));
+                "illegalName", "claimExists", "notDisclosable", "nestedSdAlg", "misplacedEllipsis", "weakSalt", "rejected"));
+        codes.put(CHECK_VCT, List.of("missing", "notText", "akaVctsNotArray", "akaVctsEmpty", "akaVctsNotText",
+                "akaVctsHasVct"));
         codes.put(CHECK_CNF, List.of("missing", "notObject", "kidOnly", "jwkMalformed", "holderKeyUnresolvable",
                 "privateKey", "notTheHolderKey", "keysDisagree", "multipleMethods", "didKeyUnresolvable"));
         codes.put(CHECK_VALIDITY, List.of("iatNotNumber", "iatFuture", "nbfNotNumber", "nbfFuture", "expNotNumber",
                 "expired", "expBeforeIat", "expBeforeNbf", "outsideCertValidity"));
         codes.put(CHECK_STATUS, List.of("notObject", "noStatusList", "idxNotInteger", "idxNegative", "uriMissing",
-                "uriNotHttps", "unreadable"));
+                "uriInvalid", "uriNotHttps", "unreadable"));
         codes.put(CHECK_KB, List.of("noPresentation", "notPresentation", "notThisCredential", "noCnfJwk", "typ", "alg",
                 "iatMissing", "iatFuture", "iatTooOld", "audMismatch", "nonceMismatch", "sdHashMismatch", "unknownSdAlg",
                 "signatureUnchecked", "signatureInvalid", "multipaz"));
@@ -436,13 +441,50 @@ public final class IndependentSdJwtVerifier {
         return value instanceof String string ? string : null;
     }
 
-    /** A numeric date, or null when the member is absent or not an integer. */
-    static Long numericDate(JSONObject object, String name) {
+    /**
+     * A NumericDate, or null when the member is absent or no finite JSON number. RFC 7519 2: "A JSON numeric value
+     * representing the number of seconds from 1970-01-01T00:00:00Z UTC ... other than that non-integer values can be
+     * represented", so a fractional value is read exactly (review round 8); a string, a boolean and null are none.
+     */
+    static BigDecimal numericDate(JSONObject object, String name) {
+        Object value = object == null ? null : object.opt(name);
+        if (!(value instanceof Number number)
+                || (number instanceof Double || number instanceof Float) && !Double.isFinite(number.doubleValue())) {
+            return null;
+        }
+        try {
+            return new BigDecimal(number.toString());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** An integer member ({@code status_list.idx}), or null when the member is absent or not an integer. */
+    static Long integral(JSONObject object, String name) {
         Object value = object == null ? null : object.opt(name);
         if (value instanceof Number number && number.doubleValue() == Math.rint(number.doubleValue())) {
             return number.longValue();
         }
         return null;
+    }
+
+    /** {@code at} as a NumericDate, to the nanosecond. */
+    static BigDecimal seconds(Instant at) {
+        return BigDecimal.valueOf(at.getEpochSecond()).add(BigDecimal.valueOf(at.getNano(), 9));
+    }
+
+    /** A NumericDate as written, and as an instant when the JDK can hold it. */
+    static String date(BigDecimal seconds) {
+        if (seconds == null) {
+            return "null";
+        }
+        try {
+            BigDecimal[] parts = seconds.divideAndRemainder(BigDecimal.ONE);
+            return seconds.toPlainString() + " (" + Instant.ofEpochSecond(parts[0].longValueExact(),
+                    parts[1].movePointRight(9).longValue()) + ")";
+        } catch (ArithmeticException | java.time.DateTimeException e) {
+            return seconds.toPlainString();
+        }
     }
 
     static String shorten(String value) {
@@ -511,8 +553,12 @@ public final class IndependentSdJwtVerifier {
                     CHECK_DISCLOSURES, "illegalName"),
             rule("Claim '.*' cannot be selectively disclosed", CHECK_DISCLOSURES, "notDisclosable"),
             rule("Disclosure salt", CHECK_DISCLOSURES, "weakSalt"),
-            rule("Disclosure claim name cannot be empty|Failed to parse disclosure|Disclosure string cannot be empty",
-                    CHECK_DISCLOSURES, "notDisclosure"),
+            // review round 8: a Multipaz 0.102.0 deviation, recorded like its name-only findings (review round 4)
+            ignore("Disclosure claim name cannot be empty", "RFC 9901 4.2.1: the claim name \"MUST be a string and MUST "
+                    + "NOT be _sd, ..., or a claim name existing in the object as a permanently disclosed claim\", and 7.1 "
+                    + "rejects only those names; the empty string is a string, so the disclosure is valid (a Multipaz "
+                    + "0.102.0 deviation)"),
+            rule("Failed to parse disclosure|Disclosure string cannot be empty", CHECK_DISCLOSURES, "notDisclosure"),
             ignore("Digest '.*' referenced in claims tree is missing from SD-JWT disclosures",
                     "a digest without a disclosure is a decoy or a withheld claim (RFC 9901 4.2.5, 7.1)"),
             rule("SD-JWT VC missing 'vct'", CHECK_VCT, "missing"),
@@ -811,13 +857,15 @@ public final class IndependentSdJwtVerifier {
         String typ(Problems problems, Options options) {
             String typ = text(header, "typ");
             if (typ == null) {
-                problems.add("missing", "the JWS header carries no typ; SD-JWT VC wants dc+sd-jwt (draft-13 vc+sd-jwt)");
+                problems.add("missing", "the JWS header carries no typ; SD-JWT VC -28 2.2.1 requires it (\"The typ value "
+                        + "MUST use dc+sd-jwt\"), and the OpenID4VCI draft-13 surface declares vc+sd-jwt");
                 return null;
             }
             String bare = typ.startsWith("application/") ? typ.substring("application/".length()) : typ;
             if (!bare.equals(options.expectedTyp())) {
                 problems.add("wrong", "typ is " + typ + "; this surface declares " + options.expectedTyp()
-                        + " (a draft-13 vc+sd-jwt typ on an /oid4vci credential is the 0.14.0 alias leaking through)");
+                        + " (vc+sd-jwt, the OpenID4VCI draft-13 surface's typ, on an /oid4vci credential is the 0.14.0 "
+                        + "alias leaking through)");
                 return null;
             }
             return "typ " + typ;
@@ -1081,7 +1129,7 @@ public final class IndependentSdJwtVerifier {
                 return;
             }
             X509Certificate top = certificates.get(certificates.size() - 1);
-            KeyPair provisional = provisionalKey(top.getSigAlgName());
+            KeyPair provisional = provisionalKey(top);
             List<X509Certificate> path = new ArrayList<>(certificates.subList(0, certificates.size() - 1));
             path.add(provisionalCopy(top, provisional.getPrivate()));
             PKIXParameters parameters = new PKIXParameters(Set.of(new TrustAnchor(top.getIssuerX500Principal(),
@@ -1098,16 +1146,25 @@ public final class IndependentSdJwtVerifier {
             }
         }
 
-        /** One provisional key per signature family, made once: it signs nothing but {@link #provisionalCopy}'s copies. */
+        /**
+         * One provisional key per signature family (per modulus length for RSA), made once: it signs nothing but
+         * {@link #provisionalCopy}'s copies.
+         */
         private static final Map<String, KeyPair> PROVISIONAL_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
 
         /**
-         * A key that can produce a signature of {@code signatureAlgorithm} (the JDK's name for the certificate's
-         * signatureAlgorithm): ECDSA's AlgorithmIdentifier names no curve and RSA's no modulus, so any key of the family
-         * does. A family outside ECDSA, RSA (PKCS #1 v1.5 or PSS) and EdDSA throws, which fails the check with
-         * {@code error}, never a pass.
+         * A key that can produce the signature {@code certificate}'s signatureAlgorithm names, wherever the certificate's
+         * real issuer key could. ECDSA's AlgorithmIdentifier names no curve, and a key on any curve signs under any of
+         * its hashes, so one P-256 key serves; Ed25519 and Ed448 have one key size each. RSA's names no modulus, but the
+         * modulus bounds what can be signed (RSASSA-PSS needs emLen &ge; hLen + sLen + 2, RFC 8017 9.1.1 step 3, so a
+         * long salt needs a long modulus), and an RSA signature is "an octet string of length k, where k is the length
+         * in octets of the RSA modulus n" (8.1.1, 8.2.1): the provisional RSA key has the issuer's modulus length, the
+         * signatureValue's (review round 8; it was 2048 bits, which an RSA-4096 issuer's PSS signature with a 256-byte
+         * salt exceeds). A family outside ECDSA, RSA (PKCS #1 v1.5 or PSS) and EdDSA, or an RSA signatureValue no key
+         * the JDK makes has, throws, which fails the check with {@code error}, never a pass.
          */
-        private static KeyPair provisionalKey(String signatureAlgorithm) {
+        private static KeyPair provisionalKey(X509Certificate certificate) {
+            String signatureAlgorithm = certificate.getSigAlgName();
             String upper = signatureAlgorithm.toUpperCase(java.util.Locale.ROOT);
             String family = upper.endsWith("WITHECDSA") ? "EC" : upper.contains("RSA") ? "RSA"
                     : upper.equals("ED25519") || upper.equals("ED448") ? signatureAlgorithm : null;
@@ -1115,17 +1172,19 @@ public final class IndependentSdJwtVerifier {
                 throw new IllegalStateException("no provisional key for an x5c certificate signed with "
                         + signatureAlgorithm + ": the unanchored path cannot be processed");
             }
-            return PROVISIONAL_KEYS.computeIfAbsent(family, name -> {
+            int modulusBits = family.equals("RSA") ? certificate.getSignature().length * 8 : 0;
+            String name = family.equals("RSA") ? "RSA-" + modulusBits : family;
+            return PROVISIONAL_KEYS.computeIfAbsent(name, key -> {
                 try {
-                    java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance(name);
-                    if (name.equals("EC")) {
+                    java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance(family);
+                    if (family.equals("EC")) {
                         generator.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
-                    } else if (name.equals("RSA")) {
-                        generator.initialize(2048);
+                    } else if (family.equals("RSA")) {
+                        generator.initialize(modulusBits);
                     }
                     return generator.generateKeyPair();
-                } catch (GeneralSecurityException e) {
-                    throw new IllegalStateException("cannot make a provisional " + name + " key: " + describe(e), e);
+                } catch (GeneralSecurityException | RuntimeException e) {
+                    throw new IllegalStateException("cannot make a provisional " + key + " key: " + describe(e), e);
                 }
             });
         }
@@ -1487,6 +1546,15 @@ public final class IndependentSdJwtVerifier {
                     problems.add("notDisclosable", "an _sd member sits inside " + within + ", which SD-JWT VC -28 2.2.2.3 "
                             + "keeps in the clear together with any of its subclaims, so it carries no digest, decoy or not");
                 }
+                if (object.has("...")) {
+                    // review round 8: an array element {"...": digest} never reaches here (array() takes it)
+                    problems.add("misplacedEllipsis", "an object carries the reserved key '...'" + (top ? " at the top "
+                            + "level of the payload" : object.length() > 1 ? " beside other keys" : " where no "
+                            + "array-element digest can be (a claim's value or a disclosed value)") + ": RFC 9901 4.1 item 7 "
+                            + "says the payload \"MUST NOT contain the claims _sd or ... except for the purpose of conveying "
+                            + "digests as described in Sections 4.2.4.1 and 4.2.4.2\", and 4.2.4.2 puts '...' only in an "
+                            + "array element {\"...\": \"<digest>\"}: \"There MUST NOT be any other keys in the object\"");
+                }
                 if (sd != null && !(sd instanceof JSONArray)) {
                     problems.add("sdNotArray", "an _sd member is not an array of digests: " + sd);
                 } else if (sd != null) {
@@ -1602,18 +1670,64 @@ public final class IndependentSdJwtVerifier {
 
         // ---- sdjwt.vct, cnf, sdjwt.validity, sdjwt.status --------------------------------------------------------
 
-        /** {@code vct} present (SD-JWT VC: the credential type is mandatory). */
+        /**
+         * {@code vct} present (SD-JWT VC: the credential type is mandatory), and {@code aka_vcts}, when present, held to
+         * -28 2.2.2.2 ({@link #akaVcts}); either can fail on its own.
+         */
         String vct(Problems problems) {
+            String vct = text(payload, "vct");
             if (payload.opt("vct") == null || payload.isNull("vct")) {
                 problems.add("missing", "the payload carries no vct: a wallet cannot tell which credential type this is");
-                return null;
-            }
-            String vct = text(payload, "vct");
-            if (vct == null || vct.isBlank()) {
+            } else if (vct == null || vct.isBlank()) {
                 problems.add("notText", "vct is not a non-empty string: " + payload.get("vct"));
-                return null;
             }
-            return "vct " + vct;
+            akaVcts(problems, vct);
+            return problems.isEmpty() ? "vct " + vct + (payload.has(AKA_VCTS) ? ", aka_vcts " + payload.get(AKA_VCTS) : "")
+                    : null;
+        }
+
+        /**
+         * SD-JWT VC -28 2.2.2.2 (review round 8): {@code aka_vcts} "MUST be a non-empty array of case-sensitive strings,
+         * each identifying an additional type of the SD-JWT VC", each a Collision-Resistant Name "as required for vct
+         * values", and "The array MUST NOT contain the value of the vct claim of the SD-JWT VC". Each element is held to
+         * the vct reading above, a non-empty string; whether a name is collision-resistant (RFC 7515 2) is not
+         * decidable from the bytes, for {@code vct} or for these. -13, which HAIP 1.0 pins, has no {@code aka_vcts}.
+         */
+        private void akaVcts(Problems problems, String vct) {
+            if (!payload.has(AKA_VCTS)) {
+                return;
+            }
+            Object value = payload.opt(AKA_VCTS);
+            if (!(value instanceof JSONArray types)) {
+                problems.add("akaVctsNotArray", "aka_vcts is " + (JSONObject.NULL.equals(value) ? "null" : value)
+                        + ", not an array: SD-JWT VC -28 2.2.2.2 says its value \"MUST be a non-empty array of "
+                        + "case-sensitive strings\"");
+                return;
+            }
+            if (types.isEmpty()) {
+                problems.add("akaVctsEmpty", "aka_vcts is an empty array: SD-JWT VC -28 2.2.2.2 says its value \"MUST be a "
+                        + "non-empty array\"; a credential with no other type omits the claim");
+                return;
+            }
+            List<Integer> notText = new ArrayList<>();
+            boolean digest = false;
+            for (int i = 0; i < types.length(); i++) {
+                Object type = types.opt(i);
+                if (!(type instanceof String name) || name.isBlank()) {
+                    notText.add(i);
+                    digest |= type instanceof JSONObject element && element.has("...");
+                } else if (name.equals(vct)) {
+                    problems.add("akaVctsHasVct", "aka_vcts[" + i + "] is the credential's own vct " + vct + ": SD-JWT VC "
+                            + "-28 2.2.2.2 says \"The array MUST NOT contain the value of the vct claim of the SD-JWT VC\"");
+                }
+            }
+            if (!notText.isEmpty()) {
+                problems.add("akaVctsNotText", "aka_vcts element(s) " + notText + " of " + types + " are not non-empty "
+                        + "strings: SD-JWT VC -28 2.2.2.2 makes each one a case-sensitive string identifying a type, "
+                        + "\"as required for vct values\"" + (digest ? "; a '...' element is an array-element digest, and "
+                        + "aka_vcts is never disclosed (sdjwt.disclosures:notDisclosable), so the issuer-signed array is "
+                        + "the credential's" : ""));
+            }
         }
 
         /**
@@ -1648,13 +1762,23 @@ public final class IndependentSdJwtVerifier {
                 return "cnf.jwk present, the one proof-of-possession key cnf represents";
             }
             if (bound.key() == null) {
+                String otherResource = kid != null && kid.startsWith(DID_JWK_PREFIX) ? didJwkUrlProblem(kid) : null;
                 problems.add("holderKeyUnresolvable", "cnf " + (kid == null ? "names neither a jwk nor a kid"
                         : kid.startsWith(DID_KEY_PREFIX) ? "names the did:key kid " + shorten(kid) + " and no jwk: "
                         + "binding the holder through a did:key without a cnf.jwk is not supported (decision log "
                         + "2026-12-07, review round 6, item 5: a did:key is decoded only to hold it to a cnf.jwk beside it)"
+                        : otherResource != null ? "names the did:jwk DID URL " + shorten(kid) + ", which carries "
+                        + otherResource + ": the did:jwk method gives its document one verification method (\"the DID URL "
+                        + "fragment identifier is always a fixed #0 value\", and \"#0 is the only valid value\"), so only "
+                        + "the bare DID or did:jwk:<value>#0 names the key (review round 8)"
                         : "names the kid " + shorten(kid) + ", which is not a did:jwk this verifier can decode")
                         + ": no holder key can be resolved from the credential, so no presentation of it can have its "
                         + "signature checked (sdjwt.kb:signatureUnchecked)");
+                JWK published = kid != null && kid.startsWith(DID_JWK_PREFIX) ? didJwk(kid) : null;
+                if (published != null && published.isPrivate()) {
+                    // whatever the DID URL names, its identifier publishes a private key (I3)
+                    holderKeyChecks(problems, published, null, "the did:jwk in cnf.kid " + shorten(kid));
+                }
             } else {
                 holderKeyChecks(problems, bound.key(), holder, "the did:jwk in cnf.kid " + shorten(kid));
             }
@@ -1710,6 +1834,14 @@ public final class IndependentSdJwtVerifier {
                 } else if (named != null && named.isPrivate()) {
                     // beside an unreadable jwk the kid binds nothing (cnf:jwkMalformed), but its private key is published
                     holderKeyChecks(problems, named, null, where);
+                }
+                String otherResource = didJwkUrlProblem(kid);
+                if (jwk != null && otherResource != null) {
+                    // review round 8: the DID URL itself must name the key, as round 7 held did:key
+                    problems.add("keysDisagree", where + " carries " + otherResource + ": the did:jwk method gives its "
+                            + "document one verification method, did:jwk:<value>#0 (\"#0 is the only valid value\"), so "
+                            + "this DID URL names another verification method or another resource, never cnf.jwk's key: "
+                            + "cnf would represent two proof-of-possession keys, which RFC 7800 3.1 forbids");
                 }
                 if (jwk != null && (named == null || !sameKey(named, jwk))) {
                     problems.add("keysDisagree", where + (named == null ? " names no key this verifier can decode"
@@ -1836,20 +1968,58 @@ public final class IndependentSdJwtVerifier {
             return bound.cnf() != null && text(bound.cnf(), "kid") != null ? "kidOnly" : "holderKeyUnresolvable";
         }
 
-        /** The key a {@code did:jwk} {@code cnf.kid} encodes, or null when {@code cnf} carries no such kid. */
+        /**
+         * The key a {@code did:jwk} {@code cnf.kid} binds, or null when {@code cnf} carries no such kid: a DID URL that
+         * names anything but the key ({@link #didJwkUrlProblem}) binds none (review round 8).
+         */
         private static JWK kidJwk(JSONObject cnf) {
             String kid = cnf == null ? null : text(cnf, "kid");
-            return kid != null && kid.startsWith(DID_JWK_PREFIX) ? didJwk(kid) : null;
+            return kid != null && kid.startsWith(DID_JWK_PREFIX) && didJwkUrlProblem(kid) == null ? didJwk(kid) : null;
         }
 
-        /** The JWK a {@code did:jwk} names, or null when it names none. */
+        /**
+         * The JWK a {@code did:jwk}'s method-specific identifier encodes, or null when it encodes none; whether the rest
+         * of the DID URL names that key is {@link #didJwkUrlProblem}'s question.
+         */
         private static JWK didJwk(String kid) {
             try {
-                String encoded = kid.substring(DID_JWK_PREFIX.length()).split("#")[0].split("\\?")[0];
+                String encoded = kid.substring(DID_JWK_PREFIX.length()).split("[#?/]", 2)[0];
                 return JWK.parse(new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8));
             } catch (Exception e) {
                 return null;
             }
+        }
+
+        /**
+         * What a {@code did:jwk} DID URL names besides its key, or null when it names the key (review round 8). The
+         * did:jwk method gives its document one verification method: "Since did:jwk only contains a single key, the DID
+         * URL fragment identifier is always a fixed #0 value", and "#0 is the only valid value". Only the bare DID and
+         * {@code did:jwk:<value>#0} name the key; another fragment, a path or a query (DID Core 3.2) does not.
+         */
+        static String didJwkUrlProblem(String kid) {
+            String rest = kid.substring(DID_JWK_PREFIX.length());
+            int end = didUrlSuffix(rest);
+            String after = rest.substring(end);
+            return after.isEmpty() || after.equals("#0") ? null : otherResource(after, "not #0, the one verification "
+                    + "method a did:jwk document has");
+        }
+
+        /** Where a DID's method-specific identifier ends in {@code rest}: at its first '/', '?' or '#' (DID Core 3.2). */
+        private static int didUrlSuffix(String rest) {
+            int end = 0;
+            while (end < rest.length() && "/?#".indexOf(rest.charAt(end)) < 0) {
+                end++;
+            }
+            return end;
+        }
+
+        /** What the part of a DID URL after the identifier names: a fragment, a query or a path. */
+        private static String otherResource(String after, String fragmentNote) {
+            return switch (after.charAt(0)) {
+                case '#' -> "the fragment " + shorten(after) + ", " + fragmentNote;
+                case '?' -> "a query (" + shorten(after) + ")";
+                default -> "a path (" + shorten(after) + ")";
+            };
         }
 
         /** The key a {@code did:key} names, or why this verifier cannot read one ({@code key} null). */
@@ -1883,6 +2053,12 @@ public final class IndependentSdJwtVerifier {
                 int next = bytes[at++] & 0xff;
                 codec |= (long) (next & 0x7f) << shift;
                 if ((next & 0x80) == 0) {
+                    if (next == 0 && at > 1) {
+                        // review round 8 (Opus nit b): 0xed 0x81 0x00 reads as 0xed
+                        return new DidKey(null, "the multicodec varint is not minimally encoded (its last byte is "
+                                + "0x00): the multiformats unsigned-varint specification says leading zeros \"must be "
+                                + "rejected when decoding\", and varints \"must be minimally encoded\"");
+                    }
                     break;
                 }
             }
@@ -1910,27 +2086,21 @@ public final class IndependentSdJwtVerifier {
          * document has one verification method for the key, {@code did:key:<mb>#<mb>}, the same multibase value twice
          * (W3C CCG did:key method; an Ed25519 document's other method, {@code #z6LS...}, is its X25519 key-agreement
          * key), so only the bare DID or that DID URL names the key. Another fragment, an empty one included, names
-         * another verification method or none, and a path or a query (DID Core 3.2) names a resource.
+         * another verification method or none, and a path or a query (DID Core 3.2) names a resource. An empty
+         * identifier has no fragment of its own: {@code did:key:#} names no key (review round 8, Opus nit a).
          */
         static String didKeyUrlProblem(String kid) {
             String rest = kid.substring(DID_KEY_PREFIX.length());
-            int end = 0;
-            while (end < rest.length() && "/?#".indexOf(rest.charAt(end)) < 0) {
-                end++;
-            }
+            int end = didUrlSuffix(rest);
             if (end == rest.length()) {
                 return null;
             }
             String identifier = rest.substring(0, end);
             String after = rest.substring(end);
-            if (after.equals("#" + identifier)) {
+            if (!identifier.isEmpty() && after.equals("#" + identifier)) {
                 return null;
             }
-            return switch (after.charAt(0)) {
-                case '#' -> "the fragment " + shorten(after) + ", not its own method-specific identifier";
-                case '?' -> "a query (" + shorten(after) + ")";
-                default -> "a path (" + shorten(after) + ")";
-            };
+            return otherResource(after, "not its own method-specific identifier");
         }
 
         private static final String BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -2007,40 +2177,64 @@ public final class IndependentSdJwtVerifier {
             return out;
         }
 
-        /** iat, nbf and exp when present, at the verification time: issued and valid now, exp after iat and nbf. */
+        /**
+         * iat, nbf and exp when present, at the verification time: issued and valid now, exp after iat and nbf. Review
+         * round 8: they are read from the processed payload, as RFC 9901 7.1 step 6 says ("Check that the SD-JWT is valid
+         * using claims such as nbf, exp, and aud in the processed payload, if present"), because SD-JWT VC -28 2.2.2.3
+         * lets iat be disclosed; a disclosed nbf or exp is sdjwt.disclosures:notDisclosable as well. A NumericDate may be
+         * fractional (RFC 7519 2) and is compared exactly, so an integer date is held as before.
+         */
         String validity(Problems problems, Instant at) {
-            long now = at.getEpochSecond();
-            Long iat = date(problems, "iat");
-            Long nbf = date(problems, "nbf");
-            Long exp = date(problems, "exp");
-            if (iat != null && iat > now + CLOCK_SKEW_SECONDS) {
-                problems.add("iatFuture", "iat " + Instant.ofEpochSecond(iat) + " is more than " + CLOCK_SKEW_SECONDS
-                        + "s after the verification time " + at);
+            JSONObject claims = processedClaims();
+            String source = processed != null ? "read from the processed payload (RFC 9901 7.1 step 6)"
+                    : "read from the Issuer-signed payload: Multipaz could not process the disclosures (sdjwt.disclosures)";
+            BigDecimal now = seconds(at);
+            BigDecimal skewed = now.add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS));
+            BigDecimal iat = dateClaim(problems, claims, "iat", source);
+            BigDecimal nbf = dateClaim(problems, claims, "nbf", source);
+            BigDecimal exp = dateClaim(problems, claims, "exp", source);
+            if (iat != null && iat.compareTo(skewed) > 0) {
+                problems.add("iatFuture", "iat " + date(iat) + " is more than " + CLOCK_SKEW_SECONDS
+                        + "s after the verification time " + at + "; " + source);
             }
-            if (nbf != null && nbf > now + CLOCK_SKEW_SECONDS) {
-                problems.add("nbfFuture", "nbf " + Instant.ofEpochSecond(nbf) + " is after the verification time " + at);
+            if (nbf != null && nbf.compareTo(skewed) > 0) {
+                problems.add("nbfFuture", "nbf " + date(nbf) + " is after the verification time " + at + "; " + source);
             }
-            if (exp != null && exp <= now) {
-                problems.add("expired", "exp " + Instant.ofEpochSecond(exp) + " is not after the verification time " + at);
+            if (exp != null && exp.compareTo(now) <= 0) {
+                problems.add("expired", "exp " + date(exp) + " is not after the verification time " + at + "; " + source);
             }
-            if (iat != null && exp != null && exp <= iat) {
-                problems.add("expBeforeIat", "exp " + Instant.ofEpochSecond(exp) + " is not after iat " + Instant.ofEpochSecond(iat));
+            if (iat != null && exp != null && exp.compareTo(iat) <= 0) {
+                problems.add("expBeforeIat", "exp " + date(exp) + " is not after iat " + date(iat) + "; " + source);
             }
-            if (nbf != null && exp != null && exp <= nbf) {
-                problems.add("expBeforeNbf", "exp " + Instant.ofEpochSecond(exp) + " is not after nbf " + Instant.ofEpochSecond(nbf));
+            if (nbf != null && exp != null && exp.compareTo(nbf) <= 0) {
+                problems.add("expBeforeNbf", "exp " + date(exp) + " is not after nbf " + date(nbf) + "; " + source);
             }
-            return "at " + at + ": iat " + iat + ", nbf " + nbf + ", exp " + exp;
+            return "at " + at + ": iat " + plain(iat) + ", nbf " + plain(nbf) + ", exp " + plain(exp) + ", " + source;
         }
 
-        private Long date(Problems problems, String name) {
-            Long value = numericDate(payload, name);
-            if (value == null && payload.opt(name) != null) {
-                problems.add(name + "NotNumber", name + " is not a numeric date: " + payload.get(name));
+        /** The payload Multipaz processed the disclosures into, or the Issuer-signed payload when it could not. */
+        private JSONObject processedClaims() {
+            return processed == null ? payload : new JSONObject(processed.toString());
+        }
+
+        private static String plain(BigDecimal value) {
+            return value == null ? "null" : value.toPlainString();
+        }
+
+        private static BigDecimal dateClaim(Problems problems, JSONObject claims, String name, String source) {
+            BigDecimal value = numericDate(claims, name);
+            if (value == null && claims.has(name)) {
+                problems.add(name + "NotNumber", name + " is not a numeric date: " + claims.get(name) + " (RFC 7519 2: "
+                        + "\"A JSON numeric value\"); " + source);
             }
             return value;
         }
 
-        /** {@code status.status_list {idx, uri}} when a status entry is present (draft-ietf-oauth-status-list 6.2). */
+        /**
+         * {@code status.status_list {idx, uri}} when a status entry is present (Token Status List -21 6.2). The uri
+         * "MUST be a URI conforming to [RFC3986]" ({@code uriInvalid}, review round 8); that it uses https is this
+         * gate's own rule ({@code uriNotHttps}): -21 6.2 asks for no scheme, and 11 secures the list by its signature.
+         */
         String status(Problems problems) {
             if (payload.opt("status") == null || payload.isNull("status")) {
                 return "no status entry";
@@ -2053,7 +2247,7 @@ public final class IndependentSdJwtVerifier {
                 problems.add("noStatusList", "status carries no status_list object {idx, uri}: " + status.opt("status_list"));
                 return null;
             }
-            Long index = numericDate(list, "idx");
+            Long index = integral(list, "idx");
             if (index == null) {
                 problems.add("idxNotInteger", "status_list.idx is not an integer: " + list.opt("idx"));
             } else if (index < 0) {
@@ -2062,11 +2256,75 @@ public final class IndependentSdJwtVerifier {
             String uri = text(list, "uri");
             if (uri == null) {
                 problems.add("uriMissing", "status_list carries no uri: the wallet cannot fetch the list");
-            } else if (!uri.startsWith("https://")) {
-                problems.add("uriNotHttps", "status_list.uri " + uri + " is not https: a wallet must not fetch a status "
-                        + "list over plain text");
+                return "status_list idx " + index + ", uri null";
+            }
+            String invalid = uriProblem(uri);
+            if (invalid != null) {
+                problems.add("uriInvalid", "status_list.uri \"" + uri + "\" " + invalid);
+            } else if (!"https".equalsIgnoreCase(URI.create(uri).getScheme())) {
+                problems.add("uriNotHttps", "status_list.uri " + uri + " is not https: this gate's rule, so a wallet "
+                        + "fetches the list from an authenticated host (Token Status List -21 6.2 asks only for an RFC 3986 "
+                        + "URI)");
             }
             return "status_list idx " + index + ", uri " + uri;
+        }
+
+        /**
+         * Why a status_list uri is no URI, or null when it is one (review round 8). Token Status List -21 6.2: "The value
+         * of uri MUST be a URI conforming to [RFC3986]": ASCII characters only (RFC 3986 2), the generic syntax with valid
+         * percent-encodings ({@code java.net.URI}, RFC 2396 with the RFC 3986 IPv6 literal), and a scheme, since a
+         * relative reference is no URI (RFC 3986 4.1, 4.2). RFC 9110 4.2.1 and 4.2.2: "A sender MUST NOT generate an
+         * "https" URI with an empty host identifier. A recipient that processes such a URI reference MUST reject it as
+         * invalid", and an http(s) URI is "//" authority (with a host) and a path.
+         */
+        static String uriProblem(String uri) {
+            for (int i = 0; i < uri.length(); i++) {
+                char c = uri.charAt(i);
+                if (c <= 0x20 || c >= 0x7f) {
+                    return "holds the character U+" + String.format("%04X", (int) c) + " at index " + i + ": RFC 3986 2 "
+                            + "builds a URI from ASCII characters only, and Token Status List -21 6.2 says \"The value of "
+                            + "uri MUST be a URI conforming to [RFC3986]\"";
+                }
+            }
+            URI parsed;
+            try {
+                parsed = new URI(uri);
+            } catch (URISyntaxException e) {
+                return "is not a URI (" + e.getMessage() + "): Token Status List -21 6.2 says \"The value of uri MUST "
+                        + "be a URI conforming to [RFC3986]\"";
+            }
+            if (parsed.getScheme() == null) {
+                return "is a relative reference, not a URI (RFC 3986 4.1, 4.2: a URI has a scheme): Token Status List "
+                        + "-21 6.2 says \"The value of uri MUST be a URI conforming to [RFC3986]\"";
+            }
+            String scheme = parsed.getScheme();
+            if (("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                    && (parsed.isOpaque() || hostOf(parsed).isEmpty())) {
+                return "has no host: RFC 9110 4.2.2 (4.2.1 for http) writes an " + scheme.toLowerCase(java.util.Locale.ROOT)
+                        + " URI as \"//\" authority and a path, and says \"A sender MUST NOT generate an \"https\" URI "
+                        + "with an empty host identifier. A recipient that processes such a URI reference MUST reject "
+                        + "it as invalid\"";
+            }
+            return null;
+        }
+
+        /**
+         * A hierarchical URI's host as written: {@code java.net.URI.getHost()}, or, when it reads the authority as a
+         * registry name (RFC 3986 3.2.2 allows {@code _} in a reg-name), the authority without userinfo and port.
+         */
+        private static String hostOf(URI uri) {
+            if (uri.getHost() != null) {
+                return uri.getHost();
+            }
+            String authority = uri.getRawAuthority();
+            if (authority == null) {
+                return "";
+            }
+            String host = authority.substring(authority.lastIndexOf('@') + 1);
+            if (host.startsWith("[")) {
+                return host.indexOf(']') < 0 ? "" : host.substring(0, host.indexOf(']') + 1);
+            }
+            return host.lastIndexOf(':') < 0 ? host : host.substring(0, host.lastIndexOf(':'));
         }
 
         // ---- sdjwt.kb --------------------------------------------------------------------------------------------
@@ -2074,7 +2332,8 @@ public final class IndependentSdJwtVerifier {
         /**
          * The holder's presentation of this credential (RFC 9901 4.3, 7.3): the credential as issued plus a KB-JWT with
          * {@code typ kb+jwt}, an allowed {@code alg}, {@code iat} within {@code maxAge} before the verification time,
-         * the expected {@code aud} (a string, or an array that contains it) and {@code nonce}, and {@code sd_hash} over
+         * the expected {@code aud} (a single string, RFC 9901 4.3; an array is refused whatever it lists, review round 8)
+         * and {@code nonce}, and {@code sd_hash} over
          * the presentation up to and including the last {@code ~}. The KB-JWT signature is checked (Multipaz
          * {@code JsonWebSignature.verify}) under the key the credential binds ({@link #holderKey()}): {@code cnf.jwk}, or,
          * when {@code cnf} has no {@code jwk} member, the key a {@code did:jwk} {@code cnf.kid} encodes; an unreadable
@@ -2117,21 +2376,30 @@ public final class IndependentSdJwtVerifier {
             if (!ALLOWED_ALGS.contains(String.valueOf(kbHeader.opt("alg")))) {
                 problems.add("alg", "the KB-JWT alg " + kbHeader.opt("alg") + " is not one of " + ALLOWED_ALGS);
             }
-            Long iat = numericDate(claims, "iat");
+            BigDecimal iat = numericDate(claims, "iat");
             long earliest = at.minus(maxAge).getEpochSecond();
             long latest = at.getEpochSecond() + CLOCK_SKEW_SECONDS;
             if (iat == null) {
                 problems.add("iatMissing", "the KB-JWT carries no numeric iat");
-            } else if (iat > latest) {
-                problems.add("iatFuture", "the KB-JWT iat " + Instant.ofEpochSecond(iat) + " is after " + at);
-            } else if (iat < earliest) {
-                problems.add("iatTooOld", "the KB-JWT iat " + Instant.ofEpochSecond(iat) + " is more than " + maxAge
+            } else if (iat.compareTo(seconds(at).add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS))) > 0) {
+                problems.add("iatFuture", "the KB-JWT iat " + date(iat) + " is after " + at);
+            } else if (iat.compareTo(BigDecimal.valueOf(earliest)) < 0) {
+                problems.add("iatTooOld", "the KB-JWT iat " + date(iat) + " is more than " + maxAge
                         + " before " + at + ": a replayed presentation");
             }
             Object aud = claims.opt("aud");
-            boolean audIsArray = aud instanceof JSONArray;
-            if (!(kb.audience().equals(aud) || audIsArray && ((JSONArray) aud).toList().contains(kb.audience()))) {
-                problems.add("audMismatch", "the KB-JWT aud " + aud + " does not name this verifier (" + kb.audience() + ")");
+            // review round 8: RFC 9901 4.3 "aud: REQUIRED. The value MUST be a single string that identifies the intended
+            // receiver of the Key Binding JWT", narrower than RFC 7519 4.1.3, so an array is refused whatever it lists
+            boolean audNotString = aud != null && !(aud instanceof String);
+            if (audNotString) {
+                problems.add("audMismatch", "the KB-JWT aud " + aud + " is not a single string: RFC 9901 4.3 says its "
+                        + "value \"MUST be a single string that identifies the intended receiver of the Key Binding JWT\""
+                        + (aud instanceof JSONArray members && members.toList().contains(kb.audience())
+                        ? ", even though it lists this verifier (" + kb.audience() + ")" : ""));
+            } else if (!kb.audience().equals(aud)) {
+                problems.add("audMismatch", aud == null ? "the KB-JWT carries no aud: RFC 9901 4.3 makes it REQUIRED, a "
+                        + "single string naming this verifier (" + kb.audience() + ")"
+                        : "the KB-JWT aud " + aud + " does not name this verifier (" + kb.audience() + ")");
             }
             if (!kb.nonce().equals(claims.opt("nonce"))) {
                 problems.add("nonceMismatch", "the KB-JWT nonce " + claims.opt("nonce") + " is not this session's nonce");
@@ -2174,9 +2442,14 @@ public final class IndependentSdJwtVerifier {
                 multipazNote = "SdJwtKb.verify not run: no cnf.jwk";
             } else if (sdAlg == null || processed == null) {
                 multipazNote = "SdJwtKb.verify not run: Multipaz cannot process this credential (sdjwt.disclosures)";
-            } else if (audIsArray) {
-                multipazNote = "SdJwtKb.verify not run: Multipaz 0.102.0 reads aud only as a string, and this aud is an "
-                        + "array (RFC 7519 4.1.3 allows both)";
+            } else if (audNotString) {
+                multipazNote = "SdJwtKb.verify not run: the aud is no single string (sdjwt.kb:audMismatch), and Multipaz "
+                        + "0.102.0 reads aud only as one";
+            } else if (iat != null && !(claims.opt("iat") instanceof Integer || claims.opt("iat") instanceof Long)) {
+                // review round 8: Multipaz 0.102.0 reads the KB-JWT iat with toLong (NumberFormatException on 1.5)
+                multipazNote = "SdJwtKb.verify not run: the KB-JWT iat " + iat.toPlainString() + " is not written as an "
+                        + "integer, which RFC 7519 2 allows (\"non-integer values can be represented\") and Multipaz "
+                        + "0.102.0 cannot read (a recorded deviation); the checks above cover what it would";
             } else {
                 org.multipaz.crypto.PublicKey issuerKey = issuerSignatureVerified ? leafKey : null;
                 Function1<String, Boolean> nonceCheck = kb.nonce()::equals;

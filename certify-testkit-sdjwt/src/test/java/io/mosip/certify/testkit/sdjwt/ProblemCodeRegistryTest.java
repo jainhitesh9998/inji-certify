@@ -81,6 +81,14 @@ class ProblemCodeRegistryTest {
         for (String code : List.of("expired", "nbfFuture", "expBeforeNbf")) {
             assertCode("sdjwt.validity", code);
         }
+        // review round 8: a misplaced '...' key (RFC 9901 4.1 item 7, 4.2.4.2) is a shape rule of 7.1, declarable like
+        // sdNotArray and illegalName; aka_vcts (SD-JWT VC -28 2.2.2.2) and a status uri that is no RFC 3986 URI
+        // (Token Status List -21 6.2) are declarable like vct:notText and status:uriNotHttps
+        assertCode("sdjwt.disclosures", "misplacedEllipsis");
+        for (String code : List.of("akaVctsNotArray", "akaVctsEmpty", "akaVctsNotText", "akaVctsHasVct")) {
+            assertCode("sdjwt.vct", code);
+        }
+        assertCode("sdjwt.status", "uriInvalid");
         assertTrue(!IndependentSdJwtVerifier.isProblemCode("cnf", "notAJwk"), "an unregistered code never passes");
         assertTrue(!IndependentSdJwtVerifier.isProblemCode("cnf", "notJwk"),
                 "review round 3 split notJwk into kidOnly (declarable) and jwkMalformed (never declarable)");
