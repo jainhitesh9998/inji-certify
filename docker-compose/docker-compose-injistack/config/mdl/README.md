@@ -157,9 +157,9 @@ signer of M-11g/h and reports the one check it cannot make (the list's chain equ
 independent opinion on the same list is `docs/design/tools/verify_status_list.py` (pycose, cbor2, cryptography; the
 same problem codes as the Java harness), which also runs in CI over every sample that carries a status list.
 
-`MdlDemoConfigurationTest` (`certify-service`) holds the configuration to the pre-F-21 file minus this exact block,
-byte for byte, and to this block as the one documented here: restoring it means updating that test and its recording
-(`src/test/resources/mdl/mdl-configuration-with-status.json`) in the same change.
+`MdlDemoConfigurationTest` (`certify-service`) holds the committed configuration to the pre-F-21 file with this exact
+block restored (done 2026-12-07, M-11), byte for byte, against its recording
+(`src/test/resources/mdl/mdl-configuration-with-status.json`), and holds this block to the one documented here.
 
 ## The offer page's demo subjects
 
