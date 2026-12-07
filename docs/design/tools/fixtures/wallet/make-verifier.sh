@@ -26,6 +26,8 @@
 # is not the minimal encoding, while the certificate itself is signed normally. Round 6 added `ca-printable`,
 # `printable-issuer-leaf`, `ca-multivalued`, `multivalued-issuer-leaf`, `constructed-keyusage-leaf` and
 # `constructed-ski-leaf`, recorded the same way (its block alone, run against the committed `ca` and `verifier` keys).
+# Round 7 added `ca-modifier-letter`, `modifier-letter-issuer-leaf`, `ca-cjk-compat`, `ca-cjk-unified`,
+# `cjk-compat-issuer-leaf` and `unsorted-rdn-issuer-leaf` the same way.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -51,23 +53,27 @@ p521() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out "$1
 rsa()  { openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:${1:-2048}" -out "$2" 2>/dev/null; }
 
 # --- one X.509 certificate ------------------------------------------------------------------------------------------
-# cert <name> <key> <subject> <issuer-name|self> <serial|-> <not-before> <not-after> <extensions> [openssl argument…]
+# cert <name> <key> <subject> <issuer> <serial|-> <not-before> <not-after> <extensions> [openssl argument…]
+# <issuer> is `self`, the name of a certificate in verifier/ (signed with its own `<issuer>.key.pem`), or
+# `<issuer>@<key name>` for an issuer certificate that is another certificate for a committed key (`ca-printable@ca`:
+# the issuer name is `ca-printable`'s subject, the signature `ca.key.pem`'s). The key is an argument, never read from
+# the environment, so a variable left exported in the caller's shell cannot sign a fixture with another key.
 # A `-` serial leaves the choice to OpenSSL, which writes a random 20-octet one. The trailing arguments reach
 # `openssl x509` unchanged, which is how a certificate is signed with RSA-PSS (`-sigopt rsa_padding_mode:pss`).
-# `CAKEY` in the environment names the issuer's key when it is not `<issuer>.key.pem` (an issuer that is another
-# certificate for a committed key).
+# The subject is read as UTF-8 (`-utf8`), which an ASCII subject is too.
 cert() {
     local name="$1" key="$2" subject="$3" issuer="$4" serial="$5" before="$6" after="$7" ext="$8"
     shift 8
+    local issuer_name="${issuer%%@*}" issuer_key="${issuer#*@}"
     local serials=()
     [ "$serial" = - ] || serials=(-set_serial "$serial")
-    openssl req -new -key "$key" -subj "$subject" -out "$WORK/$name.csr" 2>/dev/null
+    openssl req -new -utf8 -key "$key" -subj "$subject" -out "$WORK/$name.csr" 2>/dev/null
     printf '%s\n' "$ext" > "$WORK/$name.ext"
     if [ "$issuer" = self ]; then
         openssl x509 -req -in "$WORK/$name.csr" -signkey "$key" ${serials[@]+"${serials[@]}"} "$@" \
             -not_before "$before" -not_after "$after" -extfile "$WORK/$name.ext" -out "$OUT/$name.pem" 2>/dev/null
     else
-        openssl x509 -req -in "$WORK/$name.csr" -CA "$OUT/$issuer.pem" -CAkey "${CAKEY:-$OUT/$issuer.key.pem}" \
+        openssl x509 -req -in "$WORK/$name.csr" -CA "$OUT/$issuer_name.pem" -CAkey "$OUT/$issuer_key.key.pem" \
             ${serials[@]+"${serials[@]}"} "$@" -not_before "$before" -not_after "$after" \
             -extfile "$WORK/$name.ext" -out "$OUT/$name.pem" 2>/dev/null
     fi
@@ -295,14 +301,14 @@ keyusage_leaf keyusage-empty-unused-leaf "Empty With Unused Bits" '03:01:07'
 printf '[req]\ndistinguished_name = dn\nstring_mask = default\n[dn]\n' > "$WORK/printable.cnf"
 OPENSSL_CONF="$WORK/printable.cnf" cert ca-printable "$OUT/ca.key.pem" "$CA_SUBJECT" self - \
     "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
-CAKEY="$OUT/ca.key.pem" cert printable-issuer-leaf "$OUT/verifier.key.pem" \
+cert printable-issuer-leaf "$OUT/verifier.key.pem" \
     "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture PrintableString Issuer Verifier" \
-    ca-printable - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
+    ca-printable@ca - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
 cert ca-multivalued "$OUT/ca.key.pem" "/C=IN+O=Inji Demo Certify/CN=Wallet Fixture Verifier CA" self - \
     "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
-CAKEY="$OUT/ca.key.pem" cert multivalued-issuer-leaf "$OUT/verifier.key.pem" \
+cert multivalued-issuer-leaf "$OUT/verifier.key.pem" \
     "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Multi-Valued Issuer Verifier" \
-    ca-multivalued - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
+    ca-multivalued@ca - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
 # Two leaves under the CA that write a BIT STRING and an OCTET STRING in the constructed form BER allows (X.690 sections
 # 8.6.1 and 8.7.1) and DER does not (section 10.2), each holding one primitive segment with the value the primitive form
 # would carry: keyUsage `23 04 | 03 02 07 80` (digitalSignature) and subjectKeyIdentifier `24 16 | 04 14 <20 octets>`.
@@ -315,6 +321,60 @@ subjectAltName=DNS:verifier.example
 authorityKeyIdentifier=keyid:always
 subjectKeyIdentifier=DER:24:16:04:14:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14'
 
+# Review round 7. A name value holding a non-ASCII code point matches only a value with exactly the same code points:
+# RFC 4518 section 2 prepares values with Unicode 3.2's tables, which a browser does not have, and its own NFKC and case
+# folding are a later Unicode's. Each leaf below is issued by the CA certificate whose subject it names (so its issuer
+# is that subject's bytes), and every one of these certificates is signed with `ca`'s key, so a chain fails or links by
+# the name alone. The CNs are written as UTF-8 octets because the macOS /bin/bash has no \u escape.
+# - `ca-modifier-letter` ends its CN in "C" and U+1D2C MODIFIER LETTER CAPITAL A, which Unicode 4.0 added: RFC 4518
+#   prohibits it as unassigned (Table A.1 of RFC 3454), and a browser's NFKC turns it into "A". `modifier-letter-
+#   issuer-leaf` does not link to `ca` ("...Verifier CA") and links to `ca-modifier-letter`.
+# - `ca-cjk-compat` ends its CN in U+2F868, a CJK compatibility ideograph whose NFKC is U+2136A in Unicode 3.2 and
+#   U+36FC since Unicode 4.0 (Corrigendum 4), and `ca-cjk-unified` has U+36FC in its place. `cjk-compat-issuer-leaf` is
+#   issued by the first: it does not link to `ca-cjk-unified`, which a browser's NFKC would have linked, and links to
+#   `ca-cjk-compat`.
+MODIFIER_A="$(printf '\341\264\254')"
+CJK_COMPAT="$(printf '\360\257\241\250')"
+CJK_UNIFIED="$(printf '\343\233\274')"
+cert ca-modifier-letter "$OUT/ca.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Verifier C$MODIFIER_A" self - \
+    "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
+cert modifier-letter-issuer-leaf "$OUT/verifier.key.pem" \
+    "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Modifier Letter Issuer Verifier" \
+    ca-modifier-letter@ca - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
+cert ca-cjk-compat "$OUT/ca.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Verifier CA $CJK_COMPAT" self - \
+    "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
+cert ca-cjk-unified "$OUT/ca.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Verifier CA $CJK_UNIFIED" self - \
+    "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
+cert cjk-compat-issuer-leaf "$OUT/verifier.key.pem" \
+    "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture CJK Compatibility Issuer Verifier" \
+    ca-cjk-compat@ca - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
+
+# `unsorted-rdn-issuer-leaf`: a leaf signed with `ca`'s key whose issuer is `ca-multivalued`'s subject with the two
+# members of its first RDN in the other order, SET { O, C }. DER writes a SET OF in ascending order of its members'
+# encodings (X.690 section 11.6), and C's (`30 09 ...`) sorts before O's (`30 18 ...`), so this is not DER. OpenSSL
+# writes every SET OF in DER order, so the order is made in a throwaway copy of `ca-multivalued` with the two members
+# swapped in place (every length kept). That copy's own signature no longer verifies, which `openssl x509 -CA` does not
+# look at: it copies the issuer name from the CA certificate's subject as written and checks only that the CA key
+# matches. The leaf itself is signed like any other, and xxd (from vim) is the one tool this block adds to OpenSSL.
+C_MEMBER="300906035504061302494e"                                    # SEQUENCE { countryName, PrintableString "IN" }
+O_MEMBER="3018060355040a0c11496e6a692044656d6f2043657274696679"      # SEQUENCE { organizationName, UTF8String ... }
+multivalued_hex="$(openssl x509 -in "$OUT/ca-multivalued.pem" -outform DER | xxd -p | tr -d '\n')"
+case "$multivalued_hex" in
+    *"$C_MEMBER$O_MEMBER"*) ;;
+    *) echo "ca-multivalued's first RDN is not SET { C, O } as expected" >&2; exit 1 ;;
+esac
+printf '%s' "${multivalued_hex//$C_MEMBER$O_MEMBER/$O_MEMBER$C_MEMBER}" | xxd -r -p > "$WORK/unsorted-ca.der"
+openssl req -new -utf8 -key "$OUT/verifier.key.pem" \
+    -subj "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Unsorted RDN Issuer Verifier" -out "$WORK/unsorted.csr" 2>/dev/null
+leaf_ext "subjectAltName=${D}verifier.example" always > "$WORK/unsorted.ext"
+openssl x509 -req -in "$WORK/unsorted.csr" -CA "$WORK/unsorted-ca.der" -CAform DER -CAkey "$OUT/ca.key.pem" \
+    -not_before "$NOW_BEFORE" -not_after "$NOW_AFTER" -extfile "$WORK/unsorted.ext" \
+    -out "$OUT/unsorted-rdn-issuer-leaf.pem" 2>/dev/null
+case "$(openssl x509 -in "$OUT/unsorted-rdn-issuer-leaf.pem" -outform DER | xxd -p | tr -d '\n')" in
+    *"$O_MEMBER$C_MEMBER"*) ;;
+    *) echo "unsorted-rdn-issuer-leaf's issuer did not keep the SET { O, C } order" >&2; exit 1 ;;
+esac
+
 # RSA-PSS with SHA-1, MGF1-SHA-1 and a 20-octet salt: every RSASSA-PSS-params field at its DEFAULT, so OpenSSL writes
 # the parameters as an empty SEQUENCE. The page refuses sha1WithRSAEncryption, and must refuse this spelling of SHA-1 too.
 cert rsa-pss-sha1-leaf "$OUT/rsa-pss-leaf.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture PSS SHA-1 Verifier" rsa-ca - \
@@ -326,14 +386,16 @@ cert rsa-leaf-under-small-ca "$OUT/rsa-leaf.key.pem" "/C=IN/O=Inji Demo Certify/
     rsa-small-ca - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
 
 # a notAfter in 2051, which RFC 5280 section 4.1.2.5 writes as GeneralizedTime: the harness rewrites its fields in place
-# to reach the GeneralizedTime half of the time reader (every other fixture ends before 2050, so it is all UTCTime)
+# to reach the GeneralizedTime half of the time reader (every other fixture ends before 2050, so it is all UTCTime). It
+# signs with `names`' key, so that key is made here (a full re-run deletes every .pem first, and `names` comes after).
+p256 "$OUT/names.key.pem"
 cert generalized-time "$OUT/names.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture GeneralizedTime" self - \
     "$NOW_BEFORE" "20510101000000Z" "$(leaf_ext "subjectAltName=${D}verifier.example" self)"
 
 # `names`: a self-signed leaf whose `CN` is four characters. The harness rewrites that one string's tag, keeping every
 # length identical, to reach the two string types a name attribute may use that no fixture would otherwise carry:
-# NumericString (tag 18) and UniversalString (tag 28, UCS-4). `X509.parse` does not verify signatures.
-p256 "$OUT/names.key.pem"
+# NumericString (tag 18) and UniversalString (tag 28, UCS-4). `X509.parse` does not verify signatures. Its key is made
+# above, before `generalized-time` signs with it.
 cert names "$OUT/names.key.pem" "/C=IN/O=Inji Demo Certify/CN=1234" self - \
     "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" self)"
 

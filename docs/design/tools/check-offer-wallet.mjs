@@ -1007,7 +1007,7 @@ const signatureIsReal = (certificate, signer = "ca") => verify("sha256", certifi
 
 /** An X.501 Name's DER from `[[[attribute, stringType, text], ...], ...]`, one inner list per RDN, in the order given. */
 const NAME_OIDS = { C: "550406", O: "55040a", OU: "55040b", CN: "550403", DC: "0992268993f22c640119" };
-const STRING_TAGS = { utf8: 0x0c, numeric: 0x12, printable: 0x13, teletex: 0x14, ia5: 0x16, universal: 0x1c, bmp: 0x1e };
+const STRING_TAGS = { utf8: 0x0c, numeric: 0x12, printable: 0x13, teletex: 0x14, ia5: 0x16, visible: 0x1a, universal: 0x1c, bmp: 0x1e };
 function nameDer(rdns) {
     const value = (type, text) => {
         if (type === "utf8") return Buffer.from(text, "utf8");
@@ -2925,8 +2925,12 @@ await section("20c. names are compared by RFC 5280 section 7.1: RDN by RDN, valu
     equal("and folded in a PrintableString too", same(CA_RDNS("printable", "printable", "wallet fixture verifier ca"), ca), true);
     equal("leading, trailing and repeated inner spaces are insignificant (RFC 4518 section 2.6.1)",
         same(CA_RDNS("utf8", "utf8", "  Wallet   Fixture Verifier CA  "), ca), true);
-    equal("a TAB and a NO-BREAK SPACE map to SPACE, and a SOFT HYPHEN to nothing (RFC 4518 section 2.2)",
-        same(CA_RDNS("utf8", "utf8", "Wallet\tFixture\u00a0Veri\u00adfier CA"), ca), true);
+    equal("an ASCII TAB and LINE FEED map to SPACE, and a NUL and a DELETE to nothing (RFC 4518 section 2.2)",
+        same(CA_RDNS("utf8", "utf8", "Wallet\tFixture\nVeri\u0000fier C\u007fA"), ca), true);
+    // review round 7: a NO-BREAK SPACE or a SOFT HYPHEN is not ASCII, so the value holding it is compared exactly (RFC
+    // 4518 would map them to SPACE and to nothing; the page refuses that match, see 20d)
+    equal("a NO-BREAK SPACE and a SOFT HYPHEN make the value non-ASCII, so it no longer matches (round 7: exact match)",
+        same(CA_RDNS("utf8", "utf8", "Wallet\tFixture\u00a0Veri\u00adfier CA"), ca), false);
     equal("a genuinely different CN does not match", same(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier CB"), ca), false);
     equal("removing an inner space is not insignificant", same(CA_RDNS("utf8", "utf8", "WalletFixture Verifier CA"), ca), false);
     equal("the same text under another attribute type (OU for O) does not match",
@@ -2946,17 +2950,16 @@ await section("20c. names are compared by RFC 5280 section 7.1: RDN by RDN, valu
     const prep = (text) => attempt(() => X509.stringPrep(text));
     equal("RFC 4518 section 2.6.1's own example: \"foo bar  \" prepares to \" foo  bar \"", prep("foo bar  "), " foo  bar ");
     equal("an empty value and an all-space value both prepare to two SPACEs", [prep(""), prep("   ")], ["  ", "  "]);
-    equal("U+00DF and U+1E9E fold to \"ss\", as Table B.2 folds them", [prep("Stra\u00dfe"), prep("STRA\u1e9eE")],
-        [" strasse ", " strasse "]);
-    equal("the final sigma folds to sigma wherever it stands", [prep("\u039f\u0394\u039f\u03a3"), prep("\u03bf\u03b4\u03bf\u03c2")],
-        [" \u03bf\u03b4\u03bf\u03c3 ", " \u03bf\u03b4\u03bf\u03c3 "]);
-    equal("MICRO SIGN and KELVIN SIGN fold to mu and k", [prep("\u00b5"), prep("\u212a")], [" \u03bc ", " k "]);
-    equal("U+0130 folds to i with a combining dot, and U+0131 is not folded to i (B.2 has no Turkic mapping)",
-        [prep("\u0130"), prep("\u0131"), prep("I")], [" i\u0307 ", " \u0131 ", " i "]);
-    equal("compatibility characters are folded after NFKC: U+2103 is \u00b0c, and a FULLWIDTH A is a",
-        [prep("\u2103"), prep("\uff21")], [" \u00b0c ", " a "]);
-    equal("a private-use code point or U+FFFD fails preparation (RFC 4518 section 2.4)", [prep("a\ue000"), prep("a\ufffd")],
-        [null, null]);
+    equal("ASCII is folded A-Z to a-z and nothing else, and its controls are mapped (RFC 4518 section 2.2)",
+        [prep("A\u0000B\tC"), prep("Z@[`{~"), prep("\u000b\u000cx\u000d\u001f")], [" ab  c ", " z@[`{~ ", " x "]);
+    // review round 7 (GPT, major): RFC 4518 is defined on Unicode 3.2's tables, which a browser does not have, so the
+    // page prepares only an all-ASCII value. Until round 6 these were folded and normalized with the browser's Unicode
+    // (sharp s and U+1E9E to "ss", final sigma to sigma, MICRO and KELVIN SIGN to mu and k, U+0130 to i with a dot,
+    // U+2103 to degree-c, a FULLWIDTH A to a); now none of them is prepared, and 20d shows what each one matches
+    equal("a value with a non-ASCII code point is not prepared (round 7)",
+        [prep("Stra\u00dfe"), prep("STRA\u1e9eE"), prep("\u03bf\u03b4\u03bf\u03c2"), prep("\u00b5"), prep("\u212a"),
+            prep("\u0130"), prep("\u0131"), prep("\u2103"), prep("\uff21"), prep("C\u1d2c"), prep("a\ue000"), prep("a\ufffd")],
+        [null, null, null, null, null, null, null, null, null, null, null, null]);
 
     // end to end, through checkRequest, with certificates the CA really signed
     const viaChain = async (leaf, top, keyName = "verifier") => checkRequestOf(jar(withMembers({}),
@@ -3006,6 +3009,247 @@ await section("20c. names are compared by RFC 5280 section 7.1: RDN by RDN, valu
     check("a self-signed leaf whose issuer re-encodes its subject still raises HAIP's self-signed finding",
         selfResult.ok === true && selfResult.findings.some((finding) => finding.includes("is self-signed")),
         JSON.stringify(selfResult.ok ? selfResult.findings : selfResult.message));
+});
+
+await section("20d. review round 7: non-ASCII values compared exactly, RDN members in DER order, restricted string sets, and DER forms", async () => {
+    const attempt = (run) => {
+        try {
+            return run();
+        } catch (error) {
+            return "threw: " + error.message;
+        }
+    };
+    const nameOf = (rdns) => X509.readName(nameDer(rdns));
+    const same = (left, right) => attempt(() => X509.sameName(nameOf(left), nameOf(right)));
+    const cn = (type, text) => [[["CN", type, text]]];
+    const ca = CA_RDNS();
+    // a Name from raw value octets, for the shapes `nameDer` does not write (a surrogate in a UniversalString, an octet
+    // outside a restricted string's set)
+    const rawName = (rdns) => X509.readName(derTlv(0x30, Buffer.concat(rdns.map((rdn) => Buffer.from(derTlv(0x31,
+        Buffer.concat(rdn.map(([short, tag, value]) => Buffer.from(derTlv(0x30, Buffer.concat([
+            Buffer.from(derTlv(0x06, Buffer.from(NAME_OIDS[short], "hex"))), Buffer.from(derTlv(tag, value))])))))))))));
+    const sameRaw = (left, right) => attempt(() => X509.sameName(rawName(left), rawName(right)));
+    const viaChain = async (leaf, top, keyName = "verifier") => checkRequestOf(jar(withMembers({}),
+        { keyName, x5c: [Buffer.from(leaf).toString("base64"), Buffer.from(top).toString("base64")] }));
+    /** Whether `signer` really signed the committed certificate `name` (node:crypto, not the page). */
+    const signedBy = (name, signer = "ca") => {
+        const der = fixtureDer(name);
+        const outer = X509.children(der, X509.element(der, 0));
+        return verify("sha256", der.subarray(outer[0].start, outer[0].end), { key: createPublicKey(pemText(signer)), dsaEncoding: "der" },
+            der.subarray(outer[2].contentStart + 1, outer[2].end));
+    };
+
+    // ---- finding 1 (GPT, major): RFC 4518 section 2 is defined on Unicode 3.2's tables, and a browser's NFKC and case
+    // folding are a later Unicode's. U+1D2C MODIFIER LETTER CAPITAL A is unassigned in 3.2, so RFC 4518 prohibits it
+    // and the comparison is Undefined; the browser's NFKC made it "A", and round 6 linked the issuer "...Verifier C\u1d2c"
+    // to the CA "...Verifier CA". U+2F868's NFKC is U+2136A in Unicode 3.2 and U+36FC since 4.0, and round 6 linked it to
+    // U+36FC. A value with any non-ASCII code point now matches only exactly the same code points.
+    for (const name of ["ca-modifier-letter", "modifier-letter-issuer-leaf", "ca-cjk-compat", "ca-cjk-unified",
+        "cjk-compat-issuer-leaf", "unsorted-rdn-issuer-leaf"]) {
+        check(`\`${name}\` is signed with the fixture CA's key (node:crypto)`, signedBy(name));
+    }
+    equal("`modifier-letter-issuer-leaf`'s issuer CN ends in U+1D2C, and `ca`'s in \"A\"",
+        [X509.parse(fixtureDer("modifier-letter-issuer-leaf")).issuer.attributes.at(-1).value,
+            X509.parse(fixtureDer("ca")).subject.attributes.at(-1).value],
+        ["Wallet Fixture Verifier C\u1d2c", "Wallet Fixture Verifier CA"]);
+    refusesWith("`modifier-letter-issuer-leaf` (issuer CN \"...C\" U+1D2C) under `ca` (\"...CA\")",
+        await viaChain(fixtureDer("modifier-letter-issuer-leaf"), fixtureDer("ca")), "R10", /does not link/);
+    equal("while under `ca-modifier-letter`, whose subject is its issuer's exact code points, it links",
+        (await viaChain(fixtureDer("modifier-letter-issuer-leaf"), fixtureDer("ca-modifier-letter"))).ok, true);
+    equal("`cjk-compat-issuer-leaf`'s issuer CN ends in U+2F868, `ca-cjk-unified`'s in U+36FC (NFKC-equal in a browser)",
+        [Array.from(X509.parse(fixtureDer("cjk-compat-issuer-leaf")).issuer.attributes.at(-1).value).at(-1).codePointAt(0),
+            Array.from(X509.parse(fixtureDer("ca-cjk-unified")).subject.attributes.at(-1).value).at(-1).codePointAt(0),
+            "\u{2f868}".normalize("NFKC") === "\u36fc"],
+        [0x2f868, 0x36fc, true]);
+    refusesWith("`cjk-compat-issuer-leaf` (U+2F868) under `ca-cjk-unified` (U+36FC)",
+        await viaChain(fixtureDer("cjk-compat-issuer-leaf"), fixtureDer("ca-cjk-unified")), "R10", /does not link/);
+    equal("while under `ca-cjk-compat` it links", (await viaChain(fixtureDer("cjk-compat-issuer-leaf"), fixtureDer("ca-cjk-compat"))).ok,
+        true);
+    // RFC 4518 with Unicode 3.2's tables would link U+2F868 to U+2136A; the page refuses that too (it refuses more than
+    // RFC 4518, never less): `verifier` with its issuer CN ending in U+2136A, signed by the CA's key, under `ca-cjk-compat`
+    const toOld = withTbsField("verifier", 3, nameDer(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier CA \u{2136a}")));
+    check("the U+2136A issuer is really signed by the CA", signatureIsReal(toOld));
+    refusesWith("an issuer ending in U+2136A (Unicode 3.2's NFKC of U+2F868) under `ca-cjk-compat`",
+        await viaChain(toOld, fixtureDer("ca-cjk-compat")), "R10", /does not link/);
+    // the reviewer's own reproduction, built by the harness: `verifier`'s issuer CN "...C" U+1D2C, signed by the CA
+    const reviewerModifier = withTbsField("verifier", 3, nameDer(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier C\u1d2c")));
+    check("the reviewer's U+1D2C issuer is really signed by the CA", signatureIsReal(reviewerModifier));
+    refusesWith("the reviewer's U+1D2C issuer under `ca`", await viaChain(reviewerModifier, fixtureDer("ca")), "R10", /does not link/);
+
+    // what a non-ASCII value matches now: exactly its own code points, in any of the four prepared string types
+    equal("the same non-ASCII code points match across UTF8String, BMPString (UCS-2: the BMP only) and UniversalString",
+        [same(cn("utf8", "Stra\u00dfe \u36fc"), cn("bmp", "Stra\u00dfe \u36fc")),
+            same(cn("utf8", "Stra\u00dfe \u{2f868}"), cn("universal", "Stra\u00dfe \u{2f868}")),
+            same(cn("utf8", "\u{1d2c}"), cn("utf8", "\u{1d2c}"))],
+        [true, true, true]);
+    equal("U+1D2C does not match A, nor U+2F868 U+36FC or U+2136A",
+        [same(cn("utf8", "C\u1d2c"), cn("utf8", "CA")), same(cn("utf8", "\u{2f868}"), cn("utf8", "\u36fc")),
+            same(cn("utf8", "\u{2f868}"), cn("utf8", "\u{2136a}"))],
+        [false, false, false]);
+    // the accepted deviation: names RFC 4518 matches and the page does not (each refuses, none accepts)
+    equal("refused although RFC 4518 matches them: sharp s, U+1E9E, final sigma, MICRO and KELVIN SIGN, U+2103, FULLWIDTH A",
+        [same(cn("utf8", "Stra\u00dfe"), cn("utf8", "STRASSE")), same(cn("utf8", "Stra\u00dfe"), cn("utf8", "STRA\u1e9eE")),
+            same(cn("utf8", "\u039f\u0394\u039f\u03a3"), cn("utf8", "\u03bf\u03b4\u03bf\u03c2")),
+            same(cn("utf8", "\u00b5"), cn("utf8", "\u03bc")), same(cn("utf8", "\u212a"), cn("utf8", "k")),
+            same(cn("utf8", "\u2103"), cn("utf8", "\u00b0c")), same(cn("utf8", "\uff21"), cn("utf8", "a"))],
+        [false, false, false, false, false, false, false]);
+    equal("refused although RFC 4518 matches them: NFC against NFD, and case or spacing next to a non-ASCII letter",
+        [same(cn("utf8", "Caf\u00e9"), cn("utf8", "Cafe\u0301")), same(cn("utf8", "Wallet \u00c4"), cn("utf8", "WALLET \u00c4")),
+            same(cn("utf8", "\u00c4  B"), cn("utf8", "\u00c4 B")), same(cn("utf8", " \u00c4"), cn("utf8", "\u00c4"))],
+        [false, false, false, false]);
+    equal("a UTF8String's leading U+FEFF is a code point of the value, not dropped, so the value is compared exactly",
+        [same(cn("utf8", "\ufeffWallet Fixture Verifier CA"), cn("utf8", "Wallet Fixture Verifier CA")),
+            attempt(() => nameOf(cn("utf8", "\ufeffCA")).attributes[0].value)],
+        [false, "\ufeffCA"]);
+    // a non-ASCII value holding a prohibited code point matches nothing, not even itself (RFC 4518 section 2.4: Undefined)
+    for (const [label, text] of [["private use U+E000", "a\ue000"], ["U+FFFD", "a\ufffd"], ["unassigned U+0378", "a\u0378"],
+        ["the non-character U+FDD0", "a\ufdd0"], ["Table C.8's U+202E RIGHT-TO-LEFT OVERRIDE", "a\u202eb"],
+        ["Table C.8's U+0340", "a\u0340"], ["a lone surrogate in a BMPString", "a\ud800"]]) {
+        equal(`a value holding ${label} does not match itself`, same(cn(label.includes("BMPString") ? "bmp" : "utf8", text),
+            cn(label.includes("BMPString") ? "bmp" : "utf8", text)), false);
+    }
+    // a BMPString is UCS-2 and a UniversalString UCS-4: two surrogate units are two surrogate code points there, though
+    // a JavaScript string joins them into U+1F600
+    equal("a BMPString or a UniversalString writing U+D83D U+DE00 matches nothing; UTF-8's U+1F600 matches itself",
+        [sameRaw([[["CN", 0x1e, Buffer.from("d83dde00", "hex")]]], [[["CN", 0x1e, Buffer.from("d83dde00", "hex")]]]),
+            sameRaw([[["CN", 0x1c, Buffer.from("0000d83d0000de00", "hex")]]], [[["CN", 0x1c, Buffer.from("0000d83d0000de00", "hex")]]]),
+            sameRaw([[["CN", 0x1e, Buffer.from("d83dde00", "hex")]]], [[["CN", 0x0c, Buffer.from("\u{1f600}", "utf8")]]]),
+            same(cn("utf8", "\u{1f600}"), cn("universal", "\u{1f600}"))],
+        [false, false, false, true]);
+    // the ASCII side keeps RFC 4518 in full: across types, case and insignificant spaces (20c has more)
+    equal("an ASCII value still matches across types, in any case, with insignificant spaces",
+        [same(CA_RDNS("printable", "bmp", "  WALLET fixture   Verifier ca"), ca), same(cn("universal", "AbC"), cn("printable", "abc"))],
+        [true, true]);
+
+    // ---- finding 3 (Opus, minor): a restricted string holding a character its type does not have matches nothing
+    // (X.680 (02/2021) section 41.4 Table 10 PrintableString, 41.2 Table 9 NumericString, 41.1 Table 8 VisibleString).
+    // Read as Latin-1, a PrintableString's C9 was "\u00c9" and matched a UTF8String's.
+    for (const [label, octet] of [["C9", 0xc9], ["NUL", 0x00], ["@", 0x40], ["DELETE (7F)", 0x7f]]) {
+        const bad = [[["CN", 0x13, Buffer.from([0x61, octet, 0x62])]]];
+        equal(`a PrintableString holding ${label} matches nothing: not itself, not its UTF8String reading`,
+            [sameRaw(bad, bad), sameRaw(bad, [[["CN", 0x0c, Buffer.from("a" + String.fromCharCode(octet) + "b", "utf8")]]])],
+            [false, false]);
+    }
+    equal("every character of PrintableString's set is kept, and matches its UTF8String twin",
+        same(cn("printable", "Az09 '()+,-./:=?"), cn("utf8", "aZ09 '()+,-./:=?")), true);
+    const latinTop = withTbsField("ca", 5, nameDer(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier C\u00c9")));
+    const latinLeaf = withTbsField("verifier", 3, nameDer(CA_RDNS("utf8", "printable", "Wallet Fixture Verifier C\u00c9")));
+    check("the PrintableString-C9 issuer and its UTF-8 CA are both really signed by the CA's key",
+        signatureIsReal(latinTop) && signatureIsReal(latinLeaf));
+    refusesWith("an issuer CN written as a PrintableString holding C9, under a CA whose CN is the UTF8String \"...C\u00c9\"",
+        await viaChain(latinLeaf, latinTop), "R10", /does not link/);
+    equal("while the same issuer written as that UTF8String links to it, so the PrintableString alone is refused",
+        (await viaChain(withTbsField("verifier", 3, nameDer(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier C\u00c9"))),
+            latinTop)).ok, true);
+    equal("a NumericString of digits and SPACE matches itself; one holding a letter matches nothing",
+        [same(cn("numeric", "12 34"), cn("numeric", "12 34")), same(cn("numeric", "12a"), cn("numeric", "12a"))], [true, false]);
+    equal("a VisibleString of graphic ASCII matches itself; one holding DELETE or C9 matches nothing",
+        [same(cn("visible", "a~ b"), cn("visible", "a~ b")), same(cn("visible", "a\u007f"), cn("visible", "a\u007f")),
+            sameRaw([[["CN", 0x1a, Buffer.from([0x61, 0xc9])]]], [[["CN", 0x1a, Buffer.from([0x61, 0xc9])]]])],
+        [true, false, false]);
+    equal("an IA5String with an octet above 0x7F matches nothing; an ASCII one matches case-insensitively",
+        [same([[["DC", "ia5", "caf\u00e9"]]], [[["DC", "ia5", "caf\u00e9"]]]), same([[["DC", "ia5", "CAFE"]]], [[["DC", "ia5", "cafe"]]])],
+        [false, true]);
+
+    // ---- finding 2 (GPT and Opus, minor): an RDN is a SET OF, and DER writes its members in ascending order of their
+    // encodings (X.690 section 11.6). C's member (`30 09 ...`) sorts before O's (`30 18 ...`).
+    equal("an RDN written SET { C, O } is read, and SET { O, C } is refused, citing X.690 section 11.6",
+        [attempt(() => nameOf([[["C", "printable", "IN"], ["O", "utf8", "Inji Demo Certify"]]]).text),
+            /not in DER order.*X\.690 section 11\.6/.test(attempt(() => nameOf([[["O", "utf8", "Inji Demo Certify"], ["C", "printable", "IN"]]])))],
+        ["C=IN, O=Inji Demo Certify", true]);
+    equal("two equal members are in order (at or after the previous one)",
+        attempt(() => nameOf([[["CN", "utf8", "a"], ["CN", "utf8", "a"]]]).text), "CN=a, CN=a");
+    equal("members are ordered by their whole encoding, not by type: CN=b before CN=a is refused, CN=a before O=a read",
+        [/not in DER order/.test(attempt(() => nameOf([[["CN", "utf8", "b"], ["CN", "utf8", "a"]]]))),
+            attempt(() => nameOf([[["CN", "utf8", "a"], ["O", "utf8", "a"]]]).text)],
+        [true, "CN=a, O=a"]);
+    const unsorted = fixtureDer("unsorted-rdn-issuer-leaf");
+    check("`unsorted-rdn-issuer-leaf`'s issuer writes O's member before C's",
+        hex(unsorted).includes("3018060355040a0c11496e6a692044656d6f2043657274696679" + "300906035504061302494e"));
+    check("`unsorted-rdn-issuer-leaf` is refused by X509.parse for the order alone",
+        /RelativeDistinguishedName's members are not in DER order: .*\(X\.690 section 11\.6\)/.test(attempt(() => X509.parse(unsorted))),
+        String(attempt(() => X509.parse(unsorted) && "accepted")));
+    refusesWith("a request whose leaf is `unsorted-rdn-issuer-leaf`, under `ca-multivalued` (openssl verify accepts it)",
+        await viaChain(unsorted, fixtureDer("ca-multivalued")), "R10", /not in DER order.*X\.690 section 11\.6/);
+    equal("while `multivalued-issuer-leaf` (SET { C, O }) under `ca-multivalued` still links",
+        (await viaChain(fixtureDer("multivalued-issuer-leaf"), fixtureDer("ca-multivalued"))).ok, true);
+
+    // ---- test gaps (Opus): each check below fails when the line it names is mutated
+    // sameName: the same number of attributes in each RDN, and each of the other's attributes used once
+    equal("an RDN {CN=a} does not match {CN=a, O=b}, though the names have one RDN each (the attribute count)",
+        same([[["CN", "utf8", "a"]]], [[["CN", "utf8", "a"], ["O", "utf8", "b"]]]), false);
+    equal("{CN=a, CN=a} does not match {CN=a, CN=b} (an attribute of the other RDN pairs once)",
+        same([[["CN", "utf8", "a"], ["CN", "utf8", "a"]]], [[["CN", "utf8", "a"], ["CN", "utf8", "b"]]]), false);
+    // an empty RDN (RFC 5280 section 4.1.2.4: SET SIZE (1..MAX))
+    check("a Name holding an empty RDN is refused",
+        /RelativeDistinguishedName is empty/.test(attempt(() => X509.readName(new Uint8Array([0x30, 0x02, 0x31, 0x00])))),
+        attempt(() => X509.readName(new Uint8Array([0x30, 0x02, 0x31, 0x00]))));
+    // every universal type's one DER form (UNIVERSAL_FORMS): the right form is read, the other refused
+    const FORMS = [[1, false], [2, false], [3, false], [4, false], [5, false], [6, false], [12, false], [16, true], [17, true],
+        [18, false], [19, false], [20, false], [21, false], [22, false], [23, false], [24, false], [25, false], [26, false],
+        [27, false], [28, false], [30, false]];
+    for (const [tag, constructed] of FORMS) {
+        const right = tag | (constructed ? 0x20 : 0);
+        const refusal = attempt(() => X509.element(new Uint8Array([right ^ 0x20, 0x00]), 0));
+        equal(`universal tag ${tag}: the ${constructed ? "constructed" : "primitive"} form is read, the other refused`,
+            [attempt(() => X509.element(new Uint8Array([right, 0x00]), 0).tag),
+                new RegExp(`written in the ${constructed ? "primitive" : "constructed"} form, and DER writes it `
+                    + `${constructed ? "constructed" : "primitive"}`).test(refusal)],
+            [tag, true]);
+    }
+    // the IMPLICIT and EXPLICIT tags the page reads (X.690 (02/2021) sections 8.14.3 and 8.14.4), each re-signed by the CA
+    const withExtension = (name, oidHex, extnValue) => {
+        const der = fixtureDer(name);
+        const fields = X509.children(der, X509.children(der, X509.element(der, 0))[0]);
+        const index = fields.findIndex((field) => field.cls === 2 && field.tag === 3);
+        const list = X509.children(der, X509.children(der, fields[index])[0]).map((extension) => {
+            const parts = X509.children(der, extension);
+            if (hex(der.subarray(parts[0].contentStart, parts[0].end)) !== oidHex) return Buffer.from(der.subarray(extension.start, extension.end));
+            return Buffer.from(derTlv(0x30, Buffer.concat([...parts.slice(0, -1).map((part) => Buffer.from(der.subarray(part.start, part.end))),
+                Buffer.from(derTlv(0x04, extnValue))])));
+        });
+        return withTbsField(name, index, derTlv(0xa3, derTlv(0x30, Buffer.concat(list))));
+    };
+    const withTbsFields = (name, edit) => {
+        const original = fixtureDer(name);
+        const [tbs, algorithm] = X509.children(original, X509.element(original, 0));
+        const fields = X509.children(original, tbs).map((member) => Buffer.from(original.subarray(member.start, member.end)));
+        edit(fields);
+        return signedWith(derTlv(0x30, Buffer.concat(fields)), original.subarray(algorithm.start, algorithm.end), "ca");
+    };
+    const parsed = (certificate) => attempt(() => X509.parse(certificate));
+    /** What `X509.parse` made of a certificate, as text: the refusal, or "accepted". */
+    const outcome = (certificate) => (typeof parsed(certificate) === "object" ? "accepted" : parsed(certificate));
+    const directoryName = Buffer.from(derTlv(0xa4, nameDer(CA_RDNS())));
+    const sanWith = (tag) => withExtension("verifier", "551d11", derTlv(0x30, Buffer.concat([
+        Buffer.from(derTlv(0x82, Buffer.from("verifier.example"))), Buffer.from(derTlv(tag, tag === 0xa4 ? nameDer(CA_RDNS()) : directoryName))])));
+    const sanConstructed = sanWith(0xa4);
+    check("a subjectAltName with a directoryName [4] (EXPLICIT, so constructed) is read, and the CA really signed it",
+        signatureIsReal(sanConstructed) && typeof parsed(sanConstructed) === "object"
+            && parsed(sanConstructed).sans.dnsNames.join() === "verifier.example", outcome(sanConstructed));
+    equal("and a request whose leaf carries it is accepted", (await viaChain(sanConstructed, fixtureDer("ca"))).ok, true);
+    check("a directoryName [4] in the primitive form is refused",
+        /a subjectAltName GeneralName \[4\] is written in the primitive form/.test(parsed(sanWith(0x84))), outcome(sanWith(0x84)));
+    const keyId = Buffer.from(X509.parse(fixtureDer("verifier")).aki);
+    const akiWith = (issuerTag) => withExtension("verifier", "551d23", derTlv(0x30, Buffer.concat([Buffer.from(derTlv(0x80, keyId)),
+        Buffer.from(derTlv(issuerTag, directoryName)), Buffer.from(derTlv(0x82, Buffer.from([0x01])))])));
+    const akiConstructed = akiWith(0xa1);
+    check("an authorityKeyIdentifier with authorityCertIssuer [1] (IMPLICIT GeneralNames, constructed) is read",
+        signatureIsReal(akiConstructed) && typeof parsed(akiConstructed) === "object" && sameBytes(parsed(akiConstructed).aki, keyId),
+        outcome(akiConstructed));
+    equal("and a request whose leaf carries it is accepted", (await viaChain(akiConstructed, fixtureDer("ca"))).ok, true);
+    check("an authorityCertIssuer [1] in the primitive form is refused",
+        /an authorityKeyIdentifier member \[1\] is written in the primitive form/.test(parsed(akiWith(0x81))), outcome(akiWith(0x81)));
+    const akiSet = withExtension("verifier", "551d23", derTlv(0x31, derTlv(0x80, keyId)));
+    check("an authorityKeyIdentifier written as a SET rather than a SEQUENCE is refused",
+        /authorityKeyIdentifier has the wrong DER tag/.test(parsed(akiSet)), outcome(akiSet));
+    // issuerUniqueID [1] IMPLICIT BIT STRING, so primitive (RFC 5280 section 4.1, X.690 sections 8.14.4 and 10.2)
+    const uniqueId = (octets) => withTbsFields("verifier", (fields) => fields.splice(7, 0, Buffer.from(octets, "hex")));
+    check("an issuerUniqueID [1] in the primitive form is read, and the CA really signed it",
+        signatureIsReal(uniqueId("810200ab")) && typeof parsed(uniqueId("810200ab")) === "object", outcome(uniqueId("810200ab")));
+    check("an issuerUniqueID [1] in the constructed form is refused",
+        /a unique identifier \[1\] is written in the constructed form/.test(parsed(uniqueId("a104030200ab"))),
+        outcome(uniqueId("a104030200ab")));
 });
 
 await section("21. links: the schemes, the forms and the 8 KiB limit (plan 4.4)", async () => {

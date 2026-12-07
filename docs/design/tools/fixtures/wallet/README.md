@@ -50,8 +50,8 @@ values: a tag other than 18 around `issuerAuth`, a tag on any of its four elemen
 
 ## The test verifier: `verifier/` (P5-03c)
 
-`docs/design/tools/fixtures/wallet/make-verifier.sh` builds these with OpenSSL 3.6 and nothing else, and the output is
-committed; a re-run is a deliberate re-record, never part of a test:
+`docs/design/tools/fixtures/wallet/make-verifier.sh` builds these with OpenSSL 3.6 (and `xxd` for one in-place byte swap,
+`unsorted-rdn-issuer-leaf`), and the output is committed; a re-run is a deliberate re-record, never part of a test:
 
 ```bash
 docs/design/tools/fixtures/wallet/make-verifier.sh
@@ -85,6 +85,9 @@ own chain and client-identifier checks (plan 4.5, R6/R7/R10) run offline against
 | `constructed-keyusage-leaf.pem`, `constructed-ski-leaf.pem` | two leaves under the CA (with `verifier`'s key) whose `keyUsage` BIT STRING (`23 04 03 02 07 80`) and `subjectKeyIdentifier` OCTET STRING (`24 16 04 14 …`) are written in the constructed form, each one primitive segment holding what the primitive form would: BER allows it (X.690 §8.6.1, §8.7.1), DER does not (§10.2). Each is signed by the CA, so the form alone is wrong. OpenSSL 3.6 accepts both (it decodes extensions as BER); the page refuses both |
 | `ca-printable.pem`, `printable-issuer-leaf.pem` | the CA's own key and subject with every attribute a PrintableString (OpenSSL's `string_mask = default`; `ca` is UTF8String for O and CN), and a leaf it issued (with `verifier`'s key) whose issuer is therefore the PrintableString spelling of `ca`'s subject. RFC 5280 §7.1 matches them, so `[printable-issuer-leaf, ca]` and `[verifier, ca-printable]` both link, and `openssl verify -CAfile ca.pem` accepts the leaf |
 | `ca-multivalued.pem`, `multivalued-issuer-leaf.pem` | the CA's own key with C and O in one multi-valued RDN (`/C=IN+O=Inji Demo Certify/CN=…`), and a leaf it issued: the same text as `ca`'s subject in two RDNs instead of three, which RFC 5280 §7.1 does not match, so `[multivalued-issuer-leaf, ca]` does not link (`openssl verify` refuses it too) while `[multivalued-issuer-leaf, ca-multivalued]` does |
+| `ca-modifier-letter.pem`, `modifier-letter-issuer-leaf.pem` | the CA's own key under `CN=Wallet Fixture Verifier C`U+1D2C (MODIFIER LETTER CAPITAL A, added in Unicode 4.0), and a leaf it issued (with `verifier`'s key). A browser's NFKC turns U+1D2C into `A`, and RFC 4518 prohibits it as unassigned in Unicode 3.2; the page compares a non-ASCII value exactly, so `[modifier-letter-issuer-leaf, ca]` does not link and `[modifier-letter-issuer-leaf, ca-modifier-letter]` does. `openssl verify` agrees with both |
+| `ca-cjk-compat.pem`, `ca-cjk-unified.pem`, `cjk-compat-issuer-leaf.pem` | the CA's own key under `CN=Wallet Fixture Verifier CA ` followed by U+2F868 (a CJK compatibility ideograph whose NFKC is U+2136A in Unicode 3.2 and U+36FC since 4.0) and by U+36FC, and a leaf the first issued. `[cjk-compat-issuer-leaf, ca-cjk-unified]` does not link, although a browser's NFKC makes the two CNs equal; `[cjk-compat-issuer-leaf, ca-cjk-compat]` does. `openssl verify` agrees with both |
+| `unsorted-rdn-issuer-leaf.pem` | a leaf signed with the CA's key whose issuer is `ca-multivalued`'s subject with its first RDN's members in the other order, `SET { O, C }`: X.690 §11.6 orders a SET OF by its members' encodings, and C's sorts first, so this is not DER and the page refuses the certificate. OpenSSL writes every SET OF in order, so the script swaps the two members in a throwaway copy of `ca-multivalued` and issues the leaf from it; `openssl verify` accepts the leaf under `ca-multivalued` (it compares a re-sorted copy of each name), the page does not |
 | `keyagreement-leaf.pem` | a leaf under the CA whose `keyUsage` is `keyAgreement` only (with `verifier`'s key): it may not sign the request object (RFC 5280 §4.2.1.3) |
 | `rsa-pss-sha1-leaf.pem` | the RSA CA signing with RSA-PSS over SHA-1, MGF1-SHA-1 and a 20-octet salt, every parameter at its DEFAULT (with `rsa-pss-leaf`'s key): SHA-1 is refused whether it is spelled `sha1WithRSAEncryption` or RSA-PSS |
 | `rsa-leaf-under-small-ca.pem` | a 2048-bit leaf (with `rsa-leaf`'s key) signed by the 1024-bit `rsa-small-ca`: the 2048-bit floor holds for a certificate's signer too |
@@ -112,6 +115,22 @@ the dNSName `[2]`, the authorityKeyIdentifier `[0]`, basicConstraints' SEQUENCE 
 NULL; the outer signatureValue BIT STRING is flipped in place, as it lies outside the signed TBS. The name-matching
 checks replace `verifier`'s issuer Name with one built by the harness (another case, insignificant spaces, a different
 CN, C and O grouped into one RDN) and sign the TBS again with the CA's key.
+
+Review round 7 adds `ca-modifier-letter`, `modifier-letter-issuer-leaf`, `ca-cjk-compat`, `ca-cjk-unified`,
+`cjk-compat-issuer-leaf` and `unsorted-rdn-issuer-leaf` (recorded by running only that block of the script against the
+committed `ca` and `verifier` keys, so no earlier file changed), and changes what the name checks expect. Names are
+compared by RFC 5280 §7.1 (RDN by RDN, attribute types by OID), with one deliberate deviation in how two attribute
+values match. RFC 5280 §7.1 asks for RFC 4518 §2's string preparation (transcode, map with RFC 3454 Table B.2's case
+folding, NFKC, prohibit, bidi, insignificant spaces), and those steps are defined on Unicode 3.2's tables, which a
+browser does not have: its NFKC and case folding are its own Unicode version's. So the page prepares a value only when
+every code point of it is ASCII, where every step is the same in every Unicode version; a value with any other code
+point matches only a value with exactly the same code points (the string type may differ), and nothing at all, not even
+itself, when one of them is unassigned in the browser's Unicode, private use, a surrogate, U+FFFD or one of Table C.8's.
+This refuses names RFC 4518 matches (`Straße` and `STRASSE`, fullwidth letters, a precomposed and a decomposed letter, a
+NO-BREAK SPACE, a case or spacing difference next to a non-ASCII letter), and matches more than RFC 4518 in one case
+only: two values with exactly the same code points, one of which Unicode assigned after 3.2. A PrintableString,
+NumericString or VisibleString holding a character outside its X.680 set, and an IA5String holding an octet above
+`0x7F`, match nothing.
 
 Every validity range is written with an explicit `-not_before`/`-not_after`, because three checks are about the clock.
 The harness pins "now" at **2026-11-15T09:00:00Z**, which is inside every leaf's validity except `expired` and `future`.

@@ -116,9 +116,13 @@ var X509 = (function () {
   }
 
   /**
-   * A context-specific element held to the form of the type it tags: an IMPLICIT tag keeps the underlying type's form
-   * (primitive for an OCTET STRING, an IA5String or an INTEGER, so DER's section 10.2 and section 8.3.1 carry over), and
-   * an EXPLICIT one, or an IMPLICIT one over a SEQUENCE, is constructed (X.690 sections 8.14.3 and 8.14.4).
+   * A context-specific element held to the form of the type it tags. In X.690 (02/2021), section 8.14.3 makes an
+   * EXPLICIT tag's encoding constructed ("If implicit tagging ... was not used in the definition of the type, the
+   * encoding shall be constructed"), and section 8.14.4 makes an IMPLICIT one keep the form of the type it tags ("the
+   * encoding shall be constructed if the base encoding is constructed, and shall be primitive otherwise"): constructed
+   * over a SEQUENCE, primitive over an OCTET STRING, an IA5String or an INTEGER, so DER's section 10.2 and section 8.3.1
+   * carry over. (The numbers are that edition's: its section 8.14.1 is about EncodingPrefixedType, so an edition
+   * without one numbers the two rules differently.)
    */
   function requireForm(el, constructed, what) {
     if (el.constructed !== constructed) {
@@ -259,8 +263,8 @@ var X509 = (function () {
     var value = content(bytes, el);
     var text;
     switch (el.cls === UNIVERSAL ? el.tag : -1) {
-      case 12: // UTF8String
-        text = new TextDecoder("utf-8", { fatal: true }).decode(value);
+      case 12: // UTF8String, every code point kept: a leading U+FEFF is a character of the value, not a mark to drop
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(value);
         break;
       case 18: // NumericString: the digits and the space, one per octet (X.680 section 41)
       case 19: // PrintableString
@@ -291,10 +295,26 @@ var X509 = (function () {
   }
 
   /**
+   * X.690 section 11.6's order of two members of a SET OF: "compared as octet strings with the shorter components being
+   * padded at their trailing end with 0-octets". Negative, zero or positive as `left` sorts before, with or after `right`.
+   */
+  function compareSetOfMembers(left, right) {
+    for (var i = 0; i < Math.max(left.length, right.length); i++) {
+      var difference = (i < left.length ? left[i] : 0) - (i < right.length ? right[i] : 0);
+      if (difference !== 0) return difference;
+    }
+    return 0;
+  }
+
+  /**
    * An X.501 Name (RFC 5280 section 4.1.2.4): `SEQUENCE OF SET OF SEQUENCE { type, value }`, in DER order, which is the
    * order openssl prints. `attributes` is the flat list the card shows, and `text` its one-line form. `rdns` keeps the
    * RDN boundaries that `sameName` compares by: each RDN's attributes as the attribute type's OID and the key its value
-   * is matched by (`matchKey`: the value after RFC 4518 string preparation, for the types that get it).
+   * is matched by (`matchKey`).
+   *
+   * An RDN is a SET OF, so DER writes its members in ascending order of their encodings (X.690 section 11.6), and one
+   * written in another order is refused: it is a second spelling of the same name, and the certificate's signature and
+   * `x509_hash` are over these bytes. The order decides nothing else: `sameName` pairs an RDN's members by value.
    */
   function name(bytes, el) {
     requireTag(el, UNIVERSAL, 16, "a Name");
@@ -304,6 +324,13 @@ var X509 = (function () {
       var members = children(bytes, rdn);
       // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF AttributeTypeAndValue (RFC 5280 section 4.1.2.4)
       if (!members.length) throw new Error("a RelativeDistinguishedName is empty (RFC 5280 section 4.1.2.4)");
+      for (var m = 1; m < members.length; m++) {
+        if (compareSetOfMembers(bytes.subarray(members[m - 1].start, members[m - 1].end),
+          bytes.subarray(members[m].start, members[m].end)) > 0) {
+          throw new Error("a RelativeDistinguishedName's members are not in DER order: a SET OF is written with its "
+            + "members' encodings in ascending order (X.690 section 11.6)");
+        }
+      }
       return members.map(function (atv) {
         requireTag(atv, UNIVERSAL, 16, "an AttributeTypeAndValue");
         var pair = children(bytes, atv);
@@ -311,8 +338,7 @@ var X509 = (function () {
         var type = oid(bytes, pair[0]);
         var value = directoryString(bytes, pair[1]);
         attributes.push({ oid: type, short: ATTRIBUTES[type] || type, value: value });
-        var valueDer = bytes.subarray(pair[1].start, pair[1].end);
-        return { oid: type, key: matchKey(pair[1].tag, valueDer, value) };
+        return { oid: type, key: matchKey(bytes, pair[1], value) };
       });
     });
     var text = attributes.map(function (attribute) {
@@ -323,140 +349,166 @@ var X509 = (function () {
 
   /* ---------------------------------------------------------------- comparing names (RFC 5280 section 7.1) */
 
-  /**
-   * RFC 4518 section 2.2's code points mapped to nothing: SOFT HYPHEN (U+00AD), MONGOLIAN TODO SOFT HYPHEN (U+1806),
-   * COMBINING GRAPHEME JOINER (U+034F), the variation selectors (U+180B-180D, and the block the RFC prints as
-   * "FF00-FE0F", a reversed range: the VARIATION SELECTORS block is U+FE00-FE0F), OBJECT REPLACEMENT CHARACTER (U+FFFC),
-   * ZERO WIDTH SPACE (U+200B), and "a complete list" of the other control code points and code points with a control
-   * function: U+0000-0008, 000E-001F, 007F-0084, 0086-009F, 06DD, 070F, 180E, 200C-200F, 202A-202E, 2060-2063,
-   * 206A-206F, FEFF, FFF9-FFFB, 1D173-1D17A, E0001, E0020-E007F.
+  /*
+   * RFC 5280 section 7.1 compares two attribute values of a DirectoryString type by RFC 4518 section 2's six steps
+   * (transcode, map with the case folding of RFC 3454 Table B.2, normalize to NFKC, prohibit, check bidi, insignificant
+   * space handling), "an exact match after processing with the string preparation algorithm". Those steps are defined
+   * on Unicode 3.2: RFC 3454's tables are Unicode 3.2's, and a code point Unicode assigned later is unassigned there, so
+   * RFC 4518 section 2.4 prohibits it and the comparison is Undefined. A browser has only its own Unicode version: its
+   * NFKC maps U+1D2C MODIFIER LETTER CAPITAL A (Unicode 4.0) to "A", and U+2F868 to U+36FC where Unicode 3.2 maps it to
+   * U+2136A (corrected in Unicode 4.0), so a browser-built preparation linked an issuer "Wallet Fixture Verifier C\u1d2c"
+   * to the CA "Wallet Fixture Verifier CA", which RFC 4518 does not.
+   *
+   * So the page runs RFC 4518 section 2 only where the result does not depend on the Unicode version, and compares
+   * everything else exactly (`matchKey`):
+   *
+   * - a value whose code points are all ASCII (U+0000-007F), judged on the value as transcoded and before any step, is
+   *   prepared in full (`stringPrep`); on ASCII every step is the same in every Unicode version;
+   * - a value with any other code point matches only a value with exactly the same code points (the string type may
+   *   differ: a UTF8String and a BMPString of the same code points match), and nothing at all, not even itself, when it
+   *   holds a code point `PROHIBITED` names.
+   *
+   * This is a deliberate deviation from RFC 5280 section 7.1, recorded in the P5-03c plan and the fixture README. It
+   * refuses names RFC 4518 matches: "Stra\u00dfe" and "STRASSE", a FULLWIDTH LATIN CAPITAL LETTER A and "A", a
+   * precomposed and a decomposed letter, a NO-BREAK SPACE and a SPACE, any case or spacing difference in a value that
+   * holds a non-ASCII code point. A refused link is the side a path check can afford to err on. It matches more than
+   * RFC 4518 in one case only: two values with exactly the same code points, one of them assigned after Unicode 3.2,
+   * which RFC 4518 makes Undefined even against itself; the same code points are the same name to every other reader of
+   * the certificate (OpenSSL included), and refusing that would need RFC 3454's Table A.1 in the page.
    */
-  var MAPPED_TO_NOTHING = new RegExp("[\\u00AD\\u1806\\u034F\\u180B-\\u180D\\uFE00-\\uFE0F\\uFFFC\\u200B"
-    + "\\u0000-\\u0008\\u000E-\\u001F\\u007F-\\u0084\\u0086-\\u009F\\u06DD\\u070F\\u180E\\u200C-\\u200F\\u202A-\\u202E"
-    + "\\u2060-\\u2063\\u206A-\\u206F\\uFEFF\\uFFF9-\\uFFFB\\u{1D173}-\\u{1D17A}\\u{E0001}\\u{E0020}-\\u{E007F}]", "gu");
+
+  /** A value every code point of which is ASCII: the only values `stringPrep` prepares. */
+  var ASCII = /^[\u0000-\u007F]*$/;
 
   /**
-   * RFC 4518 section 2.2's code points mapped to SPACE: CHARACTER TABULATION, LINE FEED, LINE TABULATION, FORM FEED,
-   * CARRIAGE RETURN and NEXT LINE (U+0009-000D, U+0085), and its "complete list" of the separators: U+0020, 00A0, 1680,
-   * 2000-200A, 2028-2029, 202F, 205F, 3000.
+   * RFC 4518 section 2.2's mappings, as far as they reach ASCII: the control code points it maps to nothing (U+0000-0008,
+   * 000E-001F and 007F, from its "complete list") and the ones it maps to SPACE (CHARACTER TABULATION, LINE FEED, LINE
+   * TABULATION, FORM FEED and CARRIAGE RETURN, U+0009-000D). Every other code point the section lists is not ASCII.
    */
-  var MAPPED_TO_SPACE = new RegExp("[\\u0009-\\u000D\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F"
-    + "\\u205F\\u3000]", "gu");
+  var ASCII_MAPPED_TO_NOTHING = /[\u0000-\u0008\u000E-\u001F\u007F]/g;
+  var ASCII_MAPPED_TO_SPACE = /[\u0009-\u000D]/g;
 
   /**
-   * RFC 4518 section 2.4's prohibited code points, as far as a browser can name them: unassigned code points (`\p{Cn}`,
-   * judged by the browser's own Unicode version rather than by Unicode 3.2's Table A.1 of RFC 3454, so a code point
-   * assigned since 3.2 is let through), RFC 3454 Table C.8's code points that change display properties or are
-   * deprecated (U+0340, 0341, 200E, 200F, 202A-202E, 206A-206F), private use (Table C.3, `\p{Co}`), non-characters
-   * (Table C.4, which `\p{Cn}` covers), surrogates (Table C.5, `\p{Cs}`: a lone one is all a BMPString can carry) and
-   * the REPLACEMENT CHARACTER U+FFFD.
+   * RFC 4518 section 2.4's prohibited code points, checked on a value that is not all ASCII before anything else, since
+   * no step maps or normalizes such a value here: unassigned code points (`\p{Cn}`, judged by the browser's Unicode
+   * version, since Table A.1 of RFC 3454 is Unicode 3.2's; a code point assigned since passes, and is then compared
+   * exactly), private use (Table C.3, `\p{Co}`), non-characters (Table C.4, which `\p{Cn}` covers), surrogates (Table
+   * C.5, `\p{Cs}`: a lone one in the text, and `hasSurrogateUnit` for a BMPString's or UniversalString's octets) and the
+   * REPLACEMENT CHARACTER U+FFFD. Table C.8's code points that change display properties or are deprecated (U+0340,
+   * 0341, 200E, 200F, 202A-202E, 206A-206F) are prohibited too. RFC 4518 reaches them only for completeness, since
+   * section 2.2 maps the last four groups to nothing and NFKC maps U+0340 and U+0341 to U+0300 and U+0301 before section
+   * 2.4 runs; here they meet the value as written and refuse it, which refuses more than RFC 4518 (no name needs a
+   * bidirectional override to be told apart).
    */
   var PROHIBITED = new RegExp("[\\p{Cn}\\p{Co}\\p{Cs}\\u0340\\u0341\\u200E\\u200F\\u202A-\\u202E\\u206A-\\u206F"
     + "\\uFFFD]", "u");
 
   /**
-   * The case folding RFC 5280 section 7.1 puts in step 2 ("case folding as specified in Appendix B.2 of [RFC3454]"),
-   * done with the browser's full case mapping rather than Table B.2's own list: code point by code point, to upper case
-   * and back to lower case, twice, so that U+1E9E LATIN CAPITAL LETTER SHARP S reaches "ss" as U+00DF does. Code point by
-   * code point, so the Greek final sigma folds to sigma wherever it stands, as Table B.2 folds it, instead of being
-   * chosen by its context. One code point is kept as it is: U+0131 LATIN SMALL LETTER DOTLESS I, which Table B.2 does
-   * not fold (its Turkic mapping is not in B.2) and which upper-casing would turn into "I" and so into "i".
+   * Whether a BMPString or a UniversalString writes a surrogate (U+D800-DFFF, RFC 3454 Table C.5) as a code point of its
+   * own. A BMPString is UCS-2 and a UniversalString UCS-4, so a surrogate in either is a code point, never half of a
+   * pair; the JavaScript string they are read into would join a high and a low one into one supplementary code point,
+   * so the octets are looked at rather than the text.
    */
-  function caseFold(text) {
-    var out = "";
-    Array.from(text).forEach(function (point) {
-      out += point === "\u0131" ? point : point.toUpperCase().toLowerCase().toUpperCase().toLowerCase();
-    });
-    return out;
+  function hasSurrogateUnit(bytes, el) {
+    var width = el.tag === 30 ? 2 : el.tag === 28 ? 4 : 0;
+    for (var at = el.contentStart; width && at + width <= el.end; at += width) {
+      var point = width === 2 ? (bytes[at] << 8) | bytes[at + 1]
+        : ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0;
+      if (point >= 0xd800 && point <= 0xdfff) return true;
+    }
+    return false;
   }
 
   /**
    * RFC 4518 section 2.6.1 for an attribute value: "If the input string contains no non-space character, then the
    * output is exactly two SPACEs. Otherwise ... the string starts with exactly one space character, ends with exactly
    * one SPACE character, and any inner (non-empty) sequence of space characters is replaced with exactly two SPACE
-   * characters", where a space is "the SPACE (U+0020) code point followed by no combining marks".
+   * characters", where a space is "the SPACE (U+0020) code point followed by no combining marks". The value is ASCII
+   * here, and no ASCII code point is a combining mark, so every SPACE is a space.
    */
   function insignificantSpace(text) {
-    var points = Array.from(text);
-    var isSpace = points.map(function (point, index) {
-      return point === " " && !(index + 1 < points.length && /\p{M}/u.test(points[index + 1]));
-    });
-    var first = isSpace.indexOf(false);
-    if (first < 0) return "  ";
-    var last = isSpace.lastIndexOf(false);
-    var out = " ";
-    var run = false;
-    for (var i = first; i <= last; i++) {
-      if (isSpace[i]) {
-        run = true;
-        continue;
-      }
-      if (run) out += "  ";
-      run = false;
-      out += points[i];
-    }
-    return out + " ";
+    var words = text.split(" ").filter(function (word) { return word.length > 0; });
+    return words.length ? " " + words.join("  ") + " " : "  ";
   }
 
   /**
-   * The string types RFC 4518 section 2.1 transcodes to Unicode and this page prepares: PrintableString, UTF8String,
-   * UniversalString and BMPString.
-   */
-  var PREPARED_STRING_TAGS = [19, 12, 28, 30];
-  var IA5_STRING = 22;
-
-  /**
-   * RFC 4518 section 2's six steps on one DirectoryString value, as RFC 5280 section 7.1 requires before caseIgnoreMatch
-   * ("for each attribute of type DirectoryString", treated as a stored value). Returns the prepared string, or null when
-   * a step fails, and RFC 4518 section 2 makes a failure an Undefined match, which is not a match:
+   * RFC 4518 section 2's six steps on a DirectoryString value whose code points are all ASCII, which is the only value
+   * this page prepares (see above); null for any other value, which `matchKey` compares exactly instead:
    *
-   * 1. Transcode (section 2.1): PrintableString, UTF8String, UniversalString and BMPString, as `directoryString` reads
-   *    them. TeletexString is not prepared ("there is no standard for mapping TeletexString values to Unicode"); RFC
-   *    5280 section 7.1 makes it, BMPString and UniversalString OPTIONAL, and this page supports the latter two.
-   * 2. Map (section 2.2): `MAPPED_TO_NOTHING` and `MAPPED_TO_SPACE`, each the RFC's complete list, then the case folding
-   *    of `caseFold`. That one is the only step not taken from the RFC's own list: it is meant to put together the
-   *    letters RFC 3454 Table B.2 puts together, and the harness checks it on ASCII, U+00DF and U+1E9E (both "ss"), the
-   *    final sigma, U+00B5 MICRO SIGN, U+212A KELVIN SIGN, U+0130 and U+0131. A letter Unicode assigned, or gave a
-   *    case, after version 3.2 follows the browser's Unicode.
-   * 3. Normalize (section 2.3): NFKC. Folding and NFKC run twice (fold, NFKC, fold, NFKC), because Table B.2 also folds
-   *    compatibility characters to what NFKC and then folding give: U+2103 DEGREE CELSIUS becomes U+00B0 followed by
-   *    "c", not by "C".
-   * 4. Prohibit (section 2.4): `PROHIBITED`; a value holding one fails.
+   * 1. Transcode (section 2.1): done by `directoryString`.
+   * 2. Map (section 2.2): `ASCII_MAPPED_TO_NOTHING` and `ASCII_MAPPED_TO_SPACE`, then the case folding RFC 5280 section
+   *    7.1 adds ("case folding as specified in Appendix B.2 of [RFC3454]"), which on ASCII is A-Z to a-z and nothing else.
+   * 3. Normalize (section 2.3): NFKC leaves every ASCII code point as it is.
+   * 4. Prohibit (section 2.4): none of its code points is ASCII.
    * 5. Check bidi (section 2.5): "Bidirectional characters are ignored", so nothing.
    * 6. Insignificant character handling: section 2.6.1, `insignificantSpace`, which RFC 5280 section 7.1 names.
    */
   function stringPrep(text) {
-    var mapped = text.replace(MAPPED_TO_NOTHING, "").replace(MAPPED_TO_SPACE, " ");
-    var normalized = caseFold(caseFold(mapped).normalize("NFKC")).normalize("NFKC");
-    if (PROHIBITED.test(normalized)) return null;
-    return insignificantSpace(normalized);
+    if (!ASCII.test(text)) return null;
+    var mapped = text.replace(ASCII_MAPPED_TO_NOTHING, "").replace(ASCII_MAPPED_TO_SPACE, " ")
+      .replace(/[A-Z]/g, function (letter) { return letter.toLowerCase(); });
+    return insignificantSpace(mapped);
   }
+
+  /**
+   * The string types RFC 4518 section 2.1 transcodes to Unicode and this page compares as text: PrintableString,
+   * UTF8String, UniversalString and BMPString. TeletexString is not among them ("there is no standard for mapping
+   * TeletexString values to Unicode"); RFC 5280 section 7.1 makes it, BMPString and UniversalString OPTIONAL, and this
+   * page supports the latter two.
+   */
+  var PREPARED_STRING_TAGS = [19, 12, 28, 30];
+  var NUMERIC_STRING = 18;
+  var PRINTABLE_STRING = 19;
+  var IA5_STRING = 22;
+  var VISIBLE_STRING = 26;
+
+  /**
+   * The characters each restricted string type read as one octet per character may hold (X.680 (02/2021) section 41):
+   * NumericString the digits and SPACE (section 41.2, Table 9), PrintableString the Latin letters, the digits, SPACE and
+   * `'()+,-./:=?` (section 41.4, Table 10), VisibleString ISO 646's graphic characters and SPACE (section 41.1, Table 8:
+   * registration 6 + SPACE, U+0020-007E).
+   */
+  var NUMERIC_CHARACTERS = /^[0-9 ]*$/;
+  var PRINTABLE_CHARACTERS = /^[A-Za-z0-9 '()+,\-./:=?]*$/;
+  var VISIBLE_CHARACTERS = /^[\u0020-\u007E]*$/;
 
   /**
    * What an attribute value is compared by (RFC 5280 section 7.1: "Two naming attributes match if the attribute types
    * are the same and the values of the attributes are an exact match after processing with the string preparation
    * algorithm"), as a key that two values share exactly when they match, or null when the value matches nothing:
    *
-   * - a PrintableString, UTF8String, UniversalString or BMPString: `stringPrep`, so the same text matches across those
-   *   types, in either case, and with insignificant spaces; null when preparation fails;
+   * - a value of a restricted string type that holds a character its type does not have (a PrintableString,
+   *   NumericString or VisibleString outside its X.680 set, an IA5String with an octet above 0x7F): null. It is not a
+   *   value of its type, and reading it as Latin-1 would let `C9` in a PrintableString match an "\u00e9" elsewhere;
+   * - a PrintableString, UTF8String, UniversalString or BMPString whose code points are all ASCII: `stringPrep`, so the
+   *   same text matches across those types, in either case, and with insignificant spaces;
+   * - one of those four with any other code point: the code points themselves, matching only a value that has exactly
+   *   the same ones; null when one of them is prohibited (`PROHIBITED`, `hasSurrogateUnit`). See the comment at the top
+   *   of this part for why, and what it refuses that RFC 4518 matches;
    * - an IA5String (domainComponent, emailAddress): a case-insensitive exact match, which RFC 5280 section 7.3 requires
    *   for domainComponent ("a case-insensitive exact match ... as described in Section 7.2"), read as ASCII upper and
-   *   lower case being one, since an IA5String is ASCII; null when it holds an octet above 0x7F, which IA5 does not have;
+   *   lower case being one;
    * - any other string type (TeletexString, NumericString, VisibleString): the value's own DER, so it matches only a
-   *   value written identically. RFC 5280 requires no more of those types, and refusing a link is the side a path check
-   *   can afford to err on.
+   *   value written identically. RFC 5280 requires no more of those types.
    */
-  function matchKey(tag, der, text) {
+  function matchKey(bytes, el, text) {
+    var tag = el.tag;
+    if ((tag === PRINTABLE_STRING && !PRINTABLE_CHARACTERS.test(text))
+      || (tag === NUMERIC_STRING && !NUMERIC_CHARACTERS.test(text))
+      || (tag === VISIBLE_STRING && !VISIBLE_CHARACTERS.test(text))
+      || (tag === IA5_STRING && !ASCII.test(text))) {
+      return null;
+    }
     if (PREPARED_STRING_TAGS.indexOf(tag) >= 0) {
-      var prepared = stringPrep(text);
-      return prepared === null ? null : "prepared:" + prepared;
+      if (ASCII.test(text)) return "prepared:" + stringPrep(text);
+      return PROHIBITED.test(text) || hasSurrogateUnit(bytes, el) ? null : "exact:" + text;
     }
     if (tag === IA5_STRING) {
-      return /^[\u0000-\u007F]*$/.test(text) ? "ia5:" + text.replace(/[A-Z]/g, function (letter) {
+      return "ia5:" + text.replace(/[A-Z]/g, function (letter) {
         return letter.toLowerCase();
-      }) : null;
+      });
     }
-    return "der:" + hexOctets(der);
+    return "der:" + hexOctets(bytes.subarray(el.start, el.end));
   }
 
   /**

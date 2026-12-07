@@ -901,9 +901,10 @@ var Oid4vp = (function () {
     for (var link_index = 0; link_index + 1 < certificates.length; link_index++) {
       var child = certificates[link_index];
       var parent = certificates[link_index + 1];
-      // names compared by RFC 5280 section 7.1 (RDN by RDN, values after RFC 4518 string preparation), which is what
-      // section 4.1.2.4 says name chaining is: an issuer written as a PrintableString links to the same text written
-      // as a UTF8String in the CA's subject, and two RDNs never link to one RDN holding the same two attributes
+      // names compared by RFC 5280 section 7.1 (RDN by RDN; an ASCII value after RFC 4518 string preparation, any other
+      // value by exactly its code points: `X509.matchKey`'s deviation), which is what section 4.1.2.4 says name chaining
+      // is: an issuer written as a PrintableString links to the same text written as a UTF8String in the CA's subject,
+      // and two RDNs never link to one RDN holding the same two attributes
       if (!X509.sameName(child.issuer, parent.subject)) {
         return refused("R10", "x5c certificate " + link_index + "'s issuer (" + child.issuer.text + ") is not "
           + "certificate " + (link_index + 1) + "'s subject (" + parent.subject.text + ") by RFC 5280 section 7.1's "
