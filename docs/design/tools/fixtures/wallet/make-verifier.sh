@@ -23,7 +23,9 @@
 # on) were recorded by running only their block against the committed CA keys, so the files the earlier rounds
 # committed kept their bytes. Round 4 added `codesign-noncrit-leaf`, `mdocreader-noncrit-leaf` and the five
 # `keyusage-*-leaf` certificates; the last five take their keyUsage value as DER so OpenSSL writes a BIT STRING that
-# is not the minimal encoding, while the certificate itself is signed normally.
+# is not the minimal encoding, while the certificate itself is signed normally. Round 6 added `ca-printable`,
+# `printable-issuer-leaf`, `ca-multivalued`, `multivalued-issuer-leaf`, `constructed-keyusage-leaf` and
+# `constructed-ski-leaf`, recorded the same way (its block alone, run against the committed `ca` and `verifier` keys).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -52,6 +54,8 @@ rsa()  { openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:${1:-2048}" -o
 # cert <name> <key> <subject> <issuer-name|self> <serial|-> <not-before> <not-after> <extensions> [openssl argument…]
 # A `-` serial leaves the choice to OpenSSL, which writes a random 20-octet one. The trailing arguments reach
 # `openssl x509` unchanged, which is how a certificate is signed with RSA-PSS (`-sigopt rsa_padding_mode:pss`).
+# `CAKEY` in the environment names the issuer's key when it is not `<issuer>.key.pem` (an issuer that is another
+# certificate for a committed key).
 cert() {
     local name="$1" key="$2" subject="$3" issuer="$4" serial="$5" before="$6" after="$7" ext="$8"
     shift 8
@@ -63,7 +67,7 @@ cert() {
         openssl x509 -req -in "$WORK/$name.csr" -signkey "$key" ${serials[@]+"${serials[@]}"} "$@" \
             -not_before "$before" -not_after "$after" -extfile "$WORK/$name.ext" -out "$OUT/$name.pem" 2>/dev/null
     else
-        openssl x509 -req -in "$WORK/$name.csr" -CA "$OUT/$issuer.pem" -CAkey "$OUT/$issuer.key.pem" \
+        openssl x509 -req -in "$WORK/$name.csr" -CA "$OUT/$issuer.pem" -CAkey "${CAKEY:-$OUT/$issuer.key.pem}" \
             ${serials[@]+"${serials[@]}"} "$@" -not_before "$before" -not_after "$after" \
             -extfile "$WORK/$name.ext" -out "$OUT/$name.pem" 2>/dev/null
     fi
@@ -280,6 +284,36 @@ keyusage_leaf keyusage-padding-leaf "Non-Zero Padding" '03:02:07:81'
 keyusage_leaf keyusage-trailing-zero-leaf "Trailing Zero Octet" '03:03:00:80:00'
 keyusage_leaf keyusage-no-count-leaf "No Unused-Bits Octet" '03:00'
 keyusage_leaf keyusage-empty-unused-leaf "Empty With Unused Bits" '03:01:07'
+
+# Review round 6: names are compared by RFC 5280 section 7.1 (RDN by RDN, each value after RFC 4518's string
+# preparation), not by their DER. `ca-printable` is the CA's own key and subject with every attribute written as a
+# PrintableString (OpenSSL's `string_mask = default`; `ca` was written under `utf8only`, so its O and CN are
+# UTF8String), and `printable-issuer-leaf` is issued by it: its issuer is the PrintableString spelling of `ca`'s subject,
+# so the chain [printable-issuer-leaf, ca] links and `openssl verify` accepts it. `ca-multivalued` is the same key with C
+# and O in one multi-valued RDN, so `multivalued-issuer-leaf`'s issuer holds `ca`'s text in two RDNs where `ca` has
+# three, and that chain does not link. All four sign with keys already committed (`ca`'s and `verifier`'s).
+printf '[req]\ndistinguished_name = dn\nstring_mask = default\n[dn]\n' > "$WORK/printable.cnf"
+OPENSSL_CONF="$WORK/printable.cnf" cert ca-printable "$OUT/ca.key.pem" "$CA_SUBJECT" self - \
+    "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
+CAKEY="$OUT/ca.key.pem" cert printable-issuer-leaf "$OUT/verifier.key.pem" \
+    "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture PrintableString Issuer Verifier" \
+    ca-printable - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
+cert ca-multivalued "$OUT/ca.key.pem" "/C=IN+O=Inji Demo Certify/CN=Wallet Fixture Verifier CA" self - \
+    "20260101000000Z" "20460101000000Z" "$(ca_ext ',pathlen:2')"
+CAKEY="$OUT/ca.key.pem" cert multivalued-issuer-leaf "$OUT/verifier.key.pem" \
+    "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Multi-Valued Issuer Verifier" \
+    ca-multivalued - "$NOW_BEFORE" "$NOW_AFTER" "$(leaf_ext "subjectAltName=${D}verifier.example" always)"
+# Two leaves under the CA that write a BIT STRING and an OCTET STRING in the constructed form BER allows (X.690 sections
+# 8.6.1 and 8.7.1) and DER does not (section 10.2), each holding one primitive segment with the value the primitive form
+# would carry: keyUsage `23 04 | 03 02 07 80` (digitalSignature) and subjectKeyIdentifier `24 16 | 04 14 <20 octets>`.
+# Each is signed by the CA like any other, so the form alone is wrong.
+keyusage_leaf constructed-keyusage-leaf "Constructed keyUsage" '23:04:03:02:07:80'
+cert constructed-ski-leaf "$OUT/verifier.key.pem" "/C=IN/O=Inji Demo Certify/CN=Wallet Fixture Constructed SKI Verifier" ca - \
+    "$NOW_BEFORE" "$NOW_AFTER" 'basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+subjectAltName=DNS:verifier.example
+authorityKeyIdentifier=keyid:always
+subjectKeyIdentifier=DER:24:16:04:14:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14'
 
 # RSA-PSS with SHA-1, MGF1-SHA-1 and a 20-octet salt: every RSASSA-PSS-params field at its DEFAULT, so OpenSSL writes
 # the parameters as an empty SEQUENCE. The page refuses sha1WithRSAEncryption, and must refuse this spelling of SHA-1 too.

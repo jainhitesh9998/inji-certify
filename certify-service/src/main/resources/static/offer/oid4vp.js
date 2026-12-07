@@ -672,10 +672,17 @@ var Oid4vp = (function () {
     if (!isObject(header) || !isObject(payload)) {
       return refused("R1", "the request object's header or payload is not a JSON object.", findings);
     }
+    // plan 4.4's nesting limit holds for every JSON document the object carries: the JOSE header is read too (its `x5c`,
+    // `typ`, `alg` and `crit`), and a header member the page does not know is still parsed and walked
+    var headerDepth = jsonDepth(header, LIMITS.JSON_DEPTH);
+    if (headerDepth > LIMITS.JSON_DEPTH) {
+      return refused("R1", "the request object's JOSE header nests " + headerDepth + " levels, over the limit of "
+        + LIMITS.JSON_DEPTH + " (plan 4.4).", findings);
+    }
     var depth = jsonDepth(payload, LIMITS.JSON_DEPTH);
     if (depth > LIMITS.JSON_DEPTH) {
-      return refused("R1", "the request object nests " + depth + " levels, over the limit of " + LIMITS.JSON_DEPTH
-        + " (plan 4.4).", findings);
+      return refused("R1", "the request object's payload nests " + depth + " levels, over the limit of "
+        + LIMITS.JSON_DEPTH + " (plan 4.4).", findings);
     }
 
     // R2: the JWS type VP section 5 requires, and without which a wallet must not process the object. The comparison is
@@ -894,10 +901,13 @@ var Oid4vp = (function () {
     for (var link_index = 0; link_index + 1 < certificates.length; link_index++) {
       var child = certificates[link_index];
       var parent = certificates[link_index + 1];
-      if (!X509.bytesEqual(child.issuer.der, parent.subject.der)) {
+      // names compared by RFC 5280 section 7.1 (RDN by RDN, values after RFC 4518 string preparation), which is what
+      // section 4.1.2.4 says name chaining is: an issuer written as a PrintableString links to the same text written
+      // as a UTF8String in the CA's subject, and two RDNs never link to one RDN holding the same two attributes
+      if (!X509.sameName(child.issuer, parent.subject)) {
         return refused("R10", "x5c certificate " + link_index + "'s issuer (" + child.issuer.text + ") is not "
-          + "certificate " + (link_index + 1) + "'s subject (" + parent.subject.text + "), so the chain does not "
-          + "link (RFC 5280 section 6.1.3 (a)(4)).", findings);
+          + "certificate " + (link_index + 1) + "'s subject (" + parent.subject.text + ") by RFC 5280 section 7.1's "
+          + "name matching, so the chain does not link (RFC 5280 sections 4.1.2.4 and 6.1.3 (a)(4)).", findings);
       }
       var issued;
       try {
@@ -963,10 +973,14 @@ var Oid4vp = (function () {
     return { ok: true, request: request, card: card, findings: findings, error: error };
   }
 
-  /** HAIP 1.0 section 5: a verifier's signing certificate must not be self-signed, and its anchor must not be in x5c. */
+  /**
+   * HAIP 1.0 section 5: a verifier's signing certificate must not be self-signed, and its anchor must not be in x5c. A
+   * certificate is taken to be one when it is self-issued: its issuer and subject match by RFC 5280 section 7.1
+   * (`selfIssued`, section 4.1.2.4), not merely when they are the same bytes.
+   */
   function findSelfSigned(certificates, findings) {
     certificates.forEach(function (certificate, index) {
-      if (X509.bytesEqual(certificate.issuer.der, certificate.subject.der)) {
+      if (certificate.selfIssued) {
         findings.push("x5c certificate " + index + " (" + certificate.subject.text + ") is self-signed; HAIP 1.0 "
           + "section 5 says the verifier's signing certificate is not self-signed and its trust anchor is not in x5c.");
       }

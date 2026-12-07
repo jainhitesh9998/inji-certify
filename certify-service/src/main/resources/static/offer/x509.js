@@ -13,7 +13,8 @@
  *
  * Everything is read from DER: a certificate is one SEQUENCE of three elements, and every field the page decides by is
  * taken from where the structure puts it, never by searching for a shape. A tag's class matters here: the version is
- * context [0], and the extensions context [3], and neither is a universal tag 0 or 3 (X.690 section 8.6).
+ * context [0], and the extensions context [3], and neither is a universal tag 0 or 3 (X.690 section 8.1.2.2). So does
+ * its form: DER allows each universal type one of primitive and constructed, and `element` holds every tag to it.
  *
  * Depends on nothing: `crypto.subtle` is the browser's, and the harness hands in Node's `webcrypto` for the same calls.
  */
@@ -22,9 +23,45 @@ var X509 = (function () {
 
   /* ---------------------------------------------------------------- DER */
 
-  /** The classes of a tag's first byte (X.690 section 8.6.2). */
+  /** The classes of a tag's first byte (X.690 section 8.1.2.2). */
   var UNIVERSAL = 0;
   var CONTEXT = 2;
+
+  /**
+   * The one form DER allows for each universal type a certificate is built from, read off the identifier octet's
+   * constructed bit (X.690 section 8.1.2.5). BER already fixes most of them: a BOOLEAN, an INTEGER, a NULL and an
+   * OBJECT IDENTIFIER are primitive (sections 8.2.1, 8.3.1, 8.8.1, 8.19.1) and a SEQUENCE (OF) and a SET (OF) are
+   * constructed (sections 8.9.1, 8.10.1, 8.11.1, 8.12.1). A BIT STRING, an OCTET STRING and a restricted character
+   * string may be either in BER (sections 8.6.1, 8.7.1 and 8.23.6), and DER takes the choice away: "For bitstring,
+   * octetstring and restricted character string types, the constructed form of encoding shall not be used" (section
+   * 10.2). UTCTime and GeneralizedTime are encoded as their X.680 definitions, which are VisibleString (section 8.25),
+   * so section 10.2 holds them to the primitive form as well. A second form is a second spelling of the same
+   * certificate, and a reader that took it would hash and display one value while OpenSSL refuses the bytes outright.
+   * (Clause numbers are those of X.690 (02/2021).)
+   */
+  var UNIVERSAL_FORMS = {
+    1: ["a BOOLEAN", false, "X.690 section 8.2.1"],
+    2: ["an INTEGER", false, "X.690 section 8.3.1"],
+    3: ["a BIT STRING", false, "X.690 section 10.2"],
+    4: ["an OCTET STRING", false, "X.690 section 10.2"],
+    5: ["a NULL", false, "X.690 section 8.8.1"],
+    6: ["an OBJECT IDENTIFIER", false, "X.690 section 8.19.1"],
+    12: ["a UTF8String", false, "X.690 section 10.2"],
+    16: ["a SEQUENCE", true, "X.690 sections 8.9.1 and 8.10.1"],
+    17: ["a SET", true, "X.690 sections 8.11.1 and 8.12.1"],
+    18: ["a NumericString", false, "X.690 section 10.2"],
+    19: ["a PrintableString", false, "X.690 section 10.2"],
+    20: ["a TeletexString", false, "X.690 section 10.2"],
+    21: ["a VideotexString", false, "X.690 section 10.2"],
+    22: ["an IA5String", false, "X.690 section 10.2"],
+    23: ["a UTCTime", false, "X.690 section 10.2"],
+    24: ["a GeneralizedTime", false, "X.690 section 10.2"],
+    25: ["a GraphicString", false, "X.690 section 10.2"],
+    26: ["a VisibleString", false, "X.690 section 10.2"],
+    27: ["a GeneralString", false, "X.690 section 10.2"],
+    28: ["a UniversalString", false, "X.690 section 10.2"],
+    30: ["a BMPString", false, "X.690 section 10.2"],
+  };
 
   /**
    * One DER element at `offset`: its class, tag number, constructed bit and the boundaries of its header and content.
@@ -33,6 +70,10 @@ var X509 = (function () {
    * definite (X.690 sections 10.1 and 9.1). The long form must be the *shortest* encoding of its length (section 10.1:
    * "the minimum number of octets shall be used"), so a long-form length below 128, or one padded with a leading 0x00
    * octet, is refused as well: the same value has two spellings, and a signature is checked over these bytes.
+   *
+   * A universal tag in the form DER does not allow for it (`UNIVERSAL_FORMS`) is refused here, where every element the
+   * page reads is first met, so no field can be read in the other form by a caller that checks only the tag number.
+   * A context-specific tag's form follows from the type it tags, which only its caller knows (`requireForm`).
    */
   function element(bytes, offset) {
     var first = bytes[offset];
@@ -40,6 +81,12 @@ var X509 = (function () {
     var cls = first >> 6;
     var tag = first & 0x1f;
     if (tag === 0x1f) throw new Error("the high-tag-number form is not part of a certificate");
+    var constructed = (first & 0x20) !== 0;
+    var form = cls === UNIVERSAL ? UNIVERSAL_FORMS[tag] : undefined;
+    if (form !== undefined && constructed !== form[1]) {
+      throw new Error(form[0] + " is written in the " + (constructed ? "constructed" : "primitive") + " form, and DER "
+        + "writes it " + (form[1] ? "constructed" : "primitive") + " (" + form[2] + ")");
+    }
     var pos = offset + 1;
     var octet = bytes[pos];
     if (octet === undefined) throw new Error("a DER length is missing");
@@ -65,7 +112,21 @@ var X509 = (function () {
     }
     var end = pos + length;
     if (end > bytes.length) throw new Error("a DER value runs past the end of the certificate");
-    return { cls: cls, tag: tag, constructed: (first & 0x20) !== 0, start: offset, contentStart: pos, end: end };
+    return { cls: cls, tag: tag, constructed: constructed, start: offset, contentStart: pos, end: end };
+  }
+
+  /**
+   * A context-specific element held to the form of the type it tags: an IMPLICIT tag keeps the underlying type's form
+   * (primitive for an OCTET STRING, an IA5String or an INTEGER, so DER's section 10.2 and section 8.3.1 carry over), and
+   * an EXPLICIT one, or an IMPLICIT one over a SEQUENCE, is constructed (X.690 sections 8.14.3 and 8.14.4).
+   */
+  function requireForm(el, constructed, what) {
+    if (el.constructed !== constructed) {
+      throw new Error(what + " is written in the " + (el.constructed ? "constructed" : "primitive") + " form, and "
+        + (constructed ? "the type it tags is constructed (X.690 sections 8.14.3 and 8.14.4)"
+          : "the type it tags is primitive in DER (X.690 sections 8.14.4 and 10.2)"));
+    }
+    return el;
   }
 
   /** The child elements of a constructed element, in order, each starting where the previous one ended. */
@@ -189,11 +250,12 @@ var X509 = (function () {
   };
 
   /**
-   * A DirectoryString/IA5String's text, by the string type's own tag (X.680 section 30, X.690 section 8.20).
+   * A DirectoryString/IA5String's text, by the string type's own tag (X.680 section 30, X.690 section 8.23).
    * `DirectoryString` is `teletexString / printableString / universalString / utf8String / bmpString`; a certificate
    * also writes numericString and IA5String where a name attribute is free-form, so both are read here.
    */
   function directoryString(bytes, el) {
+    // the constructed form of a string type is refused by `element` (X.690 section 10.2) before it reaches here
     var value = content(bytes, el);
     var text;
     switch (el.cls === UNIVERSAL ? el.tag : -1) {
@@ -208,7 +270,7 @@ var X509 = (function () {
         text = "";
         for (var i = 0; i < value.length; i++) text += String.fromCharCode(value[i]);
         break;
-      case 28: // UniversalString: UCS-4, four octets per code point, big endian (X.690 section 8.23.8)
+      case 28: // UniversalString: UCS-4, four octets per code point, big endian (X.690 section 8.23.7)
         text = "";
         if (value.length % 4) throw new Error("a UniversalString is not a whole number of code points");
         for (var k = 0; k < value.length; k += 4) {
@@ -230,28 +292,200 @@ var X509 = (function () {
 
   /**
    * An X.501 Name (RFC 5280 section 4.1.2.4): `SEQUENCE OF SET OF SEQUENCE { type, value }`, in DER order, which is the
-   * order openssl prints. `attributes` keeps the OID so a caller can compare two names, and `text` is what the card
-   * shows.
+   * order openssl prints. `attributes` is the flat list the card shows, and `text` its one-line form. `rdns` keeps the
+   * RDN boundaries that `sameName` compares by: each RDN's attributes as the attribute type's OID and the key its value
+   * is matched by (`matchKey`: the value after RFC 4518 string preparation, for the types that get it).
    */
   function name(bytes, el) {
     requireTag(el, UNIVERSAL, 16, "a Name");
-    var rdns = children(bytes, el);
     var attributes = [];
-    rdns.forEach(function (rdn) {
+    var rdns = children(bytes, el).map(function (rdn) {
       requireTag(rdn, UNIVERSAL, 17, "a RelativeDistinguishedName");
-      children(bytes, rdn).forEach(function (atv) {
+      var members = children(bytes, rdn);
+      // RelativeDistinguishedName ::= SET SIZE (1..MAX) OF AttributeTypeAndValue (RFC 5280 section 4.1.2.4)
+      if (!members.length) throw new Error("a RelativeDistinguishedName is empty (RFC 5280 section 4.1.2.4)");
+      return members.map(function (atv) {
         requireTag(atv, UNIVERSAL, 16, "an AttributeTypeAndValue");
         var pair = children(bytes, atv);
         if (pair.length !== 2) throw new Error("an AttributeTypeAndValue is not a pair");
         var type = oid(bytes, pair[0]);
-        attributes.push({ oid: type, short: ATTRIBUTES[type] || type, value: directoryString(bytes, pair[1]) });
+        var value = directoryString(bytes, pair[1]);
+        attributes.push({ oid: type, short: ATTRIBUTES[type] || type, value: value });
+        var valueDer = bytes.subarray(pair[1].start, pair[1].end);
+        return { oid: type, key: matchKey(pair[1].tag, valueDer, value) };
       });
     });
     var text = attributes.map(function (attribute) {
       return attribute.short + "=" + attribute.value;
     }).join(", ");
-    // the DER of the Name itself, so two names compare as the certificate wrote them (RFC 5280 6.1.3 (a)(4))
-    return { attributes: attributes, text: text, der: bytes.subarray(el.start, el.end) };
+    return { attributes: attributes, rdns: rdns, text: text, der: bytes.subarray(el.start, el.end) };
+  }
+
+  /* ---------------------------------------------------------------- comparing names (RFC 5280 section 7.1) */
+
+  /**
+   * RFC 4518 section 2.2's code points mapped to nothing: SOFT HYPHEN (U+00AD), MONGOLIAN TODO SOFT HYPHEN (U+1806),
+   * COMBINING GRAPHEME JOINER (U+034F), the variation selectors (U+180B-180D, and the block the RFC prints as
+   * "FF00-FE0F", a reversed range: the VARIATION SELECTORS block is U+FE00-FE0F), OBJECT REPLACEMENT CHARACTER (U+FFFC),
+   * ZERO WIDTH SPACE (U+200B), and "a complete list" of the other control code points and code points with a control
+   * function: U+0000-0008, 000E-001F, 007F-0084, 0086-009F, 06DD, 070F, 180E, 200C-200F, 202A-202E, 2060-2063,
+   * 206A-206F, FEFF, FFF9-FFFB, 1D173-1D17A, E0001, E0020-E007F.
+   */
+  var MAPPED_TO_NOTHING = new RegExp("[\\u00AD\\u1806\\u034F\\u180B-\\u180D\\uFE00-\\uFE0F\\uFFFC\\u200B"
+    + "\\u0000-\\u0008\\u000E-\\u001F\\u007F-\\u0084\\u0086-\\u009F\\u06DD\\u070F\\u180E\\u200C-\\u200F\\u202A-\\u202E"
+    + "\\u2060-\\u2063\\u206A-\\u206F\\uFEFF\\uFFF9-\\uFFFB\\u{1D173}-\\u{1D17A}\\u{E0001}\\u{E0020}-\\u{E007F}]", "gu");
+
+  /**
+   * RFC 4518 section 2.2's code points mapped to SPACE: CHARACTER TABULATION, LINE FEED, LINE TABULATION, FORM FEED,
+   * CARRIAGE RETURN and NEXT LINE (U+0009-000D, U+0085), and its "complete list" of the separators: U+0020, 00A0, 1680,
+   * 2000-200A, 2028-2029, 202F, 205F, 3000.
+   */
+  var MAPPED_TO_SPACE = new RegExp("[\\u0009-\\u000D\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F"
+    + "\\u205F\\u3000]", "gu");
+
+  /**
+   * RFC 4518 section 2.4's prohibited code points, as far as a browser can name them: unassigned code points (`\p{Cn}`,
+   * judged by the browser's own Unicode version rather than by Unicode 3.2's Table A.1 of RFC 3454, so a code point
+   * assigned since 3.2 is let through), RFC 3454 Table C.8's code points that change display properties or are
+   * deprecated (U+0340, 0341, 200E, 200F, 202A-202E, 206A-206F), private use (Table C.3, `\p{Co}`), non-characters
+   * (Table C.4, which `\p{Cn}` covers), surrogates (Table C.5, `\p{Cs}`: a lone one is all a BMPString can carry) and
+   * the REPLACEMENT CHARACTER U+FFFD.
+   */
+  var PROHIBITED = new RegExp("[\\p{Cn}\\p{Co}\\p{Cs}\\u0340\\u0341\\u200E\\u200F\\u202A-\\u202E\\u206A-\\u206F"
+    + "\\uFFFD]", "u");
+
+  /**
+   * The case folding RFC 5280 section 7.1 puts in step 2 ("case folding as specified in Appendix B.2 of [RFC3454]"),
+   * done with the browser's full case mapping rather than Table B.2's own list: code point by code point, to upper case
+   * and back to lower case, twice, so that U+1E9E LATIN CAPITAL LETTER SHARP S reaches "ss" as U+00DF does. Code point by
+   * code point, so the Greek final sigma folds to sigma wherever it stands, as Table B.2 folds it, instead of being
+   * chosen by its context. One code point is kept as it is: U+0131 LATIN SMALL LETTER DOTLESS I, which Table B.2 does
+   * not fold (its Turkic mapping is not in B.2) and which upper-casing would turn into "I" and so into "i".
+   */
+  function caseFold(text) {
+    var out = "";
+    Array.from(text).forEach(function (point) {
+      out += point === "\u0131" ? point : point.toUpperCase().toLowerCase().toUpperCase().toLowerCase();
+    });
+    return out;
+  }
+
+  /**
+   * RFC 4518 section 2.6.1 for an attribute value: "If the input string contains no non-space character, then the
+   * output is exactly two SPACEs. Otherwise ... the string starts with exactly one space character, ends with exactly
+   * one SPACE character, and any inner (non-empty) sequence of space characters is replaced with exactly two SPACE
+   * characters", where a space is "the SPACE (U+0020) code point followed by no combining marks".
+   */
+  function insignificantSpace(text) {
+    var points = Array.from(text);
+    var isSpace = points.map(function (point, index) {
+      return point === " " && !(index + 1 < points.length && /\p{M}/u.test(points[index + 1]));
+    });
+    var first = isSpace.indexOf(false);
+    if (first < 0) return "  ";
+    var last = isSpace.lastIndexOf(false);
+    var out = " ";
+    var run = false;
+    for (var i = first; i <= last; i++) {
+      if (isSpace[i]) {
+        run = true;
+        continue;
+      }
+      if (run) out += "  ";
+      run = false;
+      out += points[i];
+    }
+    return out + " ";
+  }
+
+  /**
+   * The string types RFC 4518 section 2.1 transcodes to Unicode and this page prepares: PrintableString, UTF8String,
+   * UniversalString and BMPString.
+   */
+  var PREPARED_STRING_TAGS = [19, 12, 28, 30];
+  var IA5_STRING = 22;
+
+  /**
+   * RFC 4518 section 2's six steps on one DirectoryString value, as RFC 5280 section 7.1 requires before caseIgnoreMatch
+   * ("for each attribute of type DirectoryString", treated as a stored value). Returns the prepared string, or null when
+   * a step fails, and RFC 4518 section 2 makes a failure an Undefined match, which is not a match:
+   *
+   * 1. Transcode (section 2.1): PrintableString, UTF8String, UniversalString and BMPString, as `directoryString` reads
+   *    them. TeletexString is not prepared ("there is no standard for mapping TeletexString values to Unicode"); RFC
+   *    5280 section 7.1 makes it, BMPString and UniversalString OPTIONAL, and this page supports the latter two.
+   * 2. Map (section 2.2): `MAPPED_TO_NOTHING` and `MAPPED_TO_SPACE`, each the RFC's complete list, then the case folding
+   *    of `caseFold`. That one is the only step not taken from the RFC's own list: it is meant to put together the
+   *    letters RFC 3454 Table B.2 puts together, and the harness checks it on ASCII, U+00DF and U+1E9E (both "ss"), the
+   *    final sigma, U+00B5 MICRO SIGN, U+212A KELVIN SIGN, U+0130 and U+0131. A letter Unicode assigned, or gave a
+   *    case, after version 3.2 follows the browser's Unicode.
+   * 3. Normalize (section 2.3): NFKC. Folding and NFKC run twice (fold, NFKC, fold, NFKC), because Table B.2 also folds
+   *    compatibility characters to what NFKC and then folding give: U+2103 DEGREE CELSIUS becomes U+00B0 followed by
+   *    "c", not by "C".
+   * 4. Prohibit (section 2.4): `PROHIBITED`; a value holding one fails.
+   * 5. Check bidi (section 2.5): "Bidirectional characters are ignored", so nothing.
+   * 6. Insignificant character handling: section 2.6.1, `insignificantSpace`, which RFC 5280 section 7.1 names.
+   */
+  function stringPrep(text) {
+    var mapped = text.replace(MAPPED_TO_NOTHING, "").replace(MAPPED_TO_SPACE, " ");
+    var normalized = caseFold(caseFold(mapped).normalize("NFKC")).normalize("NFKC");
+    if (PROHIBITED.test(normalized)) return null;
+    return insignificantSpace(normalized);
+  }
+
+  /**
+   * What an attribute value is compared by (RFC 5280 section 7.1: "Two naming attributes match if the attribute types
+   * are the same and the values of the attributes are an exact match after processing with the string preparation
+   * algorithm"), as a key that two values share exactly when they match, or null when the value matches nothing:
+   *
+   * - a PrintableString, UTF8String, UniversalString or BMPString: `stringPrep`, so the same text matches across those
+   *   types, in either case, and with insignificant spaces; null when preparation fails;
+   * - an IA5String (domainComponent, emailAddress): a case-insensitive exact match, which RFC 5280 section 7.3 requires
+   *   for domainComponent ("a case-insensitive exact match ... as described in Section 7.2"), read as ASCII upper and
+   *   lower case being one, since an IA5String is ASCII; null when it holds an octet above 0x7F, which IA5 does not have;
+   * - any other string type (TeletexString, NumericString, VisibleString): the value's own DER, so it matches only a
+   *   value written identically. RFC 5280 requires no more of those types, and refusing a link is the side a path check
+   *   can afford to err on.
+   */
+  function matchKey(tag, der, text) {
+    if (PREPARED_STRING_TAGS.indexOf(tag) >= 0) {
+      var prepared = stringPrep(text);
+      return prepared === null ? null : "prepared:" + prepared;
+    }
+    if (tag === IA5_STRING) {
+      return /^[\u0000-\u007F]*$/.test(text) ? "ia5:" + text.replace(/[A-Z]/g, function (letter) {
+        return letter.toLowerCase();
+      }) : null;
+    }
+    return "der:" + hexOctets(der);
+  }
+
+  /**
+   * RFC 5280 section 7.1's name match, which name chaining and "self-issued" are defined by (section 4.1.2.4: "Name
+   * chaining is performed by matching the issuer distinguished name in one certificate with the subject name in a CA
+   * certificate. Rules for comparing distinguished names are specified in Section 7.1"): "Two relative distinguished
+   * names RDN1 and RDN2 match if they have the same number of naming attributes and for each naming attribute in RDN1
+   * there is a matching naming attribute in RDN2. Two distinguished names DN1 and DN2 match if they have the same number
+   * of RDNs, for each RDN in DN1 there is a matching RDN in DN2, and the matching RDNs appear in the same order in both
+   * DNs." The RDN boundaries are kept: one RDN of two attributes is not two RDNs of one, whatever their text. Inside an
+   * RDN each attribute is paired with one of the other's not yet used; two attributes match exactly when their OIDs and
+   * non-null keys are equal, which is an equivalence, so pairing greedily finds a match whenever one exists.
+   */
+  function sameName(left, right) {
+    if (left.rdns.length !== right.rdns.length) return false;
+    return left.rdns.every(function (rdn, index) {
+      var other = right.rdns[index];
+      if (rdn.length !== other.length) return false;
+      var used = other.map(function () { return false; });
+      return rdn.every(function (attribute) {
+        for (var j = 0; j < other.length; j++) {
+          if (!used[j] && attribute.key !== null && attribute.oid === other[j].oid && attribute.key === other[j].key) {
+            used[j] = true;
+            return true;
+          }
+        }
+        return false;
+      });
+    });
   }
 
   /* ---------------------------------------------------------------- time */
@@ -362,7 +596,7 @@ var X509 = (function () {
    * A BIT STRING that names a list of named bits, as its data octets and its unused-bit count, held to what DER requires
    * before any bit is interpreted (X.690 sections 8.6 and 11.2):
    *
-   * - the encoding is primitive, not the constructed one BER allows (section 8.6.1);
+   * - the encoding is primitive, not the constructed one BER allows (section 8.6.1) and DER forbids (section 10.2);
    * - the first content octet is the unused-bit count, so there is at least one, and it is 0 to 7 (section 8.6.2.2);
    * - an empty bit string declares no unused bits (section 8.6.2.3);
    * - the unused (padding) bits of the final octet are zero (section 11.2);
@@ -373,12 +607,13 @@ var X509 = (function () {
    * Every one of those is a second spelling of the same bits, and a reader that skipped them would accept a certificate
    * whose keyUsage says something other than what its bits appear to say: `08 80` declares eight unused bits in a one
    * octet bit string, which is not a valid count at all.
+   *
+   * The first rule is not checked here because it never reaches here: `element` refuses a constructed BIT STRING
+   * wherever one appears (X.690 section 10.2, DER's own rule: section 8.6.1 lets BER choose either form), and `single`
+   * names the extension it was found in.
    */
   function namedBitString(extnValue, what) {
     var el = requireTag(single(extnValue, what), UNIVERSAL, 3, what);
-    if (el.constructed) {
-      throw new Error(what + " is a constructed BIT STRING, and DER writes a bit string primitive (X.690 section 8.6.1)");
-    }
     var value = content(extnValue, el);
     if (!value.length) throw new Error(what + " carries no unused-bits octet (X.690 section 8.6.2.2)");
     var unused = value[0];
@@ -411,7 +646,12 @@ var X509 = (function () {
    * (RFC 5280 section 4.1), and octets after its value would be a second reading of the same extension.
    */
   function single(extnValue, what) {
-    var el = element(extnValue, 0);
+    var el;
+    try {
+      el = element(extnValue, 0);
+    } catch (error) {
+      throw new Error(what + ": " + error.message);
+    }
     if (el.end !== extnValue.length) throw new Error(what + " carries octets after its value");
     return el;
   }
@@ -425,6 +665,13 @@ var X509 = (function () {
     var sans = { dnsNames: [], uris: [] };
     children(extnValue, single(extnValue, "subjectAltName")).forEach(function (generalName) {
       if (generalName.cls !== CONTEXT) return;
+      // GeneralName's alternatives are IMPLICIT [0]-[8] (RFC 5280 Appendix A.2), except directoryName [4], which tags a
+      // CHOICE and so is EXPLICIT: otherName [0], x400Address [3], directoryName [4] and ediPartyName [5] are
+      // constructed, the strings [1], [2], [6], the OCTET STRING [7] and the OBJECT IDENTIFIER [8] primitive
+      if (generalName.tag <= 8) {
+        requireForm(generalName, [0, 3, 4, 5].indexOf(generalName.tag) >= 0, "a subjectAltName GeneralName ["
+          + generalName.tag + "]");
+      }
       if (generalName.tag !== 2 && generalName.tag !== 6) return;
       var text = "";
       var value = content(extnValue, generalName);
@@ -526,8 +773,9 @@ var X509 = (function () {
    * FALSE), a BOOLEAN TRUE is 0xFF, every INTEGER is minimal, the TBSCertificate's optional fields come in their
    * order and at most once, and no extension appears twice.
    *
-   * `selfIssued` is the Name comparison only (RFC 5280 section 4.1.2.4); whether the certificate really signed itself
-   * is `verifyIssuedBy(certificate, certificate)`, which is what the trust-path check asks.
+   * `selfIssued` is the Name comparison only, by RFC 5280 section 7.1's rules (`sameName`, as section 4.1.2.4 defines a
+   * self-issued certificate); whether the certificate really signed itself is `verifyIssuedBy(certificate,
+   * certificate)`, which is what the trust-path check asks.
    */
   function parse(input) {
     var bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -593,6 +841,9 @@ var X509 = (function () {
         // the unique identifiers carry nothing this page decides by, and only v2 or v3 has them (RFC 5280 4.1.2.8)
         throw new Error("a version 1 certificate carries a unique identifier, which needs v2 or v3 (RFC 5280 section "
           + "4.1.2.8)");
+      } else {
+        // issuerUniqueID [1] and subjectUniqueID [2] are IMPLICIT BIT STRINGs, so primitive in DER
+        requireForm(field, false, "a unique identifier [" + field.tag + "]");
       }
     }
 
@@ -626,11 +877,17 @@ var X509 = (function () {
     }
     var aki = null;
     if (found.has(EXTENSION.authorityKeyIdentifier)) {
-      // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... }
+      // AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, authorityCertIssuer [1]
+      // IMPLICIT GeneralNames OPTIONAL, authorityCertSerialNumber [2] IMPLICIT INTEGER OPTIONAL }: [0] and [2] are
+      // primitive in DER, [1] (a SEQUENCE OF) constructed
       var akiValue = found.get(EXTENSION.authorityKeyIdentifier).value;
-      children(akiValue, single(akiValue, "authorityKeyIdentifier")).forEach(function (member) {
-        if (member.cls === CONTEXT && member.tag === 0 && aki === null) aki = content(akiValue, member);
-      });
+      children(akiValue, requireTag(single(akiValue, "authorityKeyIdentifier"), UNIVERSAL, 16, "authorityKeyIdentifier"))
+        .forEach(function (member) {
+          if (member.cls === CONTEXT && member.tag <= 2) {
+            requireForm(member, member.tag === 1, "an authorityKeyIdentifier member [" + member.tag + "]");
+          }
+          if (member.cls === CONTEXT && member.tag === 0 && aki === null) aki = content(akiValue, member);
+        });
     }
     var keyUsagePresent = found.has(EXTENSION.keyUsage);
     var keyUsage = [];
@@ -663,7 +920,6 @@ var X509 = (function () {
     if (!signatureValue.length) throw new Error("a signatureValue is empty");
     if (signatureValue[0] !== 0) throw new Error("a signatureValue BIT STRING names unused bits");
 
-    var sameName = issuerName.text === subjectName.text && bytesEqual(issuerName.der, subjectName.der);
     return {
       der: bytes,
       version: version,
@@ -692,7 +948,7 @@ var X509 = (function () {
       tbsSignatureAlgorithmDer: bytes.subarray(tbsSignatureElement.start, tbsSignatureElement.end),
       tbs: bytes.subarray(tbsElement.start, tbsElement.end),
       signatureValue: signatureValue.subarray(1),
-      selfIssued: sameName,
+      selfIssued: sameName(issuerName, subjectName),
     };
   }
 
@@ -1041,6 +1297,12 @@ var X509 = (function () {
     verifyJws: verifyJws,
     verifyIssuedBy: verifyIssuedBy,
     certificateFault: certificateFault,
+    sameName: sameName,
+    stringPrep: stringPrep,
+    /** A Name's DER read on its own, as `parse` reads the issuer and subject (for the harness's name checks). */
+    readName: function (der) {
+      return name(der, element(der, 0));
+    },
     oid: oid,
     LEAF_PURPOSES: LEAF_PURPOSES,
     fingerprintSha256: fingerprintSha256,

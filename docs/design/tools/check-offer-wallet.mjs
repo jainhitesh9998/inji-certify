@@ -956,8 +956,80 @@ function scriptedFetch(answers) {
     return { impl, calls, counted };
 }
 
+/** One DER TLV with a definite length in the fewest octets (X.690 section 10.1), for the harness's own re-encodings. */
+function derTlv(tag, body) {
+    const n = body.length;
+    const length = n < 0x80 ? [n] : n < 0x100 ? [0x81, n] : [0x82, n >> 8, n & 0xff];
+    return new Uint8Array(Buffer.concat([Buffer.from([tag, ...length]), Buffer.from(body)]));
+}
 
-const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+/**
+ * A certificate made of `tbs` and the fixture key `signer`'s ECDSA-with-SHA-256 signature over it, under the
+ * signatureAlgorithm `algorithmDer` (which the TBS names too). The result carries `signedTbs` and `signature`, so a check
+ * can show with node:crypto that the signature is real and only the encoding under test is wrong.
+ */
+function signedWith(tbs, algorithmDer, signer) {
+    const signature = sign("sha256", tbs, { key: signerOf(signer), dsaEncoding: "der" });
+    const out = derTlv(0x30, Buffer.concat([Buffer.from(tbs), Buffer.from(algorithmDer),
+        derTlv(0x03, Buffer.concat([Buffer.from([0]), signature]))]));
+    out.signedTbs = new Uint8Array(tbs);
+    out.signature = new Uint8Array(signature);
+    return out;
+}
+
+/**
+ * The fixture certificate `name` with `edit(bytes, original)` applied in place to a copy - every length kept, and the
+ * offsets read from the unedited original, because the reader under test may refuse the edited bytes - and its TBS
+ * signed again by `signer` (the key that signed the original). The outer signatureAlgorithm is taken from the edited
+ * copy, so an edit may change it together with the TBS's own.
+ */
+function resigned(name, edit, signer = "ca") {
+    const original = fixtureDer(name);
+    const [tbs, algorithm] = X509.children(original, X509.element(original, 0));
+    const bytes = original.slice();
+    edit(bytes, original);
+    return signedWith(bytes.subarray(tbs.start, tbs.end), bytes.subarray(algorithm.start, algorithm.end), signer);
+}
+
+/** The fixture certificate `name` with its TBS field `index` replaced by `field` (any length), signed again by `signer`. */
+function withTbsField(name, index, field, signer = "ca") {
+    const original = fixtureDer(name);
+    const [tbs, algorithm] = X509.children(original, X509.element(original, 0));
+    const fields = X509.children(original, tbs).map((member) => original.subarray(member.start, member.end));
+    fields[index] = field;
+    return signedWith(derTlv(0x30, Buffer.concat(fields.map((member) => Buffer.from(member)))),
+        original.subarray(algorithm.start, algorithm.end), signer);
+}
+
+/** Whether `signer`'s public key verifies a `signedWith` certificate's signature: the encoding is the only thing wrong. */
+const signatureIsReal = (certificate, signer = "ca") => verify("sha256", certificate.signedTbs,
+    { key: createPublicKey(pemText(signer)), dsaEncoding: "der" }, certificate.signature);
+
+/** An X.501 Name's DER from `[[[attribute, stringType, text], ...], ...]`, one inner list per RDN, in the order given. */
+const NAME_OIDS = { C: "550406", O: "55040a", OU: "55040b", CN: "550403", DC: "0992268993f22c640119" };
+const STRING_TAGS = { utf8: 0x0c, numeric: 0x12, printable: 0x13, teletex: 0x14, ia5: 0x16, universal: 0x1c, bmp: 0x1e };
+function nameDer(rdns) {
+    const value = (type, text) => {
+        if (type === "utf8") return Buffer.from(text, "utf8");
+        if (type === "bmp") return Buffer.from(text, "utf16le").swap16();
+        if (type === "universal") {
+            const points = Array.from(text);
+            const out = Buffer.alloc(points.length * 4);
+            points.forEach((point, index) => out.writeUInt32BE(point.codePointAt(0), index * 4));
+            return out;
+        }
+        return Buffer.from(text, "latin1");
+    };
+    return derTlv(0x30, Buffer.concat(rdns.map((rdn) => Buffer.from(derTlv(0x31, Buffer.concat(rdn.map(([short, type, text]) =>
+        Buffer.from(derTlv(0x30, Buffer.concat([Buffer.from(derTlv(0x06, Buffer.from(NAME_OIDS[short], "hex"))),
+            Buffer.from(derTlv(STRING_TAGS[type], value(type, text)))]))))))))));
+}
+/** The fixture CA's subject as OpenSSL wrote it (`ca`: C a PrintableString, O and CN UTF8String), and its pieces. */
+const CA_RDNS = (oType = "utf8", cnType = "utf8", cn = "Wallet Fixture Verifier CA") =>
+    [[["C", "printable", "IN"]], [["O", oType, "Inji Demo Certify"]], [["CN", cnType, cn]]];
+
+
+const isMain =process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMain) {
 try {
@@ -2687,14 +2759,15 @@ await section("20b. what the page refuses rather than ignores: critical extensio
         /keyUsage carries no unused-bits octet/);
     parseRefuses("an empty keyUsage BIT STRING that declares unused bits", fixtureDer("keyusage-empty-unused-leaf"),
         /keyUsage is empty and declares 7 unused bits/);
-    // the constructed form is BER, not DER: the same octets, with the BIT STRING's primitive tag flipped to constructed
+    // the constructed form is BER, not DER (X.690 section 10.2; section 8.6.1 lets BER choose): the same octets, with
+    // the BIT STRING's primitive tag flipped to constructed. `element` refuses it, and the extension it sits in is named.
     parseRefuses("a keyUsage BIT STRING written in the constructed form", rewritten("verifier", (bytes) => {
         const der = fixtureDer("verifier");
         const wrapper = tbsFieldsOf(der).find((field) => field.cls === 2 && field.tag === 3);
         const extension = X509.children(der, X509.children(der, wrapper)[0])
             .find((candidate) => X509.oid(der, X509.children(der, candidate)[0]) === "2.5.29.15");
         bytes[X509.children(der, extension).at(-1).contentStart] = 0x23;
-    }), /keyUsage is a constructed BIT STRING/);
+    }), /keyUsage: a BIT STRING is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/);
     // X.690 section 11.2.2 is about bits, not octets: the last written bit must be set. Two same-length rewrites of the
     // verifier's `03 02 07 80` (digitalSignature, 7 unused): `03 02 00 80` writes the same bit followed by seven zero
     // bits, and `03 02 06 80` writes it followed by one zero bit. Neither final octet is zero, and both are refused.
@@ -2719,6 +2792,220 @@ await section("20b. what the page refuses rather than ignores: critical extensio
             await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf(name), x5cOf("ca")] })), "R10",
             /does not parse as an X\.509 certificate: keyUsage/);
     }
+
+    // ---- review round 6: the one form DER allows for each type. A BOOLEAN, an INTEGER, a NULL and an OBJECT IDENTIFIER
+    // are primitive in BER already (X.690 sections 8.2.1, 8.3.1, 8.8.1, 8.19.1); a BIT STRING, an OCTET STRING, a
+    // character string and a time may be constructed in BER and not in DER (section 10.2); a SEQUENCE is constructed
+    // (section 8.9.1); and a context-specific IMPLICIT tag keeps its type's form (sections 8.14.4 and 10.2). Each vector
+    // flips one identifier octet's constructed bit, so every length stays the same. The reviewer's reproduction was
+    // that a correctly signed request whose leaf carried any of the first eight was accepted (OpenSSL refuses them).
+    // The outer signatureValue is outside the TBS, so the CA's signature still verifies with no re-signing; every other
+    // vector is signed again by the CA (or by the RSA CA for the NULL), and node:crypto shows that signature is real.
+    const keyUsageParts = (der) => extensionsOf(der).find((extension) => extension.oid === KEY_USAGE).parts;
+    const flip = (at) => (bytes) => { bytes[at(bytes)] |= 0x20; };
+    const unflip = (at) => (bytes) => { bytes[at(bytes)] &= ~0x20; };
+    const leafFields = (der) => tbsFieldsOf(der);
+    const generalNameAt = (der, tag) => {
+        const sanValue = extensionsOf(der).find((extension) => extension.oid === "551d11").parts.at(-1);
+        const san = X509.element(der, sanValue.contentStart);
+        return X509.children(der, san).find((name) => name.cls === 2 && name.tag === tag).start;
+    };
+    const akiKeyIdAt = (der) => {
+        const akiValue = extensionsOf(der).find((extension) => extension.oid === "551d23").parts.at(-1);
+        return X509.children(der, X509.element(der, akiValue.contentStart))[0].start;
+    };
+    const signatureValueInPlace = rewritten("verifier", (bytes) => {
+        bytes[X509.children(fixtureDer("verifier"), X509.element(fixtureDer("verifier"), 0))[2].start] = 0x23;
+    });
+    const nullFlipped = resigned("rsa-leaf", (bytes, original) => {
+        // the NULL parameters of sha256WithRSAEncryption, in the TBS's AlgorithmIdentifier and the outer one alike
+        const outer = X509.children(original, X509.element(original, 0));
+        for (const identifier of [X509.children(original, outer[0])[2], outer[1]]) {
+            bytes[X509.children(original, identifier)[1].start] = 0x25;
+        }
+    }, "rsa-ca");
+    const formVectors = [
+        ["the certificate's signatureValue BIT STRING in the constructed form (03 to 23)", signatureValueInPlace,
+            /a BIT STRING is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/],
+        ["the serialNumber INTEGER in the constructed form (02 to 22)",
+            resigned("verifier", flip((bytes) => leafFields(fixtureDer("verifier"))[1].start)),
+            /an INTEGER is written in the constructed form, and DER writes it primitive \(X\.690 section 8\.3\.1\)/],
+        ["notBefore's UTCTime in the constructed form (17 to 37)",
+            resigned("verifier", flip(() => X509.children(fixtureDer("verifier"), leafFields(fixtureDer("verifier"))[4])[0].start)),
+            /a UTCTime is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/],
+        ["keyUsage's critical BOOLEAN in the constructed form (01 to 21)",
+            resigned("verifier", flip(() => keyUsageParts(fixtureDer("verifier"))[1].start)),
+            /a BOOLEAN is written in the constructed form, and DER writes it primitive \(X\.690 section 8\.2\.1\)/],
+        ["keyUsage's extnValue OCTET STRING in the constructed form (04 to 24)",
+            resigned("verifier", flip(() => keyUsageParts(fixtureDer("verifier")).at(-1).start)),
+            /an OCTET STRING is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/],
+        ["keyUsage's extnID OBJECT IDENTIFIER in the constructed form (06 to 26)",
+            resigned("verifier", flip(() => keyUsageParts(fixtureDer("verifier"))[0].start)),
+            /an OBJECT IDENTIFIER is written in the constructed form, and DER writes it primitive \(X\.690 section 8\.19\.1\)/],
+        ["the subject's countryName PrintableString in the constructed form (13 to 33)",
+            resigned("verifier", flip(() => {
+                const der = fixtureDer("verifier");
+                const firstRdn = X509.children(der, leafFields(der)[5])[0];
+                return X509.children(der, X509.children(der, firstRdn)[0])[1].start;
+            })),
+            /a PrintableString is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/],
+        ["the dNSName [2] IMPLICIT IA5String in the constructed form (82 to A2)",
+            resigned("verifier", flip(() => generalNameAt(fixtureDer("verifier"), 2))),
+            /a subjectAltName GeneralName \[2\] is written in the constructed form/],
+        ["the authorityKeyIdentifier keyIdentifier [0] IMPLICIT OCTET STRING in the constructed form (80 to A0)",
+            resigned("verifier", flip(() => akiKeyIdAt(fixtureDer("verifier")))),
+            /an authorityKeyIdentifier member \[0\] is written in the constructed form/],
+        ["basicConstraints' SEQUENCE in the primitive form (30 to 10)",
+            resigned("verifier", unflip(() => {
+                const der = fixtureDer("verifier");
+                return extensionsOf(der).find((extension) => extension.oid === BASIC_CONSTRAINTS).parts.at(-1).contentStart;
+            })),
+            /a SEQUENCE is written in the primitive form, and DER writes it constructed \(X\.690 sections 8\.9\.1 and 8\.10\.1\)/],
+    ];
+    for (const [label, certificate, fragment] of formVectors) {
+        if (certificate.signature !== undefined) {
+            check(`${label}: the CA really signed the rewritten TBS`, signatureIsReal(certificate));
+        }
+        parseRefuses(label, certificate, fragment);
+        refusesWith(`a request object whose leaf has ${label}`,
+            await checkRequestOf(jar(withMembers({}), { x5c: [Buffer.from(certificate).toString("base64"), x5cOf("ca")] })),
+            "R10", new RegExp("does not parse as an X\\.509 certificate: .*" + fragment.source));
+    }
+    check("the NULL vector's RSA CA really signed its rewritten TBS", signatureIsReal(nullFlipped, "rsa-ca"));
+    parseRefuses("sha256WithRSAEncryption's NULL parameters in the constructed form (05 to 25)", nullFlipped,
+        /a NULL is written in the constructed form, and DER writes it primitive \(X\.690 section 8\.8\.1\)/);
+    refusesWith("a request object whose RSA leaf writes its algorithm's NULL in the constructed form",
+        await checkRequestOf(jar(withMembers({}), { alg: "RS256", keyName: "rsa-leaf",
+            x5c: [Buffer.from(nullFlipped).toString("base64"), x5cOf("rsa-ca")] })), "R10", /a NULL is written in the constructed form/);
+    equal("and the unrewritten RSA chain is still accepted, so the NULL is what is refused",
+        (await checkRequestOf(jar(withMembers({}), { alg: "RS256", keyName: "rsa-leaf", x5c: [x5cOf("rsa-leaf"), x5cOf("rsa-ca")] }))).ok,
+        true);
+    // a well-formed BER constructed value - one primitive segment holding exactly what the primitive form would - is
+    // still not DER: two CA-signed leaves recorded by make-verifier.sh's round-6 block. OpenSSL 3.6 accepts both (its
+    // extension decoder reads BER); the page holds certificates to DER (RFC 5280 section 4.1), as x509_hash requires.
+    for (const [name, segment, fragment] of [
+        ["constructed-keyusage-leaf", "2304" + "03020780",
+            /keyUsage: a BIT STRING is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/],
+        ["constructed-ski-leaf", "2416" + "0414" + "0102030405060708090a0b0c0d0e0f1011121314",
+            /subjectKeyIdentifier: an OCTET STRING is written in the constructed form, and DER writes it primitive \(X\.690 section 10\.2\)/]]) {
+        const der = fixtureDer(name);
+        const outer = X509.children(der, X509.element(der, 0));
+        check(`\`${name}\` carries the constructed value it is named for, and the CA really signed it`,
+            hex(der).includes(segment) && verify("sha256", der.subarray(outer[0].start, outer[0].end),
+                { key: createPublicKey(pemText("ca")), dsaEncoding: "der" }, der.subarray(outer[2].contentStart + 1, outer[2].end)));
+        parseRefuses(`\`${name}\``, der, fragment);
+        refusesWith(`a request object whose leaf is \`${name}\``,
+            await checkRequestOf(jar(withMembers({}), { x5c: [x5cOf(name), x5cOf("ca")] })), "R10", fragment);
+    }
+});
+
+await section("20c. names are compared by RFC 5280 section 7.1: RDN by RDN, values after RFC 4518 preparation", async () => {
+    // RFC 5280 section 4.1.2.4: "Name chaining is performed by matching the issuer distinguished name in one certificate
+    // with the subject name in a CA certificate. Rules for comparing distinguished names are specified in Section 7.1",
+    // and a certificate whose issuer and subject match by those rules is self-issued. Section 7.1 asks for RFC 4518's
+    // string preparation with case folding and insignificant space handling, the same number of RDNs in the same order,
+    // and within each RDN the same number of attributes, each matching one of the other's. Comparing the DER instead
+    // refused an issuer whose CN was the CA's own text written as a PrintableString (the reviewer's reproduction).
+    const attempt = (run) => {
+        try {
+            return run();
+        } catch (error) {
+            return "threw: " + error.message;
+        }
+    };
+    const tbsFieldsOf = (der) => X509.children(der, X509.children(der, X509.element(der, 0))[0]);
+    const nameOf = (rdns) => X509.readName(nameDer(rdns));
+    const same = (left, right) => attempt(() => X509.sameName(nameOf(left), nameOf(right)));
+    const ca = CA_RDNS();
+    equal("the CA's subject matches itself", same(ca, ca), true);
+    equal("O and CN as PrintableString match them as UTF8String", same(CA_RDNS("printable", "printable"), ca), true);
+    equal("a BMPString CN matches the UTF8String one", same(CA_RDNS("utf8", "bmp"), ca), true);
+    equal("a UniversalString CN matches the UTF8String one", same(CA_RDNS("utf8", "universal"), ca), true);
+    equal("case is folded (caseIgnoreMatch)", same(CA_RDNS("utf8", "utf8", "WALLET FIXTURE VERIFIER CA"), ca), true);
+    equal("and folded in a PrintableString too", same(CA_RDNS("printable", "printable", "wallet fixture verifier ca"), ca), true);
+    equal("leading, trailing and repeated inner spaces are insignificant (RFC 4518 section 2.6.1)",
+        same(CA_RDNS("utf8", "utf8", "  Wallet   Fixture Verifier CA  "), ca), true);
+    equal("a TAB and a NO-BREAK SPACE map to SPACE, and a SOFT HYPHEN to nothing (RFC 4518 section 2.2)",
+        same(CA_RDNS("utf8", "utf8", "Wallet\tFixture\u00a0Veri\u00adfier CA"), ca), true);
+    equal("a genuinely different CN does not match", same(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier CB"), ca), false);
+    equal("removing an inner space is not insignificant", same(CA_RDNS("utf8", "utf8", "WalletFixture Verifier CA"), ca), false);
+    equal("the same text under another attribute type (OU for O) does not match",
+        same([[["C", "printable", "IN"]], [["OU", "utf8", "Inji Demo Certify"]], ca[2]], ca), false);
+    equal("one RDN holding C and O does not match two RDNs holding them (the RDN boundary is kept)",
+        same([[["C", "printable", "IN"], ["O", "utf8", "Inji Demo Certify"]], ca[2]], ca), false);
+    equal("nor the other way round", same(ca, [[["C", "printable", "IN"], ["O", "utf8", "Inji Demo Certify"]], ca[2]]), false);
+    equal("the same RDNs in another order do not match", same([ca[1], ca[0], ca[2]], ca), false);
+    equal("a name with an RDN fewer does not match", same([ca[0], ca[2]], ca), false);
+    equal("a value that fails preparation matches nothing, not even its own bytes (RFC 4518 section 2: Undefined)",
+        same(CA_RDNS("utf8", "utf8", "Wallet \ue000 CA"), CA_RDNS("utf8", "utf8", "Wallet \ue000 CA")), false);
+    equal("a TeletexString is not prepared: it matches only the same TeletexString",
+        [same(CA_RDNS("utf8", "teletex"), CA_RDNS("utf8", "teletex")), same(CA_RDNS("utf8", "teletex"), ca)], [true, false]);
+    equal("a domainComponent IA5String is a case-insensitive exact match (RFC 5280 section 7.3), with no space folding",
+        [same([[["DC", "ia5", "Example"]]], [[["DC", "ia5", "example"]]]), same([[["DC", "ia5", "a b"]]], [[["DC", "ia5", "a  b"]]])],
+        [true, false]);
+    const prep = (text) => attempt(() => X509.stringPrep(text));
+    equal("RFC 4518 section 2.6.1's own example: \"foo bar  \" prepares to \" foo  bar \"", prep("foo bar  "), " foo  bar ");
+    equal("an empty value and an all-space value both prepare to two SPACEs", [prep(""), prep("   ")], ["  ", "  "]);
+    equal("U+00DF and U+1E9E fold to \"ss\", as Table B.2 folds them", [prep("Stra\u00dfe"), prep("STRA\u1e9eE")],
+        [" strasse ", " strasse "]);
+    equal("the final sigma folds to sigma wherever it stands", [prep("\u039f\u0394\u039f\u03a3"), prep("\u03bf\u03b4\u03bf\u03c2")],
+        [" \u03bf\u03b4\u03bf\u03c3 ", " \u03bf\u03b4\u03bf\u03c3 "]);
+    equal("MICRO SIGN and KELVIN SIGN fold to mu and k", [prep("\u00b5"), prep("\u212a")], [" \u03bc ", " k "]);
+    equal("U+0130 folds to i with a combining dot, and U+0131 is not folded to i (B.2 has no Turkic mapping)",
+        [prep("\u0130"), prep("\u0131"), prep("I")], [" i\u0307 ", " \u0131 ", " i "]);
+    equal("compatibility characters are folded after NFKC: U+2103 is \u00b0c, and a FULLWIDTH A is a",
+        [prep("\u2103"), prep("\uff21")], [" \u00b0c ", " a "]);
+    equal("a private-use code point or U+FFFD fails preparation (RFC 4518 section 2.4)", [prep("a\ue000"), prep("a\ufffd")],
+        [null, null]);
+
+    // end to end, through checkRequest, with certificates the CA really signed
+    const viaChain = async (leaf, top, keyName = "verifier") => checkRequestOf(jar(withMembers({}),
+        { keyName, x5c: [Buffer.from(leaf).toString("base64"), Buffer.from(top).toString("base64")] }));
+    check("`printable-issuer-leaf`'s issuer is not the CA subject's bytes, so only RFC 5280 section 7.1 links them",
+        !sameBytes(X509.parse(fixtureDer("printable-issuer-leaf")).issuer.der, X509.parse(fixtureDer("ca")).subject.der));
+    equal("`printable-issuer-leaf` (issuer written as PrintableString by OpenSSL) links to `ca` (UTF8String)",
+        (await viaChain(fixtureDer("printable-issuer-leaf"), fixtureDer("ca"))).ok, true);
+    equal("and `verifier` (issuer UTF8String) links to `ca-printable` (the same key, subject in PrintableString)",
+        (await viaChain(fixtureDer("verifier"), fixtureDer("ca-printable"))).ok, true);
+    refusesWith("`multivalued-issuer-leaf` (C and O in one RDN) under `ca` (three RDNs)",
+        await viaChain(fixtureDer("multivalued-issuer-leaf"), fixtureDer("ca")), "R10", /does not link/);
+    equal("while under `ca-multivalued`, whose subject has its RDNs, it links: the grouping alone is refused",
+        (await viaChain(fixtureDer("multivalued-issuer-leaf"), fixtureDer("ca-multivalued"))).ok, true);
+    // the reviewer's reproduction: the leaf issuer's CN tag flipped from UTF8String to PrintableString in place (the text
+    // is ASCII, so both spell the same name) and the TBS signed again by the CA
+    const reEncoded = resigned("verifier", (bytes, original) => {
+        const issuer = tbsFieldsOf(original)[3];
+        const cn = X509.children(original, issuer).at(-1);
+        const value = X509.children(original, X509.children(original, cn)[0])[1];
+        if (bytes[value.start] !== 0x0c) throw new Error("the verifier's issuer CN is not a UTF8String");
+        bytes[value.start] = 0x13;
+    });
+    check("the reviewer's re-encoded issuer is really signed by the CA", signatureIsReal(reEncoded));
+    equal("the reviewer's re-encoded issuer (CN as PrintableString, same text) is accepted",
+        (await viaChain(reEncoded, fixtureDer("ca"))).ok, true);
+    equal("an issuer in another case links", (await viaChain(withTbsField("verifier", 3,
+        nameDer(CA_RDNS("utf8", "utf8", "WALLET FIXTURE VERIFIER CA"))), fixtureDer("ca"))).ok, true);
+    equal("an issuer with insignificant spaces links", (await viaChain(withTbsField("verifier", 3,
+        nameDer(CA_RDNS("utf8", "utf8", " Wallet  Fixture   Verifier CA "))), fixtureDer("ca"))).ok, true);
+    refusesWith("an issuer naming a genuinely different CA (signed by the CA's key all the same)",
+        await viaChain(withTbsField("verifier", 3, nameDer(CA_RDNS("utf8", "utf8", "Wallet Fixture Verifier CB"))),
+            fixtureDer("ca")), "R10", /does not link/);
+    refusesWith("an issuer that groups C and O into one RDN (signed by the CA's key all the same)",
+        await viaChain(withTbsField("verifier", 3, nameDer([[["C", "printable", "IN"], ["O", "utf8", "Inji Demo Certify"]],
+            [["CN", "utf8", "Wallet Fixture Verifier CA"]]])), fixtureDer("ca")), "R10", /does not link/);
+    // self-issued is the same match (RFC 5280 section 4.1.2.4), so a CA whose issuer spells its subject differently is
+    // still self-issued, and HAIP's self-signed finding still fires for such a leaf
+    equal("`ca-printable` is self-issued", attempt(() => X509.parse(fixtureDer("ca-printable")).selfIssued), true);
+    const caReIssued = withTbsField("ca", 3, nameDer(CA_RDNS("printable", "printable")));
+    equal("the CA with its issuer re-encoded as PrintableString is still self-issued",
+        attempt(() => X509.parse(caReIssued).selfIssued), true);
+    const selfReIssued = withTbsField("self-signed", 3, nameDer([[["C", "printable", "IN"]], [["O", "printable", "Inji Demo Certify"]],
+        [["CN", "printable", "Wallet Fixture Self-Signed"]]]), "self-signed");
+    const selfResult = await checkRequestOf(jar(withMembers({}), { keyName: "self-signed",
+        x5c: [Buffer.from(selfReIssued).toString("base64")] }));
+    check("a self-signed leaf whose issuer re-encodes its subject still raises HAIP's self-signed finding",
+        selfResult.ok === true && selfResult.findings.some((finding) => finding.includes("is self-signed")),
+        JSON.stringify(selfResult.ok ? selfResult.findings : selfResult.message));
 });
 
 await section("21. links: the schemes, the forms and the 8 KiB limit (plan 4.4)", async () => {
@@ -2946,6 +3233,23 @@ await section("23. the request checks R1-R11 and the findings (plan 4.5)", async
     for (let level = 0, cursor = deep; level < 20; level++) { cursor.next = {}; cursor = cursor.next; }
     refusesWith("a request object nested more than 16 levels", await checkRequestOf(jar(withMembers({ extension: deep }))),
         "R1", /over the limit of 16/);
+    // plan 4.4's 16 levels hold for the JOSE header as well as the payload (review round 6: an unknown header member
+    // nesting 30 objects passed, because only the payload was measured). The page counts the document itself as level
+    // 1 and a scalar as a level of its own, so `levels(n)` is a member value n levels deep and puts its document at n + 1.
+    const levels = (n) => (n <= 1 ? 0 : { d: levels(n - 1) });
+    equal("a JOSE header 16 levels deep (an unknown member 15 deep) is accepted",
+        (await checkRequestOf(jar(withMembers({}), { header: { ext: levels(15) } }))).ok, true);
+    refusesWith("a JOSE header 17 levels deep", await checkRequestOf(jar(withMembers({}), { header: { ext: levels(16) } })),
+        "R1", /JOSE header nests 17 levels, over the limit of 16/);
+    let reviewerHeader = 0;
+    for (let level = 0; level < 30; level++) reviewerHeader = { a: reviewerHeader };
+    refusesWith("the reviewer's correctly signed request with 30 nested objects in an unknown header member",
+        await checkRequestOf(jar(withMembers({}), { header: { unknown: reviewerHeader } })), "R1",
+        /JOSE header nests 17 levels, over the limit of 16/);
+    equal("a payload 16 levels deep (an unknown member 15 deep) is accepted",
+        (await checkRequestOf(jar(withMembers({ extension: levels(15) })))).ok, true);
+    refusesWith("a payload 17 levels deep", await checkRequestOf(jar(withMembers({ extension: levels(16) }))),
+        "R1", /payload nests 17 levels, over the limit of 16/);
 
     // R2: the JWS type VP section 5 requires
     refusesWith("a request object with no typ", await checkRequestOf(jar(withMembers({}), { header: { typ: undefined } })),

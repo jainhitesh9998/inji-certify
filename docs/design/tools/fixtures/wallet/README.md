@@ -82,6 +82,9 @@ own chain and client-identifier checks (plan 4.5, R6/R7/R10) run offline against
 | `iap-intermediate.pem` (`.key.pem`), `leaf-under-iap.pem` | the same shape with a **critical `inhibitAnyPolicy`**: a policy extension the page does not process, so a critical one ends the path |
 | `codesign-noncrit-leaf.pem` | the same codeSigning-only leaf with the `extendedKeyUsage` **not** marked critical: RFC 5280 §4.2.1.12 binds a key whenever the extension is present, so it may not sign the request object either. `mdocreader-noncrit-leaf.pem` is its kept twin: the ISO/IEC 18013-5 mdoc reader purpose without the critical marking |
 | `keyusage-unused8-leaf.pem`, `keyusage-padding-leaf.pem`, `keyusage-trailing-zero-leaf.pem`, `keyusage-no-count-leaf.pem`, `keyusage-empty-unused-leaf.pem` | five leaves under the CA whose `keyUsage` asserts digitalSignature and writes the BIT STRING in a shape DER does not allow (X.690 §8.6, §11.2): eight unused bits, a set padding bit, a trailing zero octet, no unused-bits octet at all, and an empty bit string declaring seven unused ones. The extension's bytes are given to OpenSSL as DER, so each is signed by the CA like any other: the signature verifies and only the encoding is wrong |
+| `constructed-keyusage-leaf.pem`, `constructed-ski-leaf.pem` | two leaves under the CA (with `verifier`'s key) whose `keyUsage` BIT STRING (`23 04 03 02 07 80`) and `subjectKeyIdentifier` OCTET STRING (`24 16 04 14 …`) are written in the constructed form, each one primitive segment holding what the primitive form would: BER allows it (X.690 §8.6.1, §8.7.1), DER does not (§10.2). Each is signed by the CA, so the form alone is wrong. OpenSSL 3.6 accepts both (it decodes extensions as BER); the page refuses both |
+| `ca-printable.pem`, `printable-issuer-leaf.pem` | the CA's own key and subject with every attribute a PrintableString (OpenSSL's `string_mask = default`; `ca` is UTF8String for O and CN), and a leaf it issued (with `verifier`'s key) whose issuer is therefore the PrintableString spelling of `ca`'s subject. RFC 5280 §7.1 matches them, so `[printable-issuer-leaf, ca]` and `[verifier, ca-printable]` both link, and `openssl verify -CAfile ca.pem` accepts the leaf |
+| `ca-multivalued.pem`, `multivalued-issuer-leaf.pem` | the CA's own key with C and O in one multi-valued RDN (`/C=IN+O=Inji Demo Certify/CN=…`), and a leaf it issued: the same text as `ca`'s subject in two RDNs instead of three, which RFC 5280 §7.1 does not match, so `[multivalued-issuer-leaf, ca]` does not link (`openssl verify` refuses it too) while `[multivalued-issuer-leaf, ca-multivalued]` does |
 | `keyagreement-leaf.pem` | a leaf under the CA whose `keyUsage` is `keyAgreement` only (with `verifier`'s key): it may not sign the request object (RFC 5280 §4.2.1.3) |
 | `rsa-pss-sha1-leaf.pem` | the RSA CA signing with RSA-PSS over SHA-1, MGF1-SHA-1 and a 20-octet salt, every parameter at its DEFAULT (with `rsa-pss-leaf`'s key): SHA-1 is refused whether it is spelled `sha1WithRSAEncryption` or RSA-PSS |
 | `rsa-leaf-under-small-ca.pem` | a 2048-bit leaf (with `rsa-leaf`'s key) signed by the 1024-bit `rsa-small-ca`: the 2048-bit floor holds for a certificate's signer too |
@@ -100,6 +103,15 @@ place so that every length stays the same: an extension that appears twice, `cA`
 BIT STRING in the constructed form, and RSA-PSS parameters that write a DEFAULT or name SHA-224. The BIT STRING
 shapes a rewrite cannot reach (a different length) are the five `keyusage-*-leaf` certificates above, because they
 have to be re-signed for their signature to be the thing the reader checks.
+
+Review round 6 adds rewrites the harness signs again itself, with the committed `ca` key (and `rsa-ca`'s, and
+`self-signed`'s), because the reader must refuse them even when the signature over the rewritten TBS is real:
+node:crypto checks each signature before the page sees it. One identifier octet's constructed bit is flipped in the
+serial INTEGER, notBefore's UTCTime, keyUsage's critical BOOLEAN, extnID and extnValue, the subject's PrintableString,
+the dNSName `[2]`, the authorityKeyIdentifier `[0]`, basicConstraints' SEQUENCE (to primitive) and an RSA algorithm's
+NULL; the outer signatureValue BIT STRING is flipped in place, as it lies outside the signed TBS. The name-matching
+checks replace `verifier`'s issuer Name with one built by the harness (another case, insignificant spaces, a different
+CN, C and O grouped into one RDN) and sign the TBS again with the CA's key.
 
 Every validity range is written with an explicit `-not_before`/`-not_after`, because three checks are about the clock.
 The harness pins "now" at **2026-11-15T09:00:00Z**, which is inside every leaf's validity except `expired` and `future`.
