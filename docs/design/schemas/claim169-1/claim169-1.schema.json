@@ -11,7 +11,7 @@
   ],
   "$defs": {
     "envelope": {
-      "description": "SD-JWT VC registered claims (draft-ietf-oauth-sd-jwt-vc-28 section 2.2.2.3). Only vct is REQUIRED there. cnf.jwk is opt-in (D-N14), so cnf is typed but not required. Shared with claim169-1.presentation.schema.json: all of these are plain claims (section 2.2.2.3: iss, nbf, exp, cnf, vct, vct#integrity and status 'MUST NOT be selectively disclosed'; the profile also keeps iat plain), so a presentation carries them as issued.",
+      "description": "SD-JWT VC registered claims (draft-ietf-oauth-sd-jwt-vc-28 section 2.2.2.3). Only vct is REQUIRED there. cnf.jwk is opt-in (D-N14), so cnf is typed but not required. Shared with claim169-1.presentation.schema.json: all of these except sub are plain claims (section 2.2.2.3: iss, nbf, exp, cnf, vct, vct#integrity and status 'MUST NOT be selectively disclosed'; sub and iat MAY be disclosable, the profile keeps iat plain and issues no sub), so a presentation carries them as issued.",
       "type": "object",
       "required": ["vct"],
       "properties": {
