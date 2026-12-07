@@ -1,0 +1,57 @@
+file	encodings	case
+positive-full	both	valid
+positive-minimal	both	valid
+negative-R01-mandatory-id-missing	both	mandatory id missing
+negative-R02-mandatory-language-missing	both	mandatory language missing
+negative-R03-mandatory-fullname-missing	both	mandatory fullName missing
+negative-R04-mandatory-dateofbirth-missing	both	mandatory dateOfBirth missing
+negative-R05-mandatory-countryofissuance-missing	both	mandatory countryOfIssuance missing
+negative-R06-mandatory-face-missing	both	mandatory face missing
+negative-R07-mandatory-issuingauthority-missing	both	mandatory issuingAuthority missing
+negative-R08-mandatory-string-empty-fullname	both	mandatory string empty (fullName "")
+negative-R09-unknown-element-fullname-wrong-case	both	unknown element (fullname, wrong case)
+negative-R10-dateofbirth-in-the-claim-169-qr-form-yyyymmdd-tag-1004-kept-	both	dateOfBirth in the Claim 169 QR form YYYYMMDD (tag 1004 kept in mdoc)
+negative-R11-dateofbirth-with-a-time-part	both	dateOfBirth with a time part
+negative-R12-dateofbirth-in-mosip-source-form-yyyy-mm-dd	both	dateOfBirth in MOSIP source form YYYY/MM/DD
+negative-R13-gender-outside-1-2-3	both	gender outside {1,2,3}
+negative-R14-gender-as-text-mosip-code-mle	both	gender as text (MOSIP code MLE)
+negative-R15-maritalstatus-outside-1-2-3	both	maritalStatus outside {1,2,3}
+negative-R16-language-not-iso-639-3-two-letters	both	language not ISO 639-3 (two letters)
+negative-R17-secondarylanguage-upper-case-as-the-claim-169-example-s-ar	both	secondaryLanguage upper case (as the Claim 169 example's AR)
+negative-R18-nationality-alpha-3-profile-takes-alpha-2	both	nationality alpha-3 (profile takes alpha-2)
+negative-R19-countryofissuance-lower-case	both	countryOfIssuance lower case
+negative-R20-phone-without-plus-sign-mosip-sandbox-form	both	phone without plus sign (MOSIP sandbox form)
+negative-R21-phone-with-hyphens-not-e-123-international-notation	both	phone with hyphens (not E.123 international notation)
+negative-R22-secondaryfullname-without-secondarylanguage	both	secondaryFullName without secondaryLanguage
+negative-R23-photo-present-keys-16-and-17-dropped-from-the-profile	both	photo present (keys 16 and 17 dropped from the profile)
+negative-R23b-photoformat-without-photo-key-17-dropped-from-the-profile	both	photoFormat without photo (key 17 dropped from the profile)
+negative-R25-face-is-a-single-map-not-an-array-as-the-claim-169-example-c	both	face is a single map, not an array (as the Claim 169 example CWT)
+negative-R26-face-is-an-empty-array	both	face is an empty array
+negative-R27-face-format-1-template	both	face format 1 (Template)
+negative-R28-face-subformat-4-webp	both	face subFormat 4 (WEBP)
+negative-R29-face-entry-without-subformat	both	face entry without subFormat
+negative-R30-face-entry-with-an-unknown-key-dataformat-as-the-claim-169-j	both	face entry with an unknown key (dataFormat, as the Claim 169 JSON example)
+negative-R31-language-with-a-trailing-line-feed	both	language with a trailing line feed ("eng\n")
+negative-R32-countryofissuance-with-a-trailing-line-feed	both	countryOfIssuance with a trailing line feed ("IN\n")
+negative-R33-countryofissuance-with-a-trailing-crlf	both	countryOfIssuance with a trailing CRLF ("IN\r\n")
+negative-R34-phone-with-a-trailing-line-feed	both	phone with a trailing line feed
+negative-R35-dateofbirth-with-a-trailing-line-feed	both	dateOfBirth with a trailing line feed (tag 1004 kept in mdoc)
+negative-R36-dateofbirth-with-a-trailing-crlf	both	dateOfBirth with a trailing CRLF (tag 1004 kept in mdoc)
+negative-M01-dateofbirth-untagged-text-no-tag-1004	mdoc	dateOfBirth untagged text (no tag 1004)
+negative-M02-face-data-as-text-instead-of-bstr	mdoc	face data as text instead of bstr
+negative-J01-face-data-in-base64url-rfc-4648-section-5	sd-jwt	face data in base64url (RFC 4648 section 5)
+negative-J02-face-data-unpadded-base64	sd-jwt	face data unpadded base64
+negative-J03-vct-missing-draft-28-section-2-2-2-3-required	sd-jwt	vct missing (draft -28 section 2.2.2.3: REQUIRED)
+negative-J04-undisclosed-structure-leftovers-sd-present-after-processing	sd-jwt	undisclosed-structure leftovers (_sd present after processing)
+negative-J05-face-data-with-a-trailing-line-feed	sd-jwt	face data with a trailing line feed
+negative-J06-vct-integrity-with-a-trailing-line-feed	sd-jwt	vct#integrity with a trailing line feed
+positive-s02-fullname-and-dateofbirth-disclosed	sd-jwt-presentation	valid: S-02's planned presentation (fullName and dateOfBirth disclosed, plain claims as issued)
+positive-s02-from-positive-full-version-and-secondarylanguage-ride-along	sd-jwt-presentation	valid: the same disclosures from positive-full, whose plain version and secondaryLanguage ride along
+positive-nothing-disclosed-plain-claims-only	sd-jwt-presentation	valid: no disclosure, plain claims only
+negative-P01-plain-mandatory-language-missing	sd-jwt-presentation	mandatory plain claim language missing
+negative-P02-plain-mandatory-countryofissuance-missing	sd-jwt-presentation	mandatory plain claim countryOfIssuance missing
+negative-P03-plain-mandatory-issuingauthority-missing	sd-jwt-presentation	mandatory plain claim issuingAuthority missing
+negative-P04-vct-missing	sd-jwt-presentation	vct missing (draft -28 section 2.2.2.3: REQUIRED, plain)
+negative-P05-disclosed-dateofbirth-in-the-claim-169-qr-form-yyyymmdd	sd-jwt-presentation	disclosed dateOfBirth in the Claim 169 QR form YYYYMMDD (value rules apply to disclosed claims)
+negative-P06-secondaryfullname-disclosed-without-the-plain-secondarylanguage	sd-jwt-presentation	secondaryFullName disclosed without secondaryLanguage (plain, so present whenever issued)
+negative-P07-sd-left-in-the-processed-payload	sd-jwt-presentation	undisclosed-structure leftovers (_sd present after processing)

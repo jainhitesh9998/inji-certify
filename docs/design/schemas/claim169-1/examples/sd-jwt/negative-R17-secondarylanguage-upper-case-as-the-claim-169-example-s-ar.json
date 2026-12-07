@@ -1,0 +1,50 @@
+{
+  "iss": "https://issuer.example.org/oid4vci",
+  "vct": "https://vct.example.org/national-id/v1.json",
+  "vct#integrity": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+  "cnf": {
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "TCAER19Zvu3OHF4j4W4vfSVoHIP1ILilDls7vCeGemc",
+      "y": "ZxjiWWbZMQGHVWKVQ4hbSIirsVfuecCE6t4jT9F2HZQ"
+    }
+  },
+  "iat": 1764892800,
+  "exp": 1767484800,
+  "status": {
+    "status_list": {
+      "idx": 7,
+      "uri": "https://issuer.example.org/status/1"
+    }
+  },
+  "id": "TEST-NID-0001",
+  "version": "1.0",
+  "language": "eng",
+  "fullName": "Asha Rao Example",
+  "firstName": "Asha",
+  "middleName": "Devi",
+  "lastName": "Rao",
+  "dateOfBirth": "1990-01-01",
+  "gender": 2,
+  "address": "12 Example Street\nBengaluru\nKarnataka\n560001",
+  "email": "asha.rao@example.org",
+  "phone": "+44 20 7946 0001",
+  "nationality": "IN",
+  "maritalStatus": 1,
+  "guardian": "Ravi Kumar Example",
+  "secondaryFullName": "ಆಶಾ ರಾವ್",
+  "secondaryLanguage": "AR",
+  "locationCode": "7J4VWHP6+XX",
+  "legalStatus": "Citizen",
+  "countryOfIssuance": "IN",
+  "face": [
+    {
+      "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
+      "format": 0,
+      "subFormat": 1,
+      "issuer": "Lorem Ipsum Demo (TEST ONLY)"
+    }
+  ],
+  "issuingAuthority": "Lorem Ipsum Demo National ID Authority (TEST ONLY)"
+}

@@ -71,7 +71,7 @@ excluded.
 | WP | What | Size | After |
 | --- | --- | --- | --- |
 | P5-03a | keep issued mDLs: non-extractable key, IndexedDB, CBOR encoder and byte-exact reader, wallet page shell, CSP, harness infrastructure | ~750 planned, ~1,950 built (overrun noted in its section) | - |
-| P5-03b | DeviceResponse and the OpenID4VP 1.0 SessionTranscript; `@owf/mdoc` and Multipaz checks; fixtures | ~750 | a |
+| P5-03b | DeviceResponse and the OpenID4VP 1.0 SessionTranscript; `@owf/mdoc` and Multipaz checks; fixtures | ~750 planned, ~1,580 built (overrun noted in its section) | a |
 | P5-03c | request intake and verifier authentication: links, request_uri GET/POST, JAR, `x509_hash`/`x509_san_dns`, X.509 reader, request checks panel | ~800 | a |
 | P5-03d | DCQL and consent: matching, `trusted_authorities` (aki), `claim_sets`, `credential_sets`, `values`, unticking, test mode | ~600 | b, c |
 | P5-03e | the response: `direct_post`/`direct_post.jwt` (ECDH-ES JWE), delivery, `redirect_uri`, decline, replay guard, log; `jose` and Multipaz `VerificationSession` gates | ~700 | d |
@@ -590,6 +590,11 @@ DeviceResponse = {
   thumbprint is the 32-byte RFC 7638 SHA-256 of the JWK the response is encrypted to, or `null` for `direct_post`.
 - **`vp_token`**: `{ <credential query id>: [ base64url(DeviceResponse) ] }`, with one DeviceResponse holding one
   document per answered query (HAIP §5.3.1).
+- **Order, and how a chosen element is matched.** What this plan requires of the order is only that a namespace's
+  items keep their kept order (the code block's "in kept order", ISO5 9.1.3.4 hashes each item). The page also writes
+  the namespaces in the issuer's own order, because `readIssuerSigned` reads them into a `Map`: that is the page's own
+  choice, not a requirement, and it costs nothing. A chosen element is matched as a `[namespace, elementIdentifier]`
+  pair of members, never as a joined string, so a namespace that holds any separator cannot collide with another pair.
 
 ### 4.8 The response
 
@@ -957,14 +962,20 @@ P5-03b and P5-03c reuse this reader and store rather than adding to them.
 
 ### P5-03b DeviceResponse and its independent verification
 
-Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures and lockfile excluded.
+Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines planned; about 1,580 built, fixtures and
+lockfile excluded (413 of harness, 294 of probe, 323 of Java verifier, 260 of conformance test, 190 of `mdoc.js`).
+
+**Overrun.** Plan 4.14 names **two** independent verifiers for a DeviceResponse (`@owf/mdoc` in Node, Multipaz in Java),
+and each needs its own crypto context, its own named checks, its own reading of the disclosed set and its own negatives;
+that is the 750-line estimate's blind spot, not one package doing two jobs (owner decision, 2026-11-15, decision log).
 
 **Files.**
 
 - `static/offer/mdoc.js`: `Mdoc.oid4vpSessionTranscript({clientId, nonce, jwkThumbprint, responseUri})` and
   `Mdoc.deviceResponse(record, chosen, sessionTranscript, {alg})` (4.7).
 - New `certify-format-mdoc/src/test/java/io/mosip/certify/format/mdoc/WalletFixtureRecorder.java` and the committed
-  `docs/design/tools/fixtures/wallet/` (4.12), with `make-verifier.sh`.
+  `docs/design/tools/fixtures/wallet/{iaca.pem, mdl-a.issuersigned, mdl-a.holder.jwk, clock.txt}` (4.12). The rest of
+  4.12's files are the later slices' (owner decision, 2026-11-15).
 - `docs/design/tools/check-offer-wallet.mjs`: the presentation sections. It writes each DeviceResponse with its inputs
   to `$WALLET_SAMPLES_DIR` (default `target/wallet-samples/`) as `<name>/{device-response.cbor, transcript.json,
   expected.json, iaca.pem}`.
@@ -975,9 +986,11 @@ Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures
   sample's IACA; it returns the disclosed `(namespace, element)` set and named check results like
   `IndependentMdocVerifier`).
 - New `certify-conformance-mdoc/src/test/java/io/mosip/certify/conformance/mdoc/WalletPresentationConformanceTest.java`.
-- `.github/workflows/rebuild-ci.yml`: after the Node harness, run `npm ci` and `node probe.mjs` in `wallet-probe`, then
-  `mvn -pl certify-conformance-mdoc test -Dtest=WalletPresentationConformanceTest` over the samples. With `CI` set, no
-  samples is a failure.
+- `.github/workflows/rebuild-ci.yml`: after the Node harness, run `npm ci` once for `wallet-probe` (the storage
+  cross-check installs; the probe step reuses it), `node probe.mjs`, then
+  `mvn -pl certify-conformance-mdoc test -Dtest=WalletPresentationConformanceTest -Dwallet.samples.required=true` over
+  the samples. The property is what makes a missing samples directory a failure, and only that step passes it:
+  `mvn verify` runs before the harness, so it must skip there (review round 1, finding 1).
 
 **Acceptance checklist.**
 
@@ -998,6 +1011,9 @@ Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures
   fails the expected check.
 - [ ] `WalletPresentationConformanceTest` verifies the same samples with Multipaz: issuer signature, chain to the IACA,
   device signature over the transcript, digests, docType and the disclosed set.
+- [ ] The order the issuer wrote survives, and a chosen pair is matched by its members: a credential whose namespaces
+  are `"10"` then `"2"` (the order a plain object cannot hold) comes back `"10"` then `"2"`, and `("a\u0000b", "c")`
+  beside `("a", "b\u0000c")` discloses exactly the pair that was chosen (4.7).
 - [ ] I1-I9 hold.
 
 **Negative tests.** Each is a harness check and a sample that both libraries must reject.
@@ -1005,10 +1021,35 @@ Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures
 - The transcript used another `nonce`, `client_id`, `response_uri` or thumbprint than the verifier's: the device
   signature fails.
 - One disclosed item is re-encoded (same value, other map key order): the digest does not match.
-- "A key from another credential": `mdl-a`'s record with `mdl-b`'s key is refused by the page before signing. A sample
-  forced past that check fails the device signature.
+- "A key from another credential": the page refuses to sign when the signature it makes does not verify under the
+  record's own public key, and when the record's public key is not the MSO's `deviceKey`. The harness generates a
+  `HOLDER_B` key for this test (`mdl-b` is P5-03d's, 4.12); a sample signed with it fails the device signature in both
+  libraries.
 - An unticked element is absent from the bytes, and both libraries report only the ticked set.
 - Namespaces with no chosen element are omitted, never sent as empty arrays (ISO5 `[+ IssuerSignedItemBytes]`).
+
+**Review round 2.** Opus approved round 1 and left two minors, two nits and one wording nit; each is fixed here,
+with the check that kills its mutant named.
+
+- *A malformed `expected.json` no longer ends the Java run.* Both tests catch `RuntimeException | IOException` per
+  sample, exactly as they already caught `AssertionError`, so a sidecar without the members a sample needs (a
+  `NullPointerException` out of the transcript builder), a `now` that is not an instant and a missing file are that
+  sample's failure. `aMalformedSidecarFailsOnlyItsOwnSample` builds a temporary samples directory holding a good sample
+  and three malformed ones and requires three named failures and the good sample's own outcome.
+- *The namespace order and the pair key are now checked, not just fixed.* The two mutants that survived all 619 harness
+  checks - writing the namespaces in reverse order, and matching a chosen pair with the old `ns + "\u0000" + id` key -
+  each fail a new check in section 21b. That section's credential is built by `buildIssuerSigned`, whose `elements` may
+  now be a `Map`, because no plain object can hold `"10"` before `"2"`.
+- *The probe's trust step proves its own call.* `checkTrustConstraints` runs one refusal through
+  `verifyCertificateChain` itself, on a path `@owf/x509`'s `createCertificate` builds: an anchor, a **non-CA**
+  intermediate it signed, and a leaf that intermediate signed, refused by name; the same shape with a CA intermediate
+  builds a path of three, so the check is not a step that refuses everything. Deleting the `checkPathConstraints` call
+  from `verifyCertificateChain` fails the probe.
+- *Two wording nits.* The probe's rejection comment quotes `@owf/mdoc`'s own message (`Issuer auth signature is
+  invalid`) and leaves "Signature on MSO failed to verify" to Multipaz, which is whose wording it is. `mdoc.js`'s
+  namespace-order comment now says what 4.7 requires (items within a namespace) and that keeping the namespaces' order
+  is the page's own choice, and the record's `kty`/`crv` check moved before `subtle.sign`, so a record whose public key
+  is not an EC P-256 key is refused before the signature it would have to be checked against is made.
 
 **Non-goals.** Requests, verifier authentication, encryption, transport.
 
@@ -1056,7 +1097,7 @@ Branch `wp/p5-03c-request-intake`. Depends on P5-03a; runs in parallel with P5-0
 - [x] I1-I9 hold. In particular, no flow in this package sends anything to `response_uri` without a press.
 
 **Ticked by `wp/p5-03c-request-intake`** (review round 1, 2026-11-16), each with the harness check that proves it:
-`check-offer-wallet.mjs` sections 21, 22, 23, 24, 25 and 27. The fixtures item is ticked in review round 2:
+`check-offer-wallet.mjs` sections 26, 27, 28, 29, 30 and 32. The fixtures item is ticked in review round 2:
 `verifier/` and its `make-verifier.sh` and `hosted/` with `PROVENANCE.md` are committed by this branch's first commit
 (`775a545d`, then the real captures in `b8ff68bd`, and the review round 2 certificates with the checks that read
 them), and the fixtures' `README.md` describes both; P5-03b (`c5dad089`) records only `iaca.pem`, `mdl-a` and
@@ -1082,7 +1123,7 @@ brings the relay together with the server half that gives its answers meaning.
 - request_uri answering 302 (refused, `redirect: "error"`), 404 and 500 (R1).
 
 **Review round 2.** Opus left one major, nine minors and seven nits; each is fixed here, and the checks that kill
-the reverted fixes are in `check-offer-wallet.mjs` sections 20b, 21, 22, 25 and 27 (49 of the new checks fail on
+the reverted fixes are in `check-offer-wallet.mjs` sections 25b, 26, 27, 30 and 32 (49 of the new checks fail on
 `b8ff68bd`'s page scripts).
 
 - *A critical extension the page cannot process ends the path* (RFC 5280 §4.2). nameConstraints, certificatePolicies,
@@ -1101,7 +1142,7 @@ the reverted fixes are in `check-offer-wallet.mjs` sections 20b, 21, 22, 25 and 
 - *RSA*: the 2048-bit floor applies to a certificate's signer too (`verifyIssuedBy`), and RSA-PSS accepts SHA-256/384/512
   only, so SHA-1 cannot come back as RSA-PSS (`rsa-pss-sha1-leaf`).
 - *The leaf's keyUsage*, when present, must assert digitalSignature (`keyagreement-leaf`).
-- *PROVENANCE.md* gives the post-form capture its own instant, 05:30:35Z (its `iat`), and section 25 reads it at that
+- *PROVENANCE.md* gives the post-form capture its own instant, 05:30:35Z (its `iat`), and section 30 reads it at that
   instant.
 - *Nits*: a negative serial is kept for display (`serialNegative`) rather than refusing the chain (RFC 5280 §4.1.2.2);
   the fetched body is decoded with `ignoreBOM: true`, so a byte order mark is refused as not a JWS rather than dropped;
@@ -1114,8 +1155,8 @@ the reverted fixes are in `check-offer-wallet.mjs` sections 20b, 21, 22, 25 and 
   which is one (`other`).
 
 **Review round 4.** An independent GPT-6.1 Sol review found one major and two minors in R10 and R1; each is fixed here,
-and `check-offer-wallet.mjs` sections 20b, 21 and 27 hold the checks that fail on `74769308`'s page scripts (15 of the
-section-20b checks, and 4 of the link and paste checks).
+and `check-offer-wallet.mjs` sections 25b, 26 and 32 hold the checks that fail on `74769308`'s page scripts (15 of the
+section-25b checks, and 4 of the link and paste checks).
 
 - *The leaf's purpose list binds the key whether or not the extension is critical* (major). `certificateFault` ran the
   RFC 5280 §4.2.1.12 purpose check only when `extKeyUsageCritical` was set, so a correctly signed request whose leaf
@@ -1147,7 +1188,7 @@ round-4 parser accepts both).
 **Review round 6 (GPT-6.1 Sol).** An independent GPT-6.1 Sol review found no blocker or major, three minors and a nit;
 each was checked against the clause it cites (X.690 (02/2021), RFC 5280 §4.1.2.4, §7.1 and §7.3, RFC 4518 §2) and is
 fixed here. `check-offer-wallet.mjs` has 1021 checks (was 918); 76 of them fail on `a13a3ee1`'s `x509.js` and `oid4vp.js`
-(38 in section 20b, 33 in the new section 20c, 5 in section 23); 26 of those fail because 13 correctly signed requests
+(38 in section 25b, 33 in the new section 25c, 5 in section 28); 26 of those fail because 13 correctly signed requests
 were accepted (11 certificate shapes and 2 header depths), and the name checks fail the other way, by refusing.
 
 - *A constructed DER value was accepted* (minor). `requireTag` checked a tag's class and number and never its
@@ -1157,7 +1198,7 @@ were accepted (11 certificate shapes and 2 header depths), and the name checks f
   BOOLEAN, INTEGER, NULL and OBJECT IDENTIFIER primitive (X.690 §8.2.1, §8.3.1, §8.8.1, §8.19.1), a BIT STRING, OCTET
   STRING, character string and the two time types primitive (§10.2; the time types are VisibleString underneath,
   §8.25), a SEQUENCE and a SET constructed (§8.9.1-§8.12.1). The IMPLICIT tags the page reads keep their type's form
-  (§8.14.4): subjectAltName's GeneralNames, authorityKeyIdentifier's members and the unique identifiers. Section 20b
+  (§8.14.4): subjectAltName's GeneralNames, authorityKeyIdentifier's members and the unique identifiers. Section 25b
   refuses ten one-octet rewrites (the outer signatureValue in place, the rest re-signed by the CA, whose signature
   node:crypto checks) through `X509.parse` and through `checkRequest`, a constructed NULL in an RSA leaf's algorithm,
   and two CA-signed fixtures recorded by `make-verifier.sh` with a well-formed BER segment inside
@@ -1176,13 +1217,13 @@ were accepted (11 certificate shapes and 2 header depths), and the name checks f
   is a case-insensitive exact match (§7.3); TeletexString, NumericString and VisibleString match only their exact DER.
   The chain link, `selfIssued` and HAIP's self-signed finding all use it. New fixtures `ca-printable` and
   `printable-issuer-leaf` (accepted both ways), and `ca-multivalued` and `multivalued-issuer-leaf` (refused under `ca`
-  for the RDN grouping alone, accepted under `ca-multivalued`); section 20c also accepts the reviewer's re-encoded
+  for the RDN grouping alone, accepted under `ca-multivalued`); section 25c also accepts the reviewer's re-encoded
   issuer and issuers differing in case or spacing, refuses a genuinely different CN and a regrouped issuer (each signed
   by the CA's key), and checks the preparation itself on RFC 4518's own example, sharp s, final sigma, the micro and
   Kelvin signs, dotted and dotless I, U+2103 and a private-use code point.
 - *The JOSE header was not held to the JSON-depth limit* (minor). Only the payload was measured, so a correctly signed
   request with an unknown header member nesting 30 objects was accepted against plan 4.4's 16 levels. The header is
-  measured first and refused under R1 by name; section 23 accepts 16 levels and refuses 17 in each of the header and
+  measured first and refused under R1 by name; section 28 accepts 16 levels and refuses 17 in each of the header and
   the payload, and refuses the reviewer's 30.
 - *Nit*: the constructed BIT STRING refusal cited X.690 §8.6.1, which lets BER write a bit string either way; DER's rule
   is §10.2. The refusal now comes from `element`, cites §10.2, and names the extension (`keyUsage: a BIT STRING is
@@ -1239,6 +1280,10 @@ Branch `wp/p5-03d-dcql-consent`. Depends on P5-03b and P5-03c. About 600 lines.
 
 **Acceptance checklist.**
 
+- [ ] The 4.12 fixtures this package reads are recorded first: `mdl-b.issuersigned`/`mdl-b.holder.jwk` and
+  `pid.issuersigned`/`pid.holder.jwk`. They were deferred from P5-03b by the owner decision of 2026-11-15, so this
+  slice owns them: the second credential and the second doctype are what `credential_sets`, a query for another
+  doctype and "no matching credential" are about.
 - [ ] The EUDI UI's mDL query and the OIDF `mdl` query match `mdl-a` with exactly the requested rows ticked. No row is
   offered for an element that was not requested.
 - [ ] `claim_sets` `[["age"], ["dob"]]` over `age_over_18`/`birth_date` preselects `age`, and the user can switch to
@@ -1405,6 +1450,9 @@ Branch `wp/p5-03h-conformance`. Depends on P5-03e and P5-03f. About 600 lines, C
 
 **Acceptance checklist.**
 
+- [ ] The 4.12 fixture this package reads is recorded first: `iaca.crl` (CRL DP `http://crl.wallet-ci.test/iaca.crl`,
+  served by the job's static container). It was deferred from P5-03b by the owner decision of 2026-11-15; HAIP needs
+  the DSC's revocation state, and this job is the only run that checks it.
 - [ ] The OIDF `oid4vp-1final-wallet-haip-test-plan` (`iso_mdl`) passes every module that a wallet without the DC API
   can pass, with REVIEW only on the refusal modules, each backed by the harness proof that nothing was sent.
 - [ ] The plain plan passes with `x509_san_dns` + `direct_post`.

@@ -220,8 +220,28 @@ jobs:
         # P5-03a review round 2: the storage scenarios of check-offer-wallet.mjs (the connection queue, `blocked`,
         # transaction lifetime, "Delete everything" against other tabs) also run on fake-indexeddb, an IndexedDB 3.0
         # implementation pinned in wallet-probe/package-lock.json. Test-only: nothing here reaches the runtime classpath.
+        # This is the job's only install: the two steps below reuse this node_modules (same job, same directory).
         working-directory: docs/design/tools/wallet-probe
         run: npm ci --ignore-scripts --no-audit --no-fund && node idb-crosscheck.mjs
+        shell: bash
+
+      - name: Demo wallet DeviceResponse, independently verified (node)
+        # P5-03b (plan 4.14, non-negotiable 2): every DeviceResponse check-offer-wallet.mjs writes under
+        # target/wallet-samples/ is verified by @owf/mdoc 0.9.3, the library Credo's OpenID4VP verifier uses, with the
+        # versions pinned in wallet-probe/package-lock.json. The probe computes the OpenID4VP 1.0 SessionTranscript
+        # itself, anchors the document signer to the fixture IACA, and holds every positive sample to the elements it
+        # must disclose and every negative one to the check that must reject it.
+        working-directory: docs/design/tools/wallet-probe
+        run: node probe.mjs
+        shell: bash
+
+      - name: Demo wallet DeviceResponse, independently verified (Multipaz)
+        # The second library, in Java: certify-conformance-mdoc verifies the same samples with Multipaz 0.102.0
+        # (issuer signature, chain to the IACA, digests, device signature over the verifier's transcript, disclosed set).
+        # `wallet.samples.required=true` is what makes a missing sample directory a failure, and it belongs here and
+        # nowhere else: "Build and verify" runs `mvn verify` before this job's harness has written anything, so the same
+        # suite must skip there rather than fail on a fresh tree (P5-03b review round 1, finding 1).
+        run: mvn -B -ntp -Dgpg.skip=true -pl certify-conformance-mdoc -am test -Dtest=WalletPresentationConformanceTest -Dsurefire.failIfNoSpecifiedTests=false -Dwallet.samples.required=true
         shell: bash
 
       - uses: actions/setup-python@v5
@@ -281,6 +301,57 @@ jobs:
               exit 1
             fi
           done
+        shell: bash
+
+      - name: Independent status-list verifier (pycose, cbor2, cryptography)
+        # M-11f: the second, non-Java opinion on every sample whose MSO carries `status.status_list`
+        # (docs/design/wp/M-11-status-list-under-iaca.md section 4.9). The Java harness (certify-testkit-mdoc:
+        # IndependentStatusListVerifier, Multipaz + Authlete) ran in the test step above; this one reads the CWT body the
+        # producer recorded beside the sample and checks the shape (tag 18, a protected typ and x5chain), the signature
+        # with pycose and with the raw Sig_structure, the chain to the sample's IACA, the claims, the bit at idx, and the
+        # token's x5chain against the mDL's IssuerAuth one (Credo's receipt rule). It exits 1 on any problem, so a list a
+        # wallet would refuse cannot merge, and it prints SKIP - never PASS - for a check it did not decide. The
+        # verifier's own mutations (test_verify_status_list.py) ran with the mDoc verifier's tests in the step above, in
+        # the same venv: the requirements are installed there, once.
+        run: |
+          py="$RUNNER_TEMP/verify-mdoc/bin/python"
+          "$py" --version
+          shopt -s nullglob
+          lists=(*/target/mdoc-samples/*.statuslist.cwt)
+          if [ ${#lists[@]} -eq 0 ]; then
+            echo "no status lists under target/mdoc-samples: M-11e's sample producer did not run"
+            exit 1
+          fi
+          for list in "${lists[@]}"; do
+            base="${list%.statuslist.cwt}"
+            args=(--list "$list" --mdoc "${base}.mdoc")
+            if [ -f "${base}.statuslist.ct" ]; then
+              args+=(--content-type "$(cat "${base}.statuslist.ct")")
+            fi
+            if [ -f "${base}.iaca.pem" ]; then
+              args+=(--iaca "${base}.iaca.pem")
+            fi
+            if [ -f "${base}.statuslist.status" ]; then
+              args+=(--expect-status "$(cat "${base}.statuslist.status")")
+            fi
+            "$py" docs/design/tools/verify_status_list.py "${args[@]}"
+          done
+        shell: bash
+
+      - name: Paradym-equivalent status-list probe (@owf/mdoc, @owf/token-status-list)
+        # M-11f, owner decision D-M11-8 (b): the library Paradym Wallet verifies with, at the exact versions Paradym locks
+        # (@owf/mdoc 0.9.1, @owf/token-status-list 0.6.0; package-lock.json, `npm ci` from it only, and `.npmrc`'s
+        # `install-strategy=nested` so each package keeps its own dependencies as Paradym's pnpm tree does), over the
+        # M-11e samples: it must accept each mDL and the CWT list its MSO points at with Paradym's trust (the top of the
+        # presented issuance chain), and Credo's equal-chain rule must hold certificate for certificate. This is the
+        # failure the demo saw (G23), so a list Paradym would refuse cannot merge. The step then runs probe.mjs's own
+        # negative controls - in-memory mutants of the -oid4vci sample, each of which must fail the check it is aimed at
+        # (another key with the DSC's x5chain, a revoked or tampered lst, a different chain, a JWT body) - and exits 1 if
+        # one of them passes, so a probe whose signature, chain, bit or media-type check regressed cannot stay green.
+        working-directory: docs/design/tools/owf-probe
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node probe.mjs ../../../../certify-service/target/mdoc-samples
         shell: bash
 
       - name: BouncyCastle 1.69 compatibility (published plugin jars)
