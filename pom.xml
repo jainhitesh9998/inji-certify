@@ -142,8 +142,12 @@
 		<module>certify-format-sd-jwt</module>
 		<module>certify-format-mdoc</module>
 		<module>certify-testkit-mdoc</module>
+		<!-- the SD-JWT VC verifier of N-02a: Multipaz's SdJwt/SdJwtKb over the mDoc gate's report and gap sidecars -->
+		<module>certify-testkit-sdjwt</module>
 		<!-- after certify-service and certify-format-mdoc: it re-verifies the mDoc samples their tests write -->
 		<module>certify-conformance-mdoc</module>
+		<!-- after certify-service: it re-verifies the SD-JWT samples their tests write (N-02a, gap G50) -->
+		<module>certify-conformance-sdjwt</module>
 	</modules>
 	
 	<dependencies>

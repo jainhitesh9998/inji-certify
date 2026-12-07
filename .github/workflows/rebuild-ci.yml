@@ -303,6 +303,77 @@ jobs:
           done
         shell: bash
 
+      - name: Independent SD-JWT VC verifier (Multipaz gate)
+        # N-02a (G50): every dc+sd-jwt and vc+sd-jwt credential the tests issue is re-verified by
+        # certify-conformance-sdjwt inside the `mvn verify` above -- Multipaz parses the compact serialization, verifies
+        # the issuer JWS under the x5c leaf key and processes the disclosures (SdJwt.verify), and verifies the producer's
+        # KB-JWT signature under the holder key cnf binds (JsonWebSignature.verify; every product sample binds a did:jwk
+        # cnf.kid, so SdJwtKb.verify, which needs cnf.jwk, runs on the testkit's fixtures only until N-03); a cnf that
+        # resolves no holder key (a malformed cnf.jwk never falls back to the kid) is sdjwt.kb:signatureUnchecked, and
+        # no .gaps line may declare it, noPresentation, notPresentation, cnf:jwkMalformed, a signature that does not
+        # verify (sdjwt.signature:invalid, sdjwt.kb:signatureInvalid), a presentation of other bytes or another key
+        # (sdjwt.kb:notThisCredential, sdjwt.kb:sdHashMismatch, cnf:notTheHolderKey), a cnf of more than one key
+        # (cnf:keysDisagree, cnf:multipleMethods), cnf:privateKey, an x5c certificate the next one did not issue
+        # (x5c.anchor:issuerNameMismatch, x5c.anchor:issuerSignatureInvalid: the chain's own RFC 5280 6.1 rules run with
+        # or without an anchor), an _sd_alg below the top level (sdjwt.disclosures:nestedSdAlg), a disclosed clear claim
+        # (sdjwt.disclosures:notDisclosable, beside its clear copy or behind a repeated digest too), an iss the leaf
+        # does not bind (x5c.san:issMismatch), a crit header the verifier cannot process (sdjwt.signature:crit,
+        # sdjwt.kb:crit, RFC 7515 4.1.11), a JWS part that is no unpadded base64url (sdjwt.signature:notBase64url,
+        # sdjwt.kb:notBase64url, RFC 7515 5.2), a JWS header or payload that is no strict UTF-8 JSON object
+        # (sdjwt.signature:notJson, sdjwt.kb:notJson, RFC 7515 5.2 step 3, RFC 7519 7.2 step 10), a Disclosure that is
+        # no array of a string salt and a string claim name (sdjwt.disclosures:notDisclosure, saltNotString,
+        # nameNotString, RFC 9901 7.1 step 3.c.ii.1) or an aud that does not name the verifier
+        # (sdjwt.validity:audMismatch, RFC 7519 4.1.3): 27 codes. The JDK PKIX validator anchors the chain, and without an anchor still
+        # processes every x5c certificate, the topmost under a provisional anchor, so x5c.anchor:noAnchorSupplied stands
+        # for the trust decision alone; each sample is verified at its own .clock.
+        # This step makes it a named merge gate: the samples must be there with their sidecars, the negative mutations
+        # must be there, and the conformance run must have reported no failure. `CI` is set here, so the conformance run
+        # also required exactly the expected sample list.
+        run: |
+          shopt -s nullglob
+          samples=()
+          for file in */target/sdjwt-samples/*.sdjwt; do
+            # <name>.kb.sdjwt is the holder's presentation of <name>.sdjwt, not a sample of its own
+            [[ "$file" == *.kb.sdjwt ]] || samples+=("$file")
+          done
+          if [ ${#samples[@]} -eq 0 ]; then
+            echo "no SD-JWT samples under target/sdjwt-samples: the tests that issue credentials did not run"
+            exit 1
+          fi
+          for sample in "${samples[@]}"; do
+            base="${sample%.sdjwt}"
+            for sidecar in .holder.jwk .kb.sdjwt .kb.json .clock .typ .gaps; do
+              if [ ! -f "${base}${sidecar}" ]; then
+                echo "${sample} has no ${sidecar} sidecar: the producing test must write it"
+                exit 1
+              fi
+            done
+            echo "SD-JWT sample $sample"
+          done
+          mutations=(certify-conformance-sdjwt/target/sdjwt-mutations/*.sdjwt)
+          if [ ${#mutations[@]} -eq 0 ]; then
+            echo "no SD-JWT mutations under target/sdjwt-mutations: SdJwtMutationsTest did not run"
+            exit 1
+          fi
+          for mutation in "${mutations[@]}"; do
+            if [ ! -f "${mutation%.sdjwt}.expect" ]; then
+              echo "${mutation} has no .expect sidecar naming the problem it must fail on"
+              exit 1
+            fi
+          done
+          reports=(certify-conformance-sdjwt/target/surefire-reports/*.txt)
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "certify-conformance-sdjwt wrote no test report: the gate did not run"
+            exit 1
+          fi
+          if grep -q "FAILURE" "${reports[@]}"; then
+            echo "the SD-JWT conformance run reported a failure"
+            cat "${reports[@]}"
+            exit 1
+          fi
+          echo "SD-JWT gate: ${#samples[@]} samples, ${#mutations[@]} mutations, all reports green"
+        shell: bash
+
       - name: Independent status-list verifier (pycose, cbor2, cryptography)
         # M-11f: the second, non-Java opinion on every sample whose MSO carries `status.status_list`
         # (docs/design/wp/M-11-status-list-under-iaca.md section 4.9). The Java harness (certify-testkit-mdoc:

@@ -253,10 +253,13 @@ class IssuanceGoldenTest {
 
     @Test
     void sdJwtIssuanceGoldenAndIndependentVerification() throws Exception {
-        MvcResult result = issue(SDJWT_ID, proofJwt(nonce()));
+        ECKey holder = new ECKeyGenerator(Curve.P_256).generate();
+        MvcResult result = issue(SDJWT_ID, proofJwt(nonce(), holder));
         JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
         assertEquals(200, result.getResponse().getStatus(), body.toString());
         String sdJwt = body.get("credentials").get(0).get("credential").asText();
+        // before the assertions: certify-conformance-sdjwt re-verifies it with Multipaz even if a later check fails (N-02a)
+        SdJwtSampleWriter.write(getClass(), "legacy", sdJwt, holder, "dc+sd-jwt", SdJwtSampleWriter.KEYMANAGER_GAPS, null);
         String[] parts = sdJwt.split("~");
         assertTrue(parts.length >= 3, "issuer JWS plus two disclosures: " + parts.length);
 
@@ -567,10 +570,13 @@ class IssuanceGoldenTest {
 
     @Test
     void oid4vciSdJwtIssuanceGoldenAndIndependentVerification() throws Exception {
-        MvcResult result = issueOid4vci(SDJWT_ID, oid4vciProof(new ECKeyGenerator(Curve.P_256).generate()));
+        ECKey holder = new ECKeyGenerator(Curve.P_256).generate();
+        MvcResult result = issueOid4vci(SDJWT_ID, oid4vciProof(holder));
         JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
         assertEquals(200, result.getResponse().getStatus(), body.toString());
         String sdJwt = body.get("credentials").get(0).get("credential").asText();
+        // before the assertions: certify-conformance-sdjwt re-verifies it with Multipaz even if a later check fails (N-02a)
+        SdJwtSampleWriter.write(getClass(), "oid4vci", sdJwt, holder, "dc+sd-jwt", SdJwtSampleWriter.KEYMANAGER_GAPS, null);
         String[] parts = sdJwt.split("~");
         assertTrue(parts.length >= 3, "issuer JWS plus two disclosures: " + parts.length);
         JWSObject jws = JWSObject.parse(parts[0]);

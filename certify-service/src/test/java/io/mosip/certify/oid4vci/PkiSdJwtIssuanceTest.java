@@ -13,6 +13,7 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import io.mosip.certify.api.spi.DataProviderPlugin;
+import io.mosip.certify.golden.SdJwtSampleWriter;
 import org.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -113,6 +114,15 @@ class PkiSdJwtIssuanceTest {
         JsonNode body = objectMapper.readTree(issued.getResponse().getContentAsString());
         assertEquals(200, issued.getResponse().getStatus(), body.toString());
         String sdJwt = body.get("credentials").get(0).get("credential").asText();
+        KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        Path keystore = Files.exists(Path.of("target/pki-sdjwt-test.p12")) ? Path.of("target/pki-sdjwt-test.p12") : Path.of("certify-service/target/pki-sdjwt-test.p12");
+        try (FileInputStream in = new FileInputStream(keystore.toFile())) {
+            keyStore.load(in, "pki-test".toCharArray());
+        }
+        X509Certificate ca = (X509Certificate) keyStore.getCertificate("dev-ca");
+        // before the assertions: certify-conformance-sdjwt re-verifies it with Multipaz and this CA as the trust anchor,
+        // even if a later check fails (N-02a)
+        SdJwtSampleWriter.write(getClass(), "x509file", sdJwt, holder, "dc+sd-jwt", SdJwtSampleWriter.X509_FILE_GAPS, ca);
         SignedJWT jws = SignedJWT.parse(sdJwt.split("~")[0]);
         assertEquals("dc+sd-jwt", jws.getHeader().getType().getType());
         List<com.nimbusds.jose.util.Base64> x5c = jws.getHeader().getX509CertChain();
@@ -120,12 +130,6 @@ class PkiSdJwtIssuanceTest {
         X509Certificate leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new java.io.ByteArrayInputStream(x5c.get(0).decode()));
         assertEquals("CN=Inji Certify Dev CA", leaf.getIssuerX500Principal().getName());
         assertTrue(jws.verify(new ECDSAVerifier((ECPublicKey) leaf.getPublicKey())), "the JWS verifies with the leaf key");
-        KeyStore keyStore = KeyStore.getInstance("PKCS12");
-        Path keystore = Files.exists(Path.of("target/pki-sdjwt-test.p12")) ? Path.of("target/pki-sdjwt-test.p12") : Path.of("certify-service/target/pki-sdjwt-test.p12");
-        try (FileInputStream in = new FileInputStream(keystore.toFile())) {
-            keyStore.load(in, "pki-test".toCharArray());
-        }
-        X509Certificate ca = (X509Certificate) keyStore.getCertificate("dev-ca");
         leaf.verify(ca.getPublicKey()); // the leaf chains to the CA the tester uploads as the trust anchor
         assertTrue(jws.getHeader().getX509CertSHA256Thumbprint() != null, "x5t#S256 present");
     }

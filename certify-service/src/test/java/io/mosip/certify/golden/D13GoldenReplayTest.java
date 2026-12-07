@@ -144,10 +144,14 @@ class D13GoldenReplayTest {
 
     @Test
     void sdJwtReplayAndIndependentVerification() throws Exception {
-        MvcResult result = issue("/issuance/credential", Map.of("format", "vc+sd-jwt", "vct", "GoldenCredential", "proof", proof(proofJwt(nonce()))));
+        ECKey holder = new ECKeyGenerator(Curve.P_256).generate();
+        MvcResult result = issue("/issuance/credential", Map.of("format", "vc+sd-jwt", "vct", "GoldenCredential", "proof", proof(proofJwt(nonce(), holder))));
         JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
         assertEquals(200, result.getResponse().getStatus(), body.toString());
-        String[] parts = body.get("credential").asText().split("~");
+        String sdJwt = body.get("credential").asText();
+        // before the assertions: certify-conformance-sdjwt re-verifies it with Multipaz even if a later check fails (N-02a)
+        SdJwtSampleWriter.write(getClass(), "d13", sdJwt, holder, "vc+sd-jwt", SdJwtSampleWriter.KEYMANAGER_GAPS, null);
+        String[] parts = sdJwt.split("~");
         JWSObject jws = JWSObject.parse(parts[0]);
         assertEquals("vc+sd-jwt", jws.getHeader().getType().getType(), "a draft-13 vc+sd-jwt request keeps the 0.14.0 typ");
         JWKSet jwks = JWKSet.parse(getJson("/.well-known/jwks.json").toString());
