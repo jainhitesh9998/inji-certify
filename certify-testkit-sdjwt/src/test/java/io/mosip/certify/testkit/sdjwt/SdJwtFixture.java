@@ -252,6 +252,12 @@ final class SdJwtFixture {
     /** A certificate for {@code key} named {@code subject}, issued by {@code issuer} and signed by {@code signer}. */
     static X509Certificate issue(KeyPair key, String subject, KeyPair signer, String issuer, Extensions extensions)
             throws Exception {
+        return issue(key, subject, signer, issuer, "SHA256withECDSA", extensions);
+    }
+
+    /** The same, signed with {@code signatureAlgorithm} (a Bouncy Castle name: SHA256withRSAandMGF1 is RSASSA-PSS). */
+    static X509Certificate issue(KeyPair key, String subject, KeyPair signer, String issuer, String signatureAlgorithm,
+                                 Extensions extensions) throws Exception {
         Instant now = Instant.now();
         JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(new X500Name(issuer),
                 BigInteger.valueOf(SERIAL.incrementAndGet()), Date.from(now.minus(1, ChronoUnit.DAYS)),
@@ -259,7 +265,7 @@ final class SdJwtFixture {
         extensions.add(builder);
         BouncyCastleProvider provider = new BouncyCastleProvider();
         return new JcaX509CertificateConverter().setProvider(provider).getCertificate(builder.build(
-                new JcaContentSignerBuilder("SHA256withECDSA").setProvider(provider).build(signer.getPrivate())));
+                new JcaContentSignerBuilder(signatureAlgorithm).setProvider(provider).build(signer.getPrivate())));
     }
 
     static void sans(JcaX509v3CertificateBuilder builder, String dnsName, String uri) throws Exception {

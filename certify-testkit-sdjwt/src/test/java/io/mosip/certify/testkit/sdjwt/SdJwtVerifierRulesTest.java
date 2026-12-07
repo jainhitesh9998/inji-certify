@@ -1450,6 +1450,75 @@ class SdJwtVerifierRulesTest {
         assertEquals(List.of("x5c.anchor:noAnchorSupplied"), chainCodes(fixture, leafKey, Optional.empty(), at,
                 admitted, admits));
         assertEquals(List.of(), chainCodes(fixture, leafKey, Optional.of(fixture.ca), at, admitted, admits));
+
+        // review round 7, nit 5 (Opus's surviving mutants): a topmost certificate signed with RSA, PKCS #1 v1.5 or PSS,
+        // or with EdDSA, Ed25519 or Ed448, is re-signed by a provisional key of its own family and processed like an
+        // ECDSA-signed one: a sound chain reports the trust decision alone, an unknown critical extension is found
+        for (String[] family : new String[][] {{"RSA", "SHA256withRSA"}, {"RSA", "SHA256withRSAandMGF1"},
+                {"Ed25519", "Ed25519"}, {"Ed448", "Ed448"}}) {
+            KeyPair rootKey = keyPair(family[0]);
+            X509Certificate root = SdJwtFixture.issue(rootKey, "CN=Family Root", rootKey, "CN=Family Root", family[1],
+                    builder -> {
+                        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+                        builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
+                    });
+            KeyPair topKey = SdJwtFixture.keyPair();
+            X509Certificate top = familyIntermediate(topKey, rootKey, family[1], false);
+            X509Certificate below = chainLeaf(leafKey, topKey, "CN=Fixture Intermediate");
+            assertEquals(List.of("x5c.anchor:noAnchorSupplied"), chainCodes(fixture, leafKey, Optional.empty(), at,
+                    below, top), family[1] + " without an anchor");
+            assertEquals(List.of(), chainCodes(fixture, leafKey, Optional.of(root), at, below, top), family[1] + " anchored");
+            assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:pkix:UNRECOGNIZED_CRIT_EXT"),
+                    chainCodes(fixture, leafKey, Optional.empty(), at, below, familyIntermediate(topKey, rootKey,
+                            family[1], true)), family[1] + ": the provisional copy is processed");
+        }
+
+        // review round 7, nit 4: the two known differences from the anchored run, each stricter without the anchor.
+        // (1) a family no provisional key exists for (DSA) fails the check with error, which no .gaps line may declare
+        KeyPair dsaRoot = keyPair("DSA");
+        KeyPair dsaTopKey = SdJwtFixture.keyPair();
+        X509Certificate dsaTop = familyIntermediate(dsaTopKey, dsaRoot, "SHA256withDSA", false);
+        X509Certificate belowDsa = chainLeaf(leafKey, dsaTopKey, "CN=Fixture Intermediate");
+        VerificationReport dsa = chainReport(fixture, leafKey, Optional.empty(), at, belowDsa, dsaTop);
+        assertEquals(List.of("x5c.anchor:error"), failures(dsa), dsa.toString());
+        assertProblem(dsa, IndependentSdJwtVerifier.CHECK_ANCHOR, "error", "no provisional key", "the reason");
+        // (2) a self-signed root inside x5c with an unknown critical extension: processed as a path certificate without
+        // an anchor; anchored at that root it is the anchor, whose extensions PKIX never processes
+        KeyPair criticalRootKey = SdJwtFixture.keyPair();
+        X509Certificate criticalRoot = SdJwtFixture.issue(criticalRootKey, "CN=Critical Root", criticalRootKey,
+                "CN=Critical Root", builder -> {
+                    builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+                    builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
+                    builder.addExtension(new ASN1ObjectIdentifier("1.3.6.1.4.1.55555.42"), true,
+                            new DERUTF8String("must-understand"));
+                });
+        X509Certificate underRoot = chainLeaf(leafKey, criticalRootKey, "CN=Critical Root");
+        assertEquals(List.of("x5c.anchor:noAnchorSupplied", "x5c.anchor:pkix:UNRECOGNIZED_CRIT_EXT",
+                "x5c.noSelfSigned:selfSigned:1"), failures(chainReport(fixture, leafKey, Optional.empty(), at, underRoot,
+                criticalRoot)));
+        assertEquals(List.of("x5c.anchor:anchorInX5c", "x5c.noSelfSigned:selfSigned:1"), failures(chainReport(fixture,
+                leafKey, Optional.of(criticalRoot), at, underRoot, criticalRoot)));
+    }
+
+    static KeyPair keyPair(String algorithm) throws Exception {
+        java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance(algorithm);
+        if (algorithm.equals("RSA") || algorithm.equals("DSA")) {
+            generator.initialize(2048);
+        }
+        return generator.generateKeyPair();
+    }
+
+    /** An intermediate CA "CN=Fixture Intermediate" for {@code key}, signed by "CN=Family Root" with {@code algorithm}. */
+    static X509Certificate familyIntermediate(KeyPair key, KeyPair rootKey, String algorithm, boolean unknownCritical)
+            throws Exception {
+        return SdJwtFixture.issue(key, "CN=Fixture Intermediate", rootKey, "CN=Family Root", algorithm, builder -> {
+            builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+            builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
+            if (unknownCritical) {
+                builder.addExtension(new ASN1ObjectIdentifier("1.3.6.1.4.1.55555.42"), true,
+                        new DERUTF8String("must-understand"));
+            }
+        });
     }
 
     /**
@@ -1666,6 +1735,234 @@ class SdJwtVerifierRulesTest {
         signer.update((header + "." + claims).getBytes(StandardCharsets.US_ASCII));
         return new IndependentSdJwtVerifier.KeyBinding(credential + header + "." + claims + "."
                 + SdJwtFixture.base64Url(signer.sign()), SdJwtFixture.NONCE, SdJwtFixture.AUDIENCE);
+    }
+
+    // ---- review round 7 ------------------------------------------------------------------------------------------
+
+    /**
+     * Review round 7, major 1 (GPT-6.1 Sol): the never-disclosable name rules depended on the order the walk met a digest.
+     * A disclosure named {@code iss}, {@code cnf} or {@code vct} referenced first from inside a nested object (an
+     * {@code _sd} in a disclosed {@code address}, or a {@code ...} element of a disclosed array) and then again from the
+     * top-level {@code _sd} reported only the declarable {@code duplicateDigest} (and {@code rejected}): the repeated
+     * reference returned before the name rules, so the name the top-level {@code _sd} carries was never refused, and
+     * Multipaz's own finding on it was dropped as a nested name. RFC 9901 7.1 refuses the repeated digest, and SD-JWT VC
+     * -28 2.2.2.3 the name at the top level, whichever reference the walk met first: both are reported, in either order.
+     */
+    @Test
+    void theNameRulesHoldAtEveryReferenceWhicheverTheWalkMeetsFirst() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        Map<String, Object> names = new LinkedHashMap<>(); // the name and the value its disclosure carries
+        names.put("iss", "https://evil.example.org");
+        names.put("cnf", holderCnf(other));
+        names.put("vct", "https://evil.example.org/vct");
+        names.put("_sd_alg", "sha-512");
+        Set<String> multipazRefuses = Set.of("iss", "cnf", "_sd_alg");
+        for (Map.Entry<String, Object> entry : names.entrySet()) {
+            String name = entry.getKey();
+            String named = SdJwtFixture.disclosure(name, entry.getValue());
+            String digest = SdJwtFixture.digest(named);
+            Map<String, String> nestings = new LinkedHashMap<>();
+            nestings.put("an object's _sd", SdJwtFixture.disclosure("address", new JSONObject()
+                    .put("_sd", new JSONArray().put(digest)).put("country", "IN")));
+            nestings.put("an array element's '...'", SdJwtFixture.disclosure("nationalities", new JSONArray()
+                    .put(new JSONObject().put("...", digest)).put("DE")));
+            for (Map.Entry<String, String> nesting : nestings.entrySet()) {
+                String nest = SdJwtFixture.digest(nesting.getValue());
+                for (boolean nestedFirst : List.of(true, false)) {
+                    String sample = name + " referenced from " + nesting.getKey() + " and from the top-level _sd, "
+                            + (nestedFirst ? "the nested reference first" : "the top-level reference first");
+                    JSONArray sd = nestedFirst ? new JSONArray().put(nest).put(digest) : new JSONArray().put(digest).put(nest);
+                    String credential = fixture.issue(fixture.claims().put("_sd", sd), nesting.getValue(), named);
+                    VerificationReport report = verify(fixture, credential, Optional.of(fixture.ca), Options.strict());
+                    assertTrue(failures(report).containsAll(List.of("sdjwt.disclosures:duplicateDigest",
+                            "sdjwt.disclosures:notDisclosable")), sample + ": " + report);
+                    assertProblem(report, CHECK_DISCLOSURES, "notDisclosable", "the credential discloses " + name
+                            + " selectively", sample);
+                    assertProblem(report, CHECK_DISCLOSURES, "duplicateDigest", "appears more than once", sample);
+                    // the shape codes are the first reference's alone: a '...' reference met first is
+                    // objectDisclosureInArray, a top-level one met first collides with the clear copy (claimExists)
+                    List<String> codes = report.check(CHECK_DISCLOSURES).codes();
+                    assertEquals(nestedFirst && nesting.getKey().contains("'...'"), codes.contains("objectDisclosureInArray"),
+                            sample + ": " + codes);
+                    assertEquals(!nestedFirst && !name.equals("_sd_alg"), codes.contains("claimExists"), sample + ": " + codes);
+                    if (multipazRefuses.contains(name)) {
+                        assertProblem(report, CHECK_DISCLOSURES, "notDisclosable", "Multipaz validateVc: ",
+                                sample + ": Multipaz's finding on the name counts");
+                    }
+                    assertNotAcceptedUnderTheRest(report, sample, "sdjwt.disclosures:notDisclosable");
+                }
+            }
+        }
+        // a repeated reference adds no shape code of its own: the same digest twice in one _sd is duplicateDigest alone
+        String twice = fixture.credential(null, body -> body.put("_sd",
+                new JSONArray().put(fixture.disclosureDigest).put(fixture.disclosureDigest)));
+        assertEquals(List.of("sdjwt.disclosures:duplicateDigest"), failures(fixture, twice, Options.strict()));
+    }
+
+    /**
+     * Review round 7, minor 2 (Opus): the did:key decoder kept the method-specific identifier and dropped the rest of
+     * the DID URL, so {@code cnf {jwk: A, kid: "did:key:zA#zB"}} passed. A did:key document's verification method is
+     * {@code did:key:<mb>#<mb>}, the same multibase value twice; another fragment names another verification method or
+     * none, and a path or a query (DID Core 3.2) names a resource, not the key. Only the bare DID, or the DID URL whose
+     * fragment is its own identifier, names the key: anything else beside a {@code cnf.jwk} is {@code keysDisagree},
+     * whether the identifier decodes or not.
+     */
+    @Test
+    void aDidKeyKidNamesTheKeyOnlyBareOrWithItsOwnIdentifierAsTheFragment() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        String mine = didKeyP256(fixture.holder.toECPublicKey());
+        String identifier = mine.substring("did:key:".length());
+        String theirs = didKeyP256(other.holder.toECPublicKey()).substring("did:key:".length());
+        assertEquals(List.of(), cnfCodes(fixture, holderCnf(fixture).put("kid", mine)));
+        assertEquals(List.of(), cnfCodes(fixture, holderCnf(fixture).put("kid", mine + "#" + identifier)));
+        // the reviewer's input: the jwk's own did:key with another key's identifier as the fragment
+        VerificationReport fragment = presented(fixture, fixture.holder, holderCnf(fixture).put("kid", mine + "#" + theirs));
+        assertEquals(List.of("cnf:keysDisagree"), failures(fragment), fragment.toString());
+        assertProblem(fragment, IndependentSdJwtVerifier.CHECK_CNF, "keysDisagree", "the fragment #" + theirs.substring(0, 8),
+                "the fragment is named");
+        assertNotAcceptedUnderTheRest(fragment, "foreign-fragment", "cnf:keysDisagree");
+        for (String url : List.of(mine + "#", mine + "#0", mine + "#key-1", mine + "#" + identifier + "x",
+                mine + "#" + identifier.toLowerCase(java.util.Locale.ROOT), mine + "?", mine + "?versionId=1",
+                mine + "?versionId=1#" + identifier, mine + "/", mine + "/" + identifier, mine + "/#" + identifier)) {
+            assertEquals(List.of("keysDisagree"), cnfCodes(fixture, holderCnf(fixture).put("kid", url)), url);
+        }
+        assertProblem(presented(fixture, fixture.holder, holderCnf(fixture).put("kid", mine + "?versionId=1")),
+                IndependentSdJwtVerifier.CHECK_CNF, "keysDisagree", "a query", "the query is named");
+        assertProblem(presented(fixture, fixture.holder, holderCnf(fixture).put("kid", mine + "/" + identifier)),
+                IndependentSdJwtVerifier.CHECK_CNF, "keysDisagree", "a path", "the path is named");
+        // an Ed25519 did:key is held the same way
+        KeyPair ed = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String edIdentifier = "z" + base58(concat(new byte[] {(byte) 0xed, 0x01}, raw(ed)));
+        JSONObject edCnf = new JSONObject().put("jwk", jwkJson(okp(ed)));
+        assertEquals(List.of(), cnfCodes(fixture, okp(ed), new JSONObject(edCnf.toString())
+                .put("kid", "did:key:" + edIdentifier + "#" + edIdentifier)));
+        assertEquals(List.of("keysDisagree"), cnfCodes(fixture, okp(ed), new JSONObject(edCnf.toString())
+                .put("kid", "did:key:" + edIdentifier + "#" + identifier)));
+        // an identifier this verifier cannot decode: the DID URL is held all the same
+        String secp256k1 = "zQ3shsijT3Dmb494bwbLqj89Huo6QdYA8U6Xeo391cspCuC1s";
+        assertEquals(List.of("didKeyUnresolvable"), cnfCodes(fixture, holderCnf(fixture)
+                .put("kid", "did:key:" + secp256k1 + "#" + secp256k1)));
+        assertEquals(List.of("didKeyUnresolvable", "keysDisagree"), cnfCodes(fixture, holderCnf(fixture)
+                .put("kid", "did:key:" + secp256k1 + "#" + identifier)));
+    }
+
+    /**
+     * Review round 7, minor 3 (Opus): a P-256 did:key carrying the 65-byte uncompressed point (SEC 1 2.3.3, prefix
+     * 0x04) under multicodec 0x1200 was the declarable {@code didKeyUnresolvable} though it decodes. It is decoded (SEC 1
+     * 2.3.4: each coordinate below the field prime, 2.3.6, and the point on the curve) and compared by RFC 7638
+     * thumbprint like the compressed form. Nit 5: a compressed x that names no point, and one not below the prime, are
+     * reported as such (both were surviving mutants).
+     */
+    @Test
+    void aP256DidKeyIsReadFromEitherPointFormAndOnlyOnTheCurve() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        SdJwtFixture other = new SdJwtFixture();
+        java.security.interfaces.ECPublicKey key = fixture.holder.toECPublicKey();
+        java.math.BigInteger x = key.getW().getAffineX();
+        java.math.BigInteger y = key.getW().getAffineY();
+        String mine = didKeyP256Point((byte) 0x04, fixed(x, 32), fixed(y, 32));
+        VerificationReport presented = presented(fixture, fixture.holder, holderCnf(fixture).put("kid", mine));
+        assertEquals(List.of(), failures(presented), presented.toString());
+        assertEquals(List.of(), cnfCodes(fixture, holderCnf(fixture).put("kid", mine + "#" + mine.substring(8))));
+        java.security.interfaces.ECPublicKey otherKey = other.holder.toECPublicKey();
+        assertEquals(List.of("keysDisagree", "notTheHolderKey"), cnfCodes(fixture, holderCnf(fixture).put("kid",
+                didKeyP256Point((byte) 0x04, fixed(otherKey.getW().getAffineX(), 32),
+                        fixed(otherKey.getW().getAffineY(), 32)))));
+        // the did:key method's P-256 vector, written uncompressed, is the same JWK
+        JWK p256Vector = JWK.parse("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"-wim35fhXPUsGq78EeP90JV1Fq0YvvYTbc_0kqhB6cQ\","
+                + "\"y\":\"42YsvtOfjrHASU_mJTraPLeEuA-At3YsXQwbRZDpM_A\"}");
+        assertEquals(List.of(), cnfCodes(fixture, p256Vector, new JSONObject().put("jwk", jwkJson(p256Vector)).put("kid",
+                didKeyP256Point((byte) 0x04, p256Vector.toECKey().getX().decode(), p256Vector.toECKey().getY().decode()))));
+
+        java.math.BigInteger p = P256_PRIME;
+        // a point off the curve, uncompressed (y moved by one) and compressed (an x with no y)
+        assertUnresolvable(fixture, didKeyP256Point((byte) 0x04, fixed(x, 32), fixed(y.add(java.math.BigInteger.ONE).mod(p), 32)),
+                "not on the curve");
+        java.math.BigInteger noY = smallX(false);
+        assertUnresolvable(fixture, didKeyP256Point((byte) 0x02, fixed(noY, 32)), "not on the curve");
+        // an x at or above the prime p whose remainder names a point: never read modulo p, compressed or not
+        java.math.BigInteger onCurve = smallX(true);
+        java.math.BigInteger sqrt = curveY(onCurve);
+        assertUnresolvable(fixture, didKeyP256Point((byte) 0x02, fixed(onCurve.add(p), 32)), "not below the field prime");
+        assertUnresolvable(fixture, didKeyP256Point((byte) 0x04, fixed(onCurve.add(p), 32), fixed(sqrt, 32)),
+                "not below the field prime");
+        assertUnresolvable(fixture, didKeyP256Point((byte) 0x04, fixed(onCurve, 32), fixed(sqrt, 32)), null);
+        // neither the compressed nor the uncompressed encoding: a hybrid prefix (0x06, 0x07), a length the prefix does
+        // not give, the bare x
+        for (byte[] point : List.of(concat(new byte[] {0x06}, fixed(x, 32), fixed(y, 32)),
+                concat(new byte[] {0x07}, fixed(x, 32), fixed(y, 32)), concat(new byte[] {0x02}, fixed(x, 32), fixed(y, 32)),
+                concat(new byte[] {0x04}, fixed(x, 32)), fixed(x, 32))) {
+            assertUnresolvable(fixture, didKeyP256Point(point), "not the encoding");
+        }
+    }
+
+    static final java.math.BigInteger P256_PRIME = ((java.security.spec.ECFieldFp) com.nimbusds.jose.jwk.Curve.P_256
+            .toECParameterSpec().getCurve().getField()).getP();
+
+    /** x^3 - 3x + b modulo p, the right-hand side of the P-256 curve equation (FIPS 186-4 D.1.2.3). */
+    static java.math.BigInteger curveRhs(java.math.BigInteger x) {
+        java.security.spec.EllipticCurve curve = com.nimbusds.jose.jwk.Curve.P_256.toECParameterSpec().getCurve();
+        return x.pow(3).add(curve.getA().multiply(x)).add(curve.getB()).mod(P256_PRIME);
+    }
+
+    /** The smallest x whose right-hand side is (or is not) a square modulo p: Euler's criterion. */
+    static java.math.BigInteger smallX(boolean square) {
+        java.math.BigInteger exponent = P256_PRIME.subtract(java.math.BigInteger.ONE).shiftRight(1);
+        for (java.math.BigInteger x = java.math.BigInteger.ONE; ; x = x.add(java.math.BigInteger.ONE)) {
+            if (curveRhs(x).modPow(exponent, P256_PRIME).equals(java.math.BigInteger.ONE) == square) {
+                return x;
+            }
+        }
+    }
+
+    /** A y on the curve for {@code x} (p is 3 mod 4, so a root is the (p+1)/4 power). */
+    static java.math.BigInteger curveY(java.math.BigInteger x) {
+        java.math.BigInteger y = curveRhs(x).modPow(P256_PRIME.add(java.math.BigInteger.ONE).shiftRight(2), P256_PRIME);
+        assertEquals(curveRhs(x), y.multiply(y).mod(P256_PRIME), "a square root");
+        return y;
+    }
+
+    static String didKeyP256Point(byte prefix, byte[]... coordinates) {
+        return didKeyP256Point(concat(new byte[] {prefix}, concat(coordinates)));
+    }
+
+    static String didKeyP256Point(byte[] point) {
+        return "did:key:z" + base58(concat(new byte[] {(byte) 0x80, 0x24}, point));
+    }
+
+    /**
+     * {@code kid} beside the holder's own {@code cnf.jwk} names no key the verifier reads: the declarable
+     * {@code didKeyUnresolvable} alone, saying {@code why}; when {@code why} is null, a point that does decode, the
+     * control: another key, {@code keysDisagree} and {@code notTheHolderKey}.
+     */
+    void assertUnresolvable(SdJwtFixture fixture, String kid, String why) throws Exception {
+        VerificationReport report = presented(fixture, fixture.holder, holderCnf(fixture).put("kid", kid));
+        if (why == null) {
+            assertEquals(List.of("cnf:keysDisagree", "cnf:notTheHolderKey"), failures(report), kid + ": " + report);
+            return;
+        }
+        assertEquals(List.of("cnf:didKeyUnresolvable"), failures(report), kid + ": " + report);
+        assertProblem(report, IndependentSdJwtVerifier.CHECK_CNF, "didKeyUnresolvable", why, kid);
+    }
+
+    /**
+     * Review round 7, nit 6: a {@code did:key} kid with no {@code cnf.jwk} binds no key (decision log 2026-12-07, review
+     * round 6, item 5), and the message says that, not that the kid "is not a did:jwk".
+     */
+    @Test
+    void aDidKeyKidWithoutCnfJwkIsUnresolvableForTheReasonItIs() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        VerificationReport report = presented(fixture, fixture.holder, new JSONObject()
+                .put("kid", didKeyP256(fixture.holder.toECPublicKey())));
+        assertEquals(List.of("cnf:holderKeyUnresolvable", "cnf:kidOnly", "sdjwt.kb:noCnfJwk", "sdjwt.kb:signatureUnchecked"),
+                failures(report), report.toString());
+        assertProblem(report, IndependentSdJwtVerifier.CHECK_CNF, "holderKeyUnresolvable",
+                "binding the holder through a did:key without a cnf.jwk is not supported", "decision 5 is named");
+        assertProblem(report, IndependentSdJwtVerifier.CHECK_CNF, "holderKeyUnresolvable", "review round 6", "the row");
+        assertProblem(presented(fixture, fixture.holder, new JSONObject().put("kid", "holder-key-1")),
+                IndependentSdJwtVerifier.CHECK_CNF, "holderKeyUnresolvable", "not a did:jwk", "any other kid");
     }
 
     // ---- helpers -------------------------------------------------------------------------------------------------

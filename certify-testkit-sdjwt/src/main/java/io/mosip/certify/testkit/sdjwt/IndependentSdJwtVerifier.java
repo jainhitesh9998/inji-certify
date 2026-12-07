@@ -1524,18 +1524,28 @@ public final class IndependentSdJwtVerifier {
                 }
             }
 
+            /**
+             * One reference to {@code digest}. Review round 7: the never-disclosable rules (a top-level
+             * {@link #NOT_DISCLOSABLE} name or {@code aud}, an {@code _sd_alg} at any depth, a disclosure inside a clear
+             * claim) hold at every reference, at the position it sits in, whichever reference the walk met first; before,
+             * a repeated reference returned at {@code duplicateDigest}, so {@code iss} referenced from a nested
+             * {@code _sd} first and from the top-level {@code _sd} second was never refused. A repeated reference is the
+             * one defect {@code duplicateDigest} (RFC 9901 7.1) otherwise: it adds no shape code of its own
+             * ({@code claimExists}, the array and object placement codes, {@code illegalName}) and its value, walked at
+             * the first reference, is not walked again.
+             */
             private void reference(String digest, Set<String> names, boolean top, boolean arrayElement, String within) {
-                if (!seen.add(digest)) {
+                boolean repeated = !seen.add(digest);
+                if (repeated) {
                     problems.add("duplicateDigest", "the digest " + shorten(digest) + " appears more than once (RFC 9901 "
                             + "7.1: each digest at most once, directly or through other disclosures)");
-                    return;
                 }
                 Disclosure disclosure = byDigest.get(digest);
                 if (disclosure == null) {
                     return; // a decoy, or a claim the holder did not disclose
                 }
                 String clearClaim = within;
-                if (arrayElement != disclosure.isArrayElement()) {
+                if (!repeated && arrayElement != disclosure.isArrayElement()) {
                     problems.add(arrayElement ? "objectDisclosureInArray" : "arrayDisclosureInSd", "the disclosure "
                             + label(disclosure) + " is referenced from " + (arrayElement ? "a '...' array element" : "an _sd array")
                             + ": object disclosures belong in _sd, array-element disclosures in '...' (RFC 9901 7.1)");
@@ -1548,14 +1558,17 @@ public final class IndependentSdJwtVerifier {
                     // referenced from an _sd array, the disclosure is a claim of the object that array sits in
                     boolean claim = !arrayElement;
                     if (name.equals("_sd") || name.equals("...")) {
-                        problems.add("illegalName", "a disclosure names the claim " + name + " (RFC 9901 4.2.1)");
+                        if (!repeated) {
+                            problems.add("illegalName", "a disclosure names the claim " + name + " (RFC 9901 4.2.1)");
+                        }
                     } else {
-                        boolean collides = claim && !names.add(name);
+                        boolean collides = !repeated && claim && !names.add(name);
                         if (collides) {
                             problems.add("claimExists", "the disclosed claim " + name + " already exists in its object "
                                     + "(RFC 9901 7.1)");
                         }
-                        String beside = collides ? ", beside its clear copy" : "";
+                        String beside = collides ? ", beside its clear copy" : repeated ? ", from a repeated reference "
+                                + "to its digest" + (top ? " in the top-level _sd" : "") : "";
                         if (claim && top && NOT_DISCLOSABLE.contains(name)) {
                             problems.add("notDisclosable", "the credential discloses " + name + " selectively" + beside
                                     + "; SD-JWT VC keeps " + NOT_DISCLOSABLE + " in the clear");
@@ -1581,7 +1594,9 @@ public final class IndependentSdJwtVerifier {
                         refused.add(disclosure.getClaimName());
                     }
                 }
-                value(new JSONTokener(disclosure.getClaimValue().toString()).nextValue(), clearClaim);
+                if (!repeated) {
+                    value(new JSONTokener(disclosure.getClaimValue().toString()).nextValue(), clearClaim);
+                }
             }
         }
 
@@ -1634,6 +1649,9 @@ public final class IndependentSdJwtVerifier {
             }
             if (bound.key() == null) {
                 problems.add("holderKeyUnresolvable", "cnf " + (kid == null ? "names neither a jwk nor a kid"
+                        : kid.startsWith(DID_KEY_PREFIX) ? "names the did:key kid " + shorten(kid) + " and no jwk: "
+                        + "binding the holder through a did:key without a cnf.jwk is not supported (decision log "
+                        + "2026-12-07, review round 6, item 5: a did:key is decoded only to hold it to a cnf.jwk beside it)"
                         : "names the kid " + shorten(kid) + ", which is not a did:jwk this verifier can decode")
                         + ": no holder key can be resolved from the credential, so no presentation of it can have its "
                         + "signature checked (sdjwt.kb:signatureUnchecked)");
@@ -1703,6 +1721,14 @@ public final class IndependentSdJwtVerifier {
                 // did:jwk; a did:key carries a public key only, so it can never be privateKey
                 DidKey named = didKey(kid);
                 String where = "the did:key in cnf.kid " + shorten(kid) + " beside cnf.jwk";
+                String otherResource = didKeyUrlProblem(kid);
+                if (otherResource != null) {
+                    // review round 7: the DID URL itself must name the key, whether its identifier decodes or not
+                    problems.add("keysDisagree", where + " carries " + otherResource + ": a did:key names its key as the "
+                            + "bare DID or as the verification method did:key:<mb>#<mb>, the same multibase value twice, "
+                            + "so this DID URL names another verification method or another resource, never cnf.jwk's "
+                            + "key: cnf would represent two proof-of-possession keys, which RFC 7800 3.1 forbids");
+                }
                 if (named.key() == null) {
                     problems.add("didKeyUnresolvable", where + " names no key this verifier decodes (" + named.problem()
                             + "; it decodes a base58btc multibase key with the multicodec of P-256, 0x1200, or Ed25519, "
@@ -1832,9 +1858,11 @@ public final class IndependentSdJwtVerifier {
         /**
          * The public key a {@code did:key} names (W3C CCG did:key method): after {@code did:key:}, the multibase
          * base58btc prefix {@code z}, then the unsigned-varint multicodec and the key bytes. Two multicodecs are read:
-         * Ed25519 ({@code 0xed}, 32 bytes, RFC 8032) and P-256 ({@code 0x1200}, the 33-byte compressed point, SEC 1
-         * 2.3.4). Anything else, another multibase, another multicodec (secp256k1, P-384, RSA, ...) or bytes that are no
-         * such key, is named in {@code problem}. A DID URL's path, query and fragment are not part of the key.
+         * Ed25519 ({@code 0xed}, 32 bytes, RFC 8032) and P-256 ({@code 0x1200}, the 33-byte compressed point the
+         * did:key method writes or, review round 7, the 65-byte uncompressed one; SEC 1 2.3.4). Anything else, another
+         * multibase, another multicodec (secp256k1, P-384, RSA, ...) or bytes that are no such key, is named in
+         * {@code problem}. The key is the method-specific identifier's; whether the rest of the DID URL names that key
+         * is {@link #didKeyUrlProblem}'s question.
          */
         static DidKey didKey(String kid) {
             String identifier = kid.substring(DID_KEY_PREFIX.length()).split("[#?/]", 2)[0];
@@ -1864,17 +1892,45 @@ public final class IndependentSdJwtVerifier {
                     return new DidKey(new com.nimbusds.jose.jwk.OctetKeyPair.Builder(com.nimbusds.jose.jwk.Curve.Ed25519,
                             com.nimbusds.jose.util.Base64URL.encode(key)).build(), null);
                 }
-                if (codec == 0x1200 && key.length == 33 && (key[0] == 0x02 || key[0] == 0x03)) {
-                    JWK point = p256(key);
-                    return point != null ? new DidKey(point, null)
-                            : new DidKey(null, "the P-256 compressed point is not on the curve");
+                if (codec == 0x1200 && (key.length == 33 && (key[0] == 0x02 || key[0] == 0x03)
+                        || key.length == 65 && key[0] == 0x04)) {
+                    return p256(key);
                 }
             } catch (RuntimeException e) {
                 return new DidKey(null, "the key bytes are no key: " + describe(e));
             }
             return new DidKey(null, (codec == 0xed || codec == 0x1200 ? "a " + key.length + "-byte key for multicodec 0x"
                     : "the multicodec 0x") + Long.toHexString(codec) + (codec == 0xed || codec == 0x1200
-                    ? ", not the encoding the did:key method gives it" : " is not P-256 (0x1200) or Ed25519 (0xed)"));
+                    ? ", not the encoding the did:key method gives it (Ed25519: 32 bytes; P-256: a SEC 1 point, 33 bytes "
+                    + "compressed or 65 uncompressed)" : " is not P-256 (0x1200) or Ed25519 (0xed)"));
+        }
+
+        /**
+         * What a {@code did:key} DID URL names besides its key, or null when it names the key (review round 7). A did:key
+         * document has one verification method for the key, {@code did:key:<mb>#<mb>}, the same multibase value twice
+         * (W3C CCG did:key method; an Ed25519 document's other method, {@code #z6LS...}, is its X25519 key-agreement
+         * key), so only the bare DID or that DID URL names the key. Another fragment, an empty one included, names
+         * another verification method or none, and a path or a query (DID Core 3.2) names a resource.
+         */
+        static String didKeyUrlProblem(String kid) {
+            String rest = kid.substring(DID_KEY_PREFIX.length());
+            int end = 0;
+            while (end < rest.length() && "/?#".indexOf(rest.charAt(end)) < 0) {
+                end++;
+            }
+            if (end == rest.length()) {
+                return null;
+            }
+            String identifier = rest.substring(0, end);
+            String after = rest.substring(end);
+            if (after.equals("#" + identifier)) {
+                return null;
+            }
+            return switch (after.charAt(0)) {
+                case '#' -> "the fragment " + shorten(after) + ", not its own method-specific identifier";
+                case '?' -> "a query (" + shorten(after) + ")";
+                default -> "a path (" + shorten(after) + ")";
+            };
         }
 
         private static final String BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -1901,28 +1957,45 @@ public final class IndependentSdJwtVerifier {
         }
 
         /**
-         * The P-256 key a compressed point names (SEC 1 2.3.4): y is the square root of x^3 + ax + b modulo p (p is 3
-         * mod 4, so the root is the (p+1)/4 power) whose parity the prefix gives (0x02 even, 0x03 odd). The curve's
-         * parameters are the JDK's ({@code Curve.P_256.toECParameterSpec()}); null when x names no point on it.
+         * The P-256 key a SEC 1 point names (SEC 1 2.3.4), or why it names none. Each coordinate is a field element, an
+         * integer below the prime p (2.3.6), never read modulo p. Compressed (33 bytes, 0x02 or 0x03 and x): y is the
+         * square root of x^3 + ax + b modulo p (p is 3 mod 4, so the root is the (p+1)/4 power) whose parity the prefix
+         * gives (0x02 even, 0x03 odd). Uncompressed (65 bytes, 0x04, x and y; review round 7): y^2 must equal
+         * x^3 + ax + b modulo p. The curve's parameters are the JDK's ({@code Curve.P_256.toECParameterSpec()}).
          */
-        static JWK p256(byte[] compressed) {
+        static DidKey p256(byte[] point) {
             java.security.spec.ECParameterSpec spec = com.nimbusds.jose.jwk.Curve.P_256.toECParameterSpec();
             java.math.BigInteger p = ((java.security.spec.ECFieldFp) spec.getCurve().getField()).getP();
-            java.math.BigInteger x = new java.math.BigInteger(1, Arrays.copyOfRange(compressed, 1, compressed.length));
-            if (x.compareTo(p) >= 0) {
-                return null;
+            boolean compressed = point.length == 33;
+            List<java.math.BigInteger> coordinates = new ArrayList<>();
+            coordinates.add(new java.math.BigInteger(1, Arrays.copyOfRange(point, 1, 33)));
+            if (!compressed) {
+                coordinates.add(new java.math.BigInteger(1, Arrays.copyOfRange(point, 33, 65)));
             }
+            for (java.math.BigInteger coordinate : coordinates) {
+                if (coordinate.compareTo(p) >= 0) {
+                    return new DidKey(null, "a coordinate of the P-256 point is not below the field prime p, so it is "
+                            + "no field element (SEC 1 2.3.6)");
+                }
+            }
+            java.math.BigInteger x = coordinates.get(0);
             java.math.BigInteger rhs = x.pow(3).add(spec.getCurve().getA().multiply(x)).add(spec.getCurve().getB()).mod(p);
-            java.math.BigInteger y = rhs.modPow(p.add(java.math.BigInteger.ONE).shiftRight(2), p);
+            java.math.BigInteger y;
+            if (compressed) {
+                y = rhs.modPow(p.add(java.math.BigInteger.ONE).shiftRight(2), p);
+                if (y.testBit(0) != (point[0] == 0x03)) {
+                    y = p.subtract(y);
+                }
+            } else {
+                y = coordinates.get(1);
+            }
             if (!y.multiply(y).mod(p).equals(rhs)) {
-                return null;
+                return new DidKey(null, "the P-256 " + (compressed ? "compressed" : "uncompressed") + " point is not on "
+                        + "the curve (SEC 1 2.3.4)");
             }
-            if (y.testBit(0) != (compressed[0] == 0x03)) {
-                y = p.subtract(y);
-            }
-            return new com.nimbusds.jose.jwk.ECKey.Builder(com.nimbusds.jose.jwk.Curve.P_256,
+            return new DidKey(new com.nimbusds.jose.jwk.ECKey.Builder(com.nimbusds.jose.jwk.Curve.P_256,
                     com.nimbusds.jose.util.Base64URL.encode(fixedWidth(x)),
-                    com.nimbusds.jose.util.Base64URL.encode(fixedWidth(y))).build();
+                    com.nimbusds.jose.util.Base64URL.encode(fixedWidth(y))).build(), null);
         }
 
         /** A P-256 coordinate as RFC 7518 6.2.1.2 writes it: 32 bytes, big-endian, leading zeros kept. */
