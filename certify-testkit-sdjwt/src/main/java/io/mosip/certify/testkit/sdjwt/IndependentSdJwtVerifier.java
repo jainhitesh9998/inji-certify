@@ -645,6 +645,16 @@ public final class IndependentSdJwtVerifier {
         if (exact == null) {
             return seconds.toString(); // a scale beyond an int
         }
+        // Instant holds about 3.2e16 seconds either way, and nanoseconds are 1e-9: outside 1e-9 <= |x| < 1e19 the
+        // instant is either out of range or within the epoch's first nanosecond, and any arithmetic on the value would
+        // expand its exponent first (review round 10: "iat":1e500000000 ran a 32 MB heap out of memory here)
+        long integerDigits = exact.signum() == 0 ? 0 : (long) exact.precision() - exact.scale();
+        if (integerDigits > 19) {
+            return seconds.toString();
+        }
+        if (integerDigits <= -9) { // |x| < 1e-9
+            return seconds + " (" + Instant.EPOCH + ", to the nanosecond)";
+        }
         try {
             BigDecimal[] parts = exact.divideAndRemainder(BigDecimal.ONE);
             return seconds + " (" + Instant.ofEpochSecond(parts[0].longValueExact(),

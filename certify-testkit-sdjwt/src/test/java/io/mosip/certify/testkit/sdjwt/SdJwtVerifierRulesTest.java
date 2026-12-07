@@ -3338,6 +3338,17 @@ class SdJwtVerifierRulesTest {
             assertTrue(refused.getMessage().contains("is already a member of its object"), refused.getMessage());
         }
         assertEquals(2, ((JSONObject) IndependentSdJwtVerifier.Rfc8259.read("{\"a\":{\"b\":1},\"c\":{\"b\":2}}")).length());
+        // the diagnostic text of a NumericDate never expands its exponent (round-10 review: 1e500000000 ran out of memory)
+        for (String literal : List.of("1e500000000", "-1e500000000", "1e2000000000", "1e-500000000", "-1e-2000000000",
+                "1e19", "9.99e18", "1e-10", "1e-9")) {
+            String text = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
+                    () -> IndependentSdJwtVerifier.date(number(literal)), literal);
+            assertTrue(text.startsWith(number(literal).toString()), literal + " -> " + text);
+        }
+        assertEquals("0.0000000001 (1970-01-01T00:00:00Z, to the nanosecond)", IndependentSdJwtVerifier.date(number("1e-10")));
+        assertEquals("0.000000001 (1970-01-01T00:00:00.000000001Z)", IndependentSdJwtVerifier.date(number("1e-9")));
+        assertEquals("1500 (1970-01-01T00:25:00Z)", IndependentSdJwtVerifier.date(number("1.5e3")));
+        assertEquals("10000000000000000000", IndependentSdJwtVerifier.date(number("1e19"))); // beyond Instant
         // dates of any exponent, through the verifier
         SdJwtFixture fixture = new SdJwtFixture();
         String payload = fixture.claims().toString();
