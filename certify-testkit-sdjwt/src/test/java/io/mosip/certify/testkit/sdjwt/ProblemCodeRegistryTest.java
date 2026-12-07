@@ -47,7 +47,6 @@ class ProblemCodeRegistryTest {
     @Test
     void theSpecsChecksAndGapCodesAreAllThere() {
         assertCode("x5c.anchor", "noAnchorSupplied");
-        assertCode("x5c.san", "issMismatch");
         assertCode("cnf", "kidOnly");
         assertCode("x5c.noSelfSigned", "selfSigned:0");
         assertCode("sdjwt.header.alg", "notAllowed");
@@ -68,9 +67,15 @@ class ProblemCodeRegistryTest {
         assertCode("x5c.san", "unreadable");
         // review round 4: userinfo in an http(s) iss (RFC 9110 4.2.4)
         assertCode("x5c.san", "issUserinfo");
+        // review round 5: the x5c chain checked without an anchor (RFC 5280 6.1); its profile and validity codes are
+        // declarable, the name and signature breaks are not (theNeverDeclarableProblemsAreReportedButCanNeverBeDeclared)
+        assertCode("x5c.anchor", "issuerNotCa");
+        assertCode("x5c.anchor", "pathLenExceeded");
+        assertCode("x5c.anchor", "notValidAt:1");
+        assertTrue(!IndependentSdJwtVerifier.isProblemCode("x5c.anchor", "notIssuedBy:0"),
+                "review round 5 split notIssuedBy into issuerNameMismatch and issuerSignatureInvalid, never declarable");
         for (String code : List.of("sdAlgNotString", "unknownSdAlg", "sdNotArray", "nonString", "duplicateDisclosure",
-                "arrayDisclosureInSd", "objectDisclosureInArray", "illegalName", "claimExists", "notDisclosable",
-                "weakSalt", "rejected")) {
+                "arrayDisclosureInSd", "objectDisclosureInArray", "illegalName", "claimExists", "weakSalt", "rejected")) {
             assertCode("sdjwt.disclosures", code);
         }
         for (String code : List.of("expired", "nbfFuture", "expBeforeNbf")) {
@@ -120,7 +125,8 @@ class ProblemCodeRegistryTest {
     /**
      * Review rounds 2 to 4: the problems that mean a rule was never verified, that the bytes were forged or bound to
      * another credential or key (round 4, the coordinator's decision under non-negotiable 2), that {@code cnf} represents
-     * more than one key (round 4, RFC 7800 3.1), or that the sample must not exist, are registered codes the verifier
+     * more than one key (round 4, RFC 7800 3.1), that the x5c chain is broken or the credential must not be issued (round
+     * 5), or that the sample must not exist, are registered codes the verifier
      * reports, and the gap registry refuses each as a {@code .gaps} line however it is offered: parsed, added, or carried
      * over by {@code plus}.
      */
@@ -133,7 +139,12 @@ class ProblemCodeRegistryTest {
                 "sdjwt.signature:invalid", "sdjwt.kb:signatureInvalid", "sdjwt.kb:notThisCredential",
                 "sdjwt.kb:sdHashMismatch", "cnf:notTheHolderKey",
                 // review round 4, RFC 7800 3.1: cnf represents more than one proof-of-possession key
-                "cnf:keysDisagree", "cnf:multipleMethods");
+                "cnf:keysDisagree", "cnf:multipleMethods",
+                // review round 5: an x5c certificate not issued by the next, by name or by signature (RFC 5280 6.1.3)
+                "x5c.anchor:issuerNameMismatch", "x5c.anchor:issuerSignatureInvalid",
+                // review round 5: _sd_alg below the top level (RFC 9901 4.1.1), a clear claim disclosed, an iss the
+                // signing certificate does not bind
+                "sdjwt.disclosures:nestedSdAlg", "sdjwt.disclosures:notDisclosable", "x5c.san:issMismatch");
         for (String key : neverDeclarable) {
             String check = key.substring(0, key.indexOf(':'));
             String code = key.substring(key.indexOf(':') + 1);
@@ -152,8 +163,9 @@ class ProblemCodeRegistryTest {
         }
         assertEquals(Set.copyOf(neverDeclarable), IndependentSdJwtVerifier.NEVER_DECLARABLE, "and nothing else");
         // their neighbours stay declarable: only the codes that mean "nobody checked" or "must not ship" are refused
-        assertEquals(Set.of("cnf:holderKeyUnresolvable", "cnf:kidOnly", "sdjwt.kb:noCnfJwk"), IndependentSdJwtVerifier
-                .parseGaps("cnf:holderKeyUnresolvable # N-03\ncnf:kidOnly # F3\nsdjwt.kb:noCnfJwk # F3\n", "s.gaps")
+        assertEquals(Set.of("cnf:holderKeyUnresolvable", "cnf:kidOnly", "sdjwt.kb:noCnfJwk", "x5c.san:noSan",
+                "x5c.anchor:issuerNotCa"), IndependentSdJwtVerifier.parseGaps("cnf:holderKeyUnresolvable # N-03\n"
+                + "cnf:kidOnly # F3\nsdjwt.kb:noCnfJwk # F3\nx5c.san:noSan # N-03\nx5c.anchor:issuerNotCa # r\n", "s.gaps")
                 .gaps().keySet());
     }
 

@@ -139,6 +139,14 @@ public final class IndependentSdJwtVerifier {
      *       proof-of-possession key, which RFC 7800 3.1 forbids; which key decides would be the verifier's guess.</li>
      *   <li>{@code cnf:privateKey}: the credential carries a private key, in {@code cnf.jwk} or in a {@code did:jwk}
      *       {@code cnf.kid}; a sample that declared it would publish that key (invariant I3).</li>
+     *   <li>{@code x5c.anchor:issuerNameMismatch} and {@code x5c.anchor:issuerSignatureInvalid}: an {@code x5c}
+     *       certificate is not issued by the one after it, by name or by signature (RFC 5280 6.1.3 (a)(4), (a)(1)), so
+     *       the chain is broken whatever anchor it might be given (review round 5).</li>
+     *   <li>{@code sdjwt.disclosures:nestedSdAlg}: an {@code _sd_alg} below the top level (RFC 9901 4.1.1 "MUST NOT be
+     *       used in any object nested within the payload"), a second digest algorithm for part of the payload;
+     *       {@code sdjwt.disclosures:notDisclosable}: a claim SD-JWT VC or RFC 9901 keeps in the clear was disclosed;
+     *       and {@code x5c.san:issMismatch}: a present {@code iss} the signing certificate does not bind. Each is a
+     *       credential that must not be issued (review round 5).</li>
      * </ul>
      * The set travels with the codes as {@link #GAP_REGISTRY}, so no sidecar can be read under this gate's codes without
      * it ({@link AcceptedGaps.Registry}).
@@ -147,7 +155,9 @@ public final class IndependentSdJwtVerifier {
             CHECK_KB + ":signatureUnchecked", CHECK_KB + ":noPresentation", CHECK_KB + ":notPresentation",
             CHECK_CNF + ":jwkMalformed", CHECK_SIGNATURE + ":invalid", CHECK_KB + ":signatureInvalid",
             CHECK_KB + ":notThisCredential", CHECK_KB + ":sdHashMismatch", CHECK_CNF + ":notTheHolderKey",
-            CHECK_CNF + ":keysDisagree", CHECK_CNF + ":multipleMethods", CHECK_CNF + ":privateKey")));
+            CHECK_CNF + ":keysDisagree", CHECK_CNF + ":multipleMethods", CHECK_CNF + ":privateKey",
+            CHECK_ANCHOR + ":issuerNameMismatch", CHECK_ANCHOR + ":issuerSignatureInvalid",
+            CHECK_DISCLOSURES + ":nestedSdAlg", CHECK_DISCLOSURES + ":notDisclosable", CHECK_SAN + ":issMismatch")));
 
     /**
      * This gate's codes and its never-declarable problems as one value, made while this class initialises.
@@ -217,12 +227,12 @@ public final class IndependentSdJwtVerifier {
         codes.put(CHECK_NO_SELF_SIGNED, List.of("selfSigned:*"));
         codes.put(CHECK_LEAF_PROFILE, List.of("isCa", "keyCertSign", "noDigitalSignature"));
         codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid"));
-        codes.put(CHECK_ANCHOR, List.of("noAnchorSupplied", "anchorInX5c", "onlyAnchor", "notIssuedBy:*", "notAnchored",
-                "notValidAt:*", "pkix:*"));
+        codes.put(CHECK_ANCHOR, List.of("issuerNameMismatch", "issuerSignatureInvalid", "issuerNotCa", "pathLenExceeded",
+                "notValidAt:*", "noAnchorSupplied", "anchorInX5c", "onlyAnchor", "notAnchored", "pkix:*"));
         codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch", "issUserinfo", "unreadable"));
         codes.put(CHECK_DISCLOSURES, List.of("sdAlgNotString", "unknownSdAlg", "notDisclosure", "sdNotArray", "nonString",
                 "duplicateDigest", "duplicateDisclosure", "orphan", "arrayDisclosureInSd", "objectDisclosureInArray",
-                "illegalName", "claimExists", "notDisclosable", "weakSalt", "rejected"));
+                "illegalName", "claimExists", "notDisclosable", "nestedSdAlg", "weakSalt", "rejected"));
         codes.put(CHECK_VCT, List.of("missing", "notText"));
         codes.put(CHECK_CNF, List.of("missing", "notObject", "kidOnly", "jwkMalformed", "holderKeyUnresolvable",
                 "privateKey", "notTheHolderKey", "keysDisagree", "multipleMethods"));
@@ -926,11 +936,20 @@ public final class IndependentSdJwtVerifier {
                     .getSubjectX500Principal() + " (JsonWebSignature.verify; " + sdJwtVerify + ")";
         }
 
-        /** No x5c certificate is the anchor; every certificate is issued by the next, the last by the anchor; then PKIX. */
+        /**
+         * The {@code x5c} chain, then its anchor. RFC 7515 4.1.6 has each certificate after the first be "the one used to
+         * certify the previous one", and RFC 5280 6.1 holds each such pair to rules that need no anchor, so they run
+         * whether one is supplied or not ({@link #chain}). Only the trust decision is the anchor's: without one it is
+         * {@code noAnchorSupplied}, which stands for that decision alone and hides nothing the chain itself shows; with
+         * one, no {@code x5c} certificate is the anchor (HAIP), the last of the rest is issued by it, it is valid, and the
+         * JDK's PKIX validator agrees.
+         */
         String anchor(Problems problems, Optional<X509Certificate> supplied, Instant at) {
+            chain(problems, at);
             if (supplied.isEmpty()) {
                 problems.add("noAnchorSupplied", "no trust anchor supplied: the chain-to-anchor decision cannot be made "
-                        + "(HAIP keeps the anchor out of x5c, so the verifier must be given it)");
+                        + "(HAIP keeps the anchor out of x5c, so the verifier must be given it); the x5c certificates' own "
+                        + "chaining and validity were checked without it");
                 return null;
             }
             X509Certificate anchor = supplied.get();
@@ -948,19 +967,9 @@ public final class IndependentSdJwtVerifier {
                         + anchor.getSubjectX500Principal() : "x5c carries only the anchor");
                 return null;
             }
-            for (int i = 0; i + 1 < path.size(); i++) {
-                if (!issuedBy(path.get(i), path.get(i + 1))) {
-                    problems.add("notIssuedBy:" + i, "x5c certificate " + i + " is not issued by certificate " + (i + 1));
-                }
-            }
             if (!issuedBy(path.get(path.size() - 1), anchor)) {
                 problems.add("notAnchored", path.get(path.size() - 1).getSubjectX500Principal() + " is not issued by the "
                         + "anchor " + anchor.getSubjectX500Principal());
-            }
-            for (int i = 0; i < path.size(); i++) {
-                if (!validAt(path.get(i), at)) {
-                    problems.add("notValidAt:" + i, path.get(i).getSubjectX500Principal() + " is not valid at " + at);
-                }
             }
             if (!validAt(anchor, at)) {
                 problems.add("notValidAt:anchor", "the anchor " + anchor.getSubjectX500Principal() + " is not valid at " + at);
@@ -977,6 +986,63 @@ public final class IndependentSdJwtVerifier {
                 problems.add("pkix:UNSPECIFIED", "JDK PKIX: " + describe(e));
             }
             return "x5c validates to " + anchor.getSubjectX500Principal() + " at " + at;
+        }
+
+        /**
+         * RFC 5280 6.1 over the {@code x5c} certificates as received, anchor or not. Each certificate is valid at the
+         * verification time ({@code notValidAt:i}, 6.1.3 (a)(2)). Certificate i names certificate i+1's subject as its
+         * issuer ({@code issuerNameMismatch}, (a)(4)) and its signature verifies under certificate i+1's key
+         * ({@code issuerSignatureInvalid}, (a)(1)): either failing means certificate i+1 did not issue certificate i, and
+         * neither is declarable. Certificate i+1 certifies, so it is a CA ({@code issuerNotCa}: basicConstraints cA TRUE,
+         * 6.1.4 (k); keyCertSign when keyUsage is present, (n)) whose pathLenConstraint admits the non-self-issued
+         * intermediates between it and the leaf ({@code pathLenExceeded}, (l) and (m)).
+         */
+        private void chain(Problems problems, Instant at) {
+            for (int i = 0; i < certificates.size(); i++) {
+                X509Certificate certificate = certificates.get(i);
+                if (!validAt(certificate, at)) {
+                    problems.add("notValidAt:" + i, "x5c certificate " + i + " (" + certificate.getSubjectX500Principal()
+                            + ") is not valid at " + at + " (RFC 5280 6.1.3 (a)(2))");
+                }
+                if (i + 1 == certificates.size()) {
+                    break;
+                }
+                X509Certificate issuer = certificates.get(i + 1);
+                String next = "certificate " + (i + 1) + " (" + issuer.getSubjectX500Principal() + ")";
+                if (!certificate.getIssuerX500Principal().equals(issuer.getSubjectX500Principal())) {
+                    problems.add("issuerNameMismatch", "x5c certificate " + i + " names its issuer "
+                            + certificate.getIssuerX500Principal() + ", not the subject of " + next + ": RFC 7515 4.1.6 "
+                            + "has each x5c certificate certify the one before it and RFC 5280 6.1.3 (a)(4) chains them by "
+                            + "name, so the chain is broken there, whatever anchor it is given");
+                }
+                try {
+                    certificate.verify(issuer.getPublicKey());
+                } catch (GeneralSecurityException | RuntimeException e) {
+                    problems.add("issuerSignatureInvalid", "x5c certificate " + i + "'s signature does not verify under the "
+                            + "key of " + next + " (RFC 5280 6.1.3 (a)(1)), so " + next + " did not issue it: "
+                            + describe(e));
+                }
+                if (issuer.getBasicConstraints() < 0) {
+                    problems.add("issuerNotCa", next + " certifies x5c certificate " + i + " but asserts no "
+                            + "basicConstraints cA TRUE (RFC 5280 6.1.4 (k))");
+                }
+                boolean[] usage = issuer.getKeyUsage();
+                if (usage != null && (usage.length <= 5 || !usage[5])) {
+                    problems.add("issuerNotCa", next + " certifies x5c certificate " + i + " but its keyUsage omits "
+                            + "keyCertSign (RFC 5280 6.1.4 (n))");
+                }
+                int pathLength = issuer.getBasicConstraints();
+                long below = certificates.subList(1, i + 1).stream().filter(c -> !selfIssued(c)).count();
+                if (pathLength >= 0 && below > pathLength) {
+                    problems.add("pathLenExceeded", next + " has pathLenConstraint " + pathLength + " but " + below
+                            + " non-self-issued intermediate certificate(s) follow it toward the leaf (RFC 5280 6.1.4 "
+                            + "(l), (m))");
+                }
+            }
+        }
+
+        private static boolean selfIssued(X509Certificate certificate) {
+            return certificate.getSubjectX500Principal().equals(certificate.getIssuerX500Principal());
         }
 
         /**
@@ -1107,9 +1173,16 @@ public final class IndependentSdJwtVerifier {
          * strings) and an array element {@code {"...": digest}}, followed into disclosed values too. Each digest appears
          * once; an object disclosure is referenced only from {@code _sd} and an array disclosure only from {@code ...};
          * a disclosed name is neither {@code _sd} nor {@code ...} nor already present; every disclosure is referenced.
-         * Multipaz's {@code SdJwt.verify} must then process the same payload.
+         * Multipaz's {@code SdJwt.verify} must then process the same payload. An {@code _sd_alg} member of any object below
+         * the top level is {@code nestedSdAlg} ({@link #nestedSdAlg}), found whatever the top-level {@code _sd_alg} says.
          */
         String disclosures(Problems problems) throws Exception {
+            List<String> nested = nestedSdAlg();
+            if (!nested.isEmpty()) {
+                problems.add("nestedSdAlg", "_sd_alg is a member of " + String.join(", ", nested) + ": RFC 9901 4.1.1 "
+                        + "says it \"MUST appear at the top level of the SD-JWT payload\" and \"MUST NOT be used in any "
+                        + "object nested within the payload\", so no part of the payload names a digest algorithm of its own");
+            }
             if (sdAlgProblem != null) {
                 problems.add(sdAlgProblem, "_sd_alg " + payload.opt("_sd_alg") + " is not one of " + SD_ALGS.keySet()
                         + " (RFC 9901 4.1.1); no digest is computed under another algorithm");
@@ -1188,6 +1261,44 @@ public final class IndependentSdJwtVerifier {
 
         private static String label(Disclosure disclosure) {
             return disclosure.isArrayElement() ? "of an array element" : "of " + disclosure.getClaimName();
+        }
+
+        /**
+         * Where an object below the top level carries an {@code _sd_alg} member (RFC 9901 4.1.1): a claim's value in the
+         * clear at any depth, array elements included, and every disclosure's value, referenced or not; the top-level
+         * payload is the one object that may. A disclosure <i>named</i> {@code _sd_alg} is the walk's
+         * {@code notDisclosable}, which is where Multipaz's finding on it is counted.
+         */
+        private List<String> nestedSdAlg() {
+            List<String> where = new ArrayList<>();
+            for (String name : payload.keySet()) {
+                nestedSdAlg(payload.get(name), name, where);
+            }
+            for (String disclosure : disclosures) {
+                try {
+                    Disclosure parsed = Disclosure.Companion.fromDisclosureString(disclosure);
+                    nestedSdAlg(new JSONTokener(parsed.getClaimValue().toString()).nextValue(), "the disclosed value "
+                            + label(parsed), where);
+                } catch (Throwable e) {
+                    rethrowIfFatal(e); // a segment that is no disclosure is the walk's notDisclosure
+                }
+            }
+            return where;
+        }
+
+        private static void nestedSdAlg(Object value, String path, List<String> where) {
+            if (value instanceof JSONObject object) {
+                if (object.has(SD_ALG)) {
+                    where.add(path);
+                }
+                for (String name : object.keySet()) {
+                    nestedSdAlg(object.get(name), path + "." + name, where);
+                }
+            } else if (value instanceof JSONArray array) {
+                for (int i = 0; i < array.length(); i++) {
+                    nestedSdAlg(array.get(i), path + "[" + i + "]", where);
+                }
+            }
         }
 
         /**
@@ -1322,7 +1433,7 @@ public final class IndependentSdJwtVerifier {
          * {@code cnf.jwk} present (RFC 7800, HAIP: {@code cnf} naming only a {@code kid} or a DID leaves a standard
          * SD-JWT VC stack unable to verify the presentation's key binding), and the key it names is the holder's. Which
          * key {@code cnf} binds is {@link #holderKey()}'s: a {@code jwk} member decides alone, readable or not. Whatever
-         * binds, {@code cnf} represents one key ({@link #singleKey}).
+         * binds, with a {@code jwk} or without one, {@code cnf} represents one key ({@link #singleKey}).
          */
         String cnf(Problems problems, JWK holder) {
             if (payload.opt("cnf") == null || payload.isNull("cnf")) {
@@ -1369,10 +1480,15 @@ public final class IndependentSdJwtVerifier {
          * RFC 7800 3.1: {@code cnf} "MUST represent only a single proof-of-possession key". More than one of
          * {@link #KEY_METHODS} is {@code multipleMethods}. Beside a {@code jwk} member, a {@code did:jwk} {@code kid} is
          * decoded and held to the holder-key checks (a private key in it is {@code privateKey}, I3, even beside an
-         * unreadable {@code jwk}) and, unless it is the readable {@code jwk}'s public key, is {@code keysDisagree}; so is
-         * a {@code jkt} (RFC 9449 6.1) that is not the
-         * {@code jwk}'s RFC 7638 thumbprint. Any other {@code kid} only identifies the {@code jwk} (RFC 7517 4.5). The
-         * KB-JWT is checked under {@code cnf.jwk} alone, so a second key could only mislead a verifier that read it.
+         * unreadable {@code jwk}) and, unless it is the readable {@code jwk}'s public key, is {@code keysDisagree}. Any
+         * other {@code kid} only identifies the {@code jwk} (RFC 7517 4.5). Without a {@code jwk} member the bound key is
+         * the {@code did:jwk} kid's, and any of {@link #KEY_METHODS} beside it names key material of its own that cannot
+         * be shown to be that key offline ({@code jku} with a {@code kid} selects a key of its set, RFC 7800 3.5), so it
+         * is {@code keysDisagree} too. A {@code jkt} (RFC 9449 6.1) that is not the RFC 7638 thumbprint of the bound key,
+         * whichever member it came from, is {@code keysDisagree} (review round 5: before, a {@code jkt} was compared only
+         * with a {@code jwk}, so {@code {kid: did:jwk(A), jkt: thumbprint(B)}} reported only the declarable
+         * {@code kidOnly}). The KB-JWT is checked under the bound key alone, so a second key could only mislead a
+         * verifier that read it.
          */
         private static void singleKey(Problems problems, JSONObject cnf, HolderKey bound, JWK holder) {
             List<String> methods = KEY_METHODS.stream().filter(cnf::has).toList();
@@ -1382,7 +1498,14 @@ public final class IndependentSdJwtVerifier {
                         + "key material of their own, RFC 8705 3.1, RFC 9203 3.2.1), so which key binds the holder would "
                         + "be this verifier's guess");
             }
+            thumbprint(problems, cnf, bound);
             if (!bound.jwkMember()) {
+                if (bound.key() != null && !methods.isEmpty()) {
+                    problems.add("keysDisagree", "the did:jwk in cnf.kid " + shorten(text(cnf, "kid")) + " is the bound "
+                            + "key, and cnf also carries " + methods + ", key material this verifier cannot show to be "
+                            + "that key offline (beside jku, RFC 7800 3.5 reads the kid as selecting a key of that set): "
+                            + "cnf would represent two proof-of-possession keys, which RFC 7800 3.1 forbids");
+                }
                 return;
             }
             JWK jwk = bound.key();
@@ -1402,19 +1525,30 @@ public final class IndependentSdJwtVerifier {
                             + "3.1 forbids");
                 }
             }
+        }
+
+        /**
+         * A {@code jkt} (RFC 9449 6.1) names a key by its RFC 7638 SHA-256 thumbprint: beside a bound key, {@code cnf.jwk}
+         * or the {@code did:jwk} kid's, it must be that key's. With no bound key there is nothing to compare, and the
+         * presentation is unchecked anyway ({@code sdjwt.kb:signatureUnchecked}).
+         */
+        private static void thumbprint(Problems problems, JSONObject cnf, HolderKey bound) {
             Object jkt = cnf.opt("jkt");
-            if (jkt != null && jwk != null) {
-                String thumbprint;
-                try {
-                    thumbprint = jwk.computeThumbprint().toString();
-                } catch (Exception e) {
-                    thumbprint = null;
-                }
-                if (!jkt.equals(thumbprint)) {
-                    problems.add("keysDisagree", "cnf.jkt " + shorten(String.valueOf(jkt)) + " is not the RFC 7638 "
-                            + "SHA-256 thumbprint of cnf.jwk (" + shorten(thumbprint) + "): cnf would represent two "
-                            + "proof-of-possession keys, which RFC 7800 3.1 forbids (jkt: RFC 9449 6.1)");
-                }
+            JWK key = bound.key();
+            if (jkt == null || key == null) {
+                return;
+            }
+            String thumbprint;
+            try {
+                thumbprint = key.computeThumbprint().toString();
+            } catch (Exception e) {
+                thumbprint = null;
+            }
+            if (!jkt.equals(thumbprint)) {
+                String named = bound.jwkMember() ? "cnf.jwk" : "the did:jwk in cnf.kid " + shorten(text(cnf, "kid"));
+                problems.add("keysDisagree", "cnf.jkt " + shorten(String.valueOf(jkt)) + " is not the RFC 7638 SHA-256 "
+                        + "thumbprint of " + named + " (" + shorten(thumbprint) + "), the key cnf binds: cnf would "
+                        + "represent two proof-of-possession keys, which RFC 7800 3.1 forbids (jkt: RFC 9449 6.1)");
             }
         }
 

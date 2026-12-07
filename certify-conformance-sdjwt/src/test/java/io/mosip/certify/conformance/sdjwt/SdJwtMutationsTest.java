@@ -81,7 +81,9 @@ class SdJwtMutationsTest {
             new Mutation("self-signed-leaf", X509_FILE, "x5c.noSelfSigned:selfSigned:0",
                     sample -> onlyTheAnchor(sample)),
             new Mutation("anchor-in-x5c", X509_FILE, "x5c.noSelfSigned:selfSigned:1",
-                    sample -> leafAndAnchor(sample)));
+                    sample -> leafAndAnchor(sample)),
+            new Mutation("unrelated-issuer-in-x5c", KEYMANAGER, "x5c.anchor:issuerNameMismatch",
+                    sample -> leafAndUnrelatedCertificate(sample)));
 
     @TestFactory
     Stream<DynamicTest> everyMutationFailsOnItsOwnCode() {
@@ -232,6 +234,18 @@ class SdJwtMutationsTest {
         String anchor = certificateBase64(SdJwtSamples.read(SAMPLES.resolve(X509_FILE + SdJwtSamples.SDJWT))
                 .anchor().orElseThrow());
         return editHeader(sample, header -> header.put("x5c", chain.put(anchor)));
+    }
+
+    /**
+     * Review round 5, major 2: the keymanager leaf followed by the x509-file sample's leaf, which did not issue it. The
+     * keymanager samples have no anchor, and the chain's own break must not hide behind their declared
+     * {@code x5c.anchor:noAnchorSupplied}.
+     */
+    static String leafAndUnrelatedCertificate(String sample) {
+        JSONArray chain = header(sample).getJSONArray("x5c");
+        String unrelated = header(SdJwtSamples.read(SAMPLES.resolve(X509_FILE + SdJwtSamples.SDJWT)).compact())
+                .getJSONArray("x5c").getString(0);
+        return editHeader(sample, header -> header.put("x5c", chain.put(unrelated)));
     }
 
     // ---- header and payload surgery ------------------------------------------------------------------------------

@@ -71,7 +71,7 @@ fails.
   remove ... from <sample>.gaps", and a skipped check fails. Every check runs on every sample, at the sample's `.clock`
   and with its presentation, and the report must carry all sixteen in order;
 - with `CI` set: exactly the samples in `EXPECTED_SAMPLES`, all written after the build started;
-- `SdJwtMutationsTest` writes seven mutations of recorded samples to `target/sdjwt-mutations/`, each with the `.expect`
+- `SdJwtMutationsTest` writes eight mutations of recorded samples to `target/sdjwt-mutations/`, each with the `.expect`
   file that names the problem it must fail on, and proves each one fails there. Because the issuer's private keys are not
   available here, a mutation that changes the header or the payload also breaks the signature; the expected code is still
   asserted, and a mutation exists only to prove a check can fail. A mutation carries no presentation (the holder signed
@@ -89,3 +89,4 @@ fails.
 | `alg-none` | `sdjwt.header.alg:notAllowed` |
 | `self-signed-leaf` (the anchor in the leaf position) | `x5c.noSelfSigned:selfSigned:0` |
 | `anchor-in-x5c` (the anchor after the leaf) | `x5c.noSelfSigned:selfSigned:1` |
+| `unrelated-issuer-in-x5c` (a keymanager sample, no anchor: its leaf followed by the x509-file leaf, which did not issue it; review round 5) | `x5c.anchor:issuerNameMismatch` |
