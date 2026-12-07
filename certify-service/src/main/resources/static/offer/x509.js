@@ -1000,7 +1000,10 @@ var X509 = (function () {
       tbsSignatureAlgorithmDer: bytes.subarray(tbsSignatureElement.start, tbsSignatureElement.end),
       tbs: bytes.subarray(tbsElement.start, tbsElement.end),
       signatureValue: signatureValue.subarray(1),
-      selfIssued: sameName(issuerName, subjectName),
+      // identical bytes are the same name (RFC 5280 section 4.1.2.4 has a CA copy its subject into the issuer) even when
+      // the value has no match key (a PrintableString holding '&' or '*', a private-use code point), so HAIP's
+      // self-signed finding is never lost to string preparation
+      selfIssued: bytesEqual(issuerName.der, subjectName.der) || sameName(issuerName, subjectName),
     };
   }
 

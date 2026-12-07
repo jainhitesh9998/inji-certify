@@ -3087,12 +3087,15 @@ await section("20d. review round 7: non-ASCII values compared exactly, RDN membe
             same(cn("utf8", "\u{2f868}"), cn("utf8", "\u{2136a}"))],
         [false, false, false]);
     // the accepted deviation: names RFC 4518 matches and the page does not (each refuses, none accepts)
-    equal("refused although RFC 4518 matches them: sharp s, U+1E9E, final sigma, MICRO and KELVIN SIGN, U+2103, FULLWIDTH A",
-        [same(cn("utf8", "Stra\u00dfe"), cn("utf8", "STRASSE")), same(cn("utf8", "Stra\u00dfe"), cn("utf8", "STRA\u1e9eE")),
+    equal("refused although RFC 4518 matches them: sharp s, final sigma, MICRO and KELVIN SIGN, U+2103, FULLWIDTH A",
+        [same(cn("utf8", "Stra\u00dfe"), cn("utf8", "STRASSE")),
             same(cn("utf8", "\u039f\u0394\u039f\u03a3"), cn("utf8", "\u03bf\u03b4\u03bf\u03c2")),
             same(cn("utf8", "\u00b5"), cn("utf8", "\u03bc")), same(cn("utf8", "\u212a"), cn("utf8", "k")),
             same(cn("utf8", "\u2103"), cn("utf8", "\u00b0c")), same(cn("utf8", "\uff21"), cn("utf8", "a"))],
-        [false, false, false, false, false, false, false]);
+        [false, false, false, false, false, false]);
+    // U+1E9E is unassigned in Unicode 3.2, so RFC 4518 section 2.4 (RFC 3454 Table A.1) leaves this comparison Undefined
+    equal("Stra\u00dfe against STRA\u1e9eE is refused (U+1E9E is unassigned in Unicode 3.2: Undefined under RFC 4518 2.4)",
+        same(cn("utf8", "Stra\u00dfe"), cn("utf8", "STRA\u1e9eE")), false);
     equal("refused although RFC 4518 matches them: NFC against NFD, and case or spacing next to a non-ASCII letter",
         [same(cn("utf8", "Caf\u00e9"), cn("utf8", "Cafe\u0301")), same(cn("utf8", "Wallet \u00c4"), cn("utf8", "WALLET \u00c4")),
             same(cn("utf8", "\u00c4  B"), cn("utf8", "\u00c4 B")), same(cn("utf8", " \u00c4"), cn("utf8", "\u00c4"))],
@@ -3180,6 +3183,10 @@ await section("20d. review round 7: non-ASCII values compared exactly, RDN membe
         same([[["CN", "utf8", "a"]]], [[["CN", "utf8", "a"], ["O", "utf8", "b"]]]), false);
     equal("{CN=a, CN=a} does not match {CN=a, CN=b} (an attribute of the other RDN pairs once)",
         same([[["CN", "utf8", "a"], ["CN", "utf8", "a"]]], [[["CN", "utf8", "a"], ["CN", "utf8", "b"]]]), false);
+    equal("[C=IN] does not match [C=IN][CN=CA], nor the other way round (the names' RDN count)",
+        [same([[["C", "printable", "IN"]]], [[["C", "printable", "IN"]], [["CN", "utf8", "CA"]]]),
+            same([[["C", "printable", "IN"]], [["CN", "utf8", "CA"]]], [[["C", "printable", "IN"]]])],
+        [false, false]);
     // an empty RDN (RFC 5280 section 4.1.2.4: SET SIZE (1..MAX))
     check("a Name holding an empty RDN is refused",
         /RelativeDistinguishedName is empty/.test(attempt(() => X509.readName(new Uint8Array([0x30, 0x02, 0x31, 0x00])))),
@@ -3220,6 +3227,13 @@ await section("20d. review round 7: non-ASCII values compared exactly, RDN membe
     const parsed = (certificate) => attempt(() => X509.parse(certificate));
     /** What `X509.parse` made of a certificate, as text: the refusal, or "accepted". */
     const outcome = (certificate) => (typeof parsed(certificate) === "object" ? "accepted" : parsed(certificate));
+    // selfIssued: byte-identical issuer and subject are the same name even when the value has no match key
+    for (const [label, text] of [["'&'", "AT&T Wallet Fixture"], ["'*'", "*.verifier.example"]]) {
+        const self = Buffer.from(nameDer([[["O", "printable", text]]]));
+        const certificate = withTbsFields("ca", (fields) => { fields[3] = self; fields[5] = self; });
+        equal("a CA whose issuer and subject are the same PrintableString bytes holding " + label + " is self-issued",
+            attempt(() => X509.parse(certificate).selfIssued), true);
+    }
     const directoryName = Buffer.from(derTlv(0xa4, nameDer(CA_RDNS())));
     const sanWith = (tag) => withExtension("verifier", "551d11", derTlv(0x30, Buffer.concat([
         Buffer.from(derTlv(0x82, Buffer.from("verifier.example"))), Buffer.from(derTlv(tag, tag === 0xa4 ? nameDer(CA_RDNS()) : directoryName))])));
