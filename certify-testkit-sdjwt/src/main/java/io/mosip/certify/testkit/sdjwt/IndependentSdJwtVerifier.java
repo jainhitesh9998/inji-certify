@@ -81,7 +81,8 @@ import java.util.regex.Pattern;
  * <p><b>Which libraries may not be oracles.</b> Authlete {@code sd-jwt} <i>builds</i> the issuer's SD-JWTs (finding F17
  * in {@code docs/design/21-national-id-and-trust-samples.md}) and Nimbus is the issuer's own JWS library, so neither
  * verifies anything here; Nimbus only parses the holder's JWK for a comparison, and the holder-side KB-JWT is signed by
- * the producing test. Reading the header and payload off the wire is base64url and JSON only.
+ * the producing test. Reading the header and payload off the wire is base64url and the verifier's own strict RFC 8259
+ * reader ({@link Rfc8259}, review round 10); org.json only holds the values it builds.
  *
  * <p><b>Two opinions per rule.</b> Each check applies its rule (RFC 9901, SD-JWT VC, RFC 5280, HAIP), and every finding
  * Multipaz's own {@code validateVc} reports is mapped to the check whose rule it is ({@link #MULTIPAZ_FINDINGS}) and
@@ -156,6 +157,18 @@ public final class IndependentSdJwtVerifier {
      *       invalid"; 5.2 base64url-decodes each part "following the restriction that no line breaks, whitespace, or
      *       other additional characters have been used", and "If any of the listed steps fails, then the signature or MAC
      *       cannot be validated" (review round 9).</li>
+     *   <li>{@code sdjwt.signature:notJson} and {@code sdjwt.kb:notJson}: the issuer JWS's or the KB-JWT's header or
+     *       payload is no strict UTF-8 RFC 8259 JSON object. RFC 7515 5.2 step 3 asks the header to be "a UTF-8-encoded
+     *       representation of a completely valid JSON object conforming to RFC 7159", and RFC 7519 7.2 step 10 the claims
+     *       set the same; "If any of the listed steps fails, then the signature or MAC cannot be validated" (RFC 7515
+     *       5.2), and "the JWT MUST be rejected" (RFC 7519 7.2). The owner's decision of 2026-12-07 (review round 10).</li>
+     *   <li>{@code sdjwt.disclosures:notDisclosure}, {@code sdjwt.disclosures:saltNotString} and
+     *       {@code sdjwt.disclosures:nameNotString}: a Disclosure that is no JSON array of a string salt, a string claim
+     *       name and a value. RFC 9901 7.1 step 3.c.ii.1: "If the contents of the respective Disclosure is not a JSON
+     *       array of three elements (salt, claim name, claim value), the SD-JWT MUST be rejected" (review round 10).</li>
+     *   <li>{@code sdjwt.validity:audMismatch}: the credential carries an {@code aud} this verifier is not among. RFC 7519
+     *       4.1.3: "If the principal processing the claim does not identify itself with a value in the "aud" claim when
+     *       this claim is present, then the JWT MUST be rejected" (review round 10).</li>
      * </ul>
      * The set travels with the codes as {@link #GAP_REGISTRY}, so no sidecar can be read under this gate's codes without
      * it ({@link AcceptedGaps.Registry}).
@@ -167,7 +180,9 @@ public final class IndependentSdJwtVerifier {
             CHECK_CNF + ":keysDisagree", CHECK_CNF + ":multipleMethods", CHECK_CNF + ":privateKey",
             CHECK_ANCHOR + ":issuerNameMismatch", CHECK_ANCHOR + ":issuerSignatureInvalid",
             CHECK_DISCLOSURES + ":nestedSdAlg", CHECK_DISCLOSURES + ":notDisclosable", CHECK_SAN + ":issMismatch",
-            CHECK_SIGNATURE + ":crit", CHECK_SIGNATURE + ":notBase64url", CHECK_KB + ":crit", CHECK_KB + ":notBase64url")));
+            CHECK_SIGNATURE + ":crit", CHECK_SIGNATURE + ":notBase64url", CHECK_KB + ":crit", CHECK_KB + ":notBase64url",
+            CHECK_SIGNATURE + ":notJson", CHECK_KB + ":notJson", CHECK_DISCLOSURES + ":notDisclosure",
+            CHECK_DISCLOSURES + ":saltNotString", CHECK_DISCLOSURES + ":nameNotString", CHECK_VALIDITY + ":audMismatch")));
 
     /**
      * This gate's codes and its never-declarable problems as one value, made while this class initialises.
@@ -253,7 +268,7 @@ public final class IndependentSdJwtVerifier {
         codes.put(CHECK_X5C, List.of("missing", "notArray", "empty", "unreadable"));
         codes.put(CHECK_NO_SELF_SIGNED, List.of("selfSigned:*"));
         codes.put(CHECK_LEAF_PROFILE, List.of("isCa", "keyCertSign", "noDigitalSignature"));
-        codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid", "crit", "notBase64url"));
+        codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid", "crit", "notBase64url", "notJson"));
         codes.put(CHECK_ANCHOR, List.of("issuerNameMismatch", "issuerSignatureInvalid", "issuerNotCa", "pathLenExceeded",
                 "notValidAt:*", "noAnchorSupplied", "anchorInX5c", "onlyAnchor", "notAnchored", "pkix:*"));
         codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch", "issUserinfo", "unreadable"));
@@ -266,12 +281,12 @@ public final class IndependentSdJwtVerifier {
         codes.put(CHECK_CNF, List.of("missing", "notObject", "kidOnly", "jwkMalformed", "holderKeyUnresolvable",
                 "privateKey", "notTheHolderKey", "keysDisagree", "multipleMethods", "didKeyUnresolvable"));
         codes.put(CHECK_VALIDITY, List.of("iatNotNumber", "iatFuture", "nbfNotNumber", "nbfFuture", "expNotNumber",
-                "expired", "expBeforeIat", "expBeforeNbf", "outsideCertValidity"));
+                "expired", "expBeforeIat", "expBeforeNbf", "outsideCertValidity", "audInvalid", "audMismatch"));
         codes.put(CHECK_STATUS, List.of("notObject", "noStatusList", "idxNotInteger", "idxNegative", "uriMissing",
-                "uriInvalid", "uriNotHttps", "unreadable"));
+                "uriInvalid", "uriNotHttps", "uriUserinfo", "unreadable"));
         codes.put(CHECK_KB, List.of("noPresentation", "notPresentation", "notThisCredential", "noCnfJwk", "typ", "alg",
                 "iatMissing", "iatFuture", "iatTooOld", "audMismatch", "nonceMismatch", "sdHashMismatch", "unknownSdAlg",
-                "signatureUnchecked", "signatureInvalid", "multipaz", "crit", "notBase64url"));
+                "signatureUnchecked", "signatureInvalid", "multipaz", "crit", "notBase64url", "notJson"));
         codes.put(CHECK_MULTIPAZ, List.of("unmapped", "validateSkipped"));
         if (!List.copyOf(codes.keySet()).equals(CHECKS)) {
             throw new IllegalStateException("PROBLEM_CODES must list every check in report order");
@@ -318,6 +333,17 @@ public final class IndependentSdJwtVerifier {
         Doc doc;
         try {
             doc = Doc.parse(received, at, options);
+        } catch (IssuerJwsNotJson e) {
+            // review round 10: RFC 7515 5.2 and RFC 7519 7.2 stop at a header or payload that is no JSON object, and RFC
+            // 9901 7.1 aborts the processing, so nothing else reads it (Multipaz included)
+            String reason = "not run: the issuer JWS's header or payload is no JSON object (sdjwt.signature:notJson), and "
+                    + "RFC 9901 7.1 says \"If any step fails, the SD-JWT is not valid, and processing MUST be aborted\"";
+            List<VerificationReport.Check> refused = new ArrayList<>();
+            for (String name : CHECKS) {
+                refused.add(name.equals(CHECK_SIGNATURE) ? VerificationReport.Check.fail(name, e.problems)
+                        : VerificationReport.Check.fail(name, NOT_RUN, reason));
+            }
+            return new VerificationReport(refused);
         } catch (Throwable e) {
             rethrowIfFatal(e);
             String reason = "not run: the credential could not be split (" + describe(e) + ")";
@@ -341,7 +367,9 @@ public final class IndependentSdJwtVerifier {
         probes.put(CHECK_DISCLOSURES, doc::disclosures);
         probes.put(CHECK_VCT, doc::vct);
         probes.put(CHECK_CNF, p -> doc.cnf(p, holder));
-        probes.put(CHECK_VALIDITY, p -> doc.validity(p, at));
+        // the verifier identifies itself by the audience it asked its presentation for (RFC 9901 4.3), and without a
+        // presentation by none
+        probes.put(CHECK_VALIDITY, p -> doc.validity(p, at, keyBinding.map(KeyBinding::audience).orElse(null)));
         probes.put(CHECK_STATUS, doc::status);
         probes.put(CHECK_KB, p -> doc.keyBinding(p, keyBinding.orElse(null), at, options.kbMaxAge()));
         probes.put(CHECK_MULTIPAZ, doc::multipazOpinion);
@@ -467,23 +495,25 @@ public final class IndependentSdJwtVerifier {
      * representing the number of seconds from 1970-01-01T00:00:00Z UTC ... other than that non-integer values can be
      * represented", so a fractional value is read exactly (review round 8); a string, a boolean and null are none.
      */
-    static BigDecimal numericDate(JSONObject object, String name) {
+    static JsonNumber numericDate(JSONObject object, String name) {
         return jsonNumber(object, name);
     }
 
     /**
-     * A member's JSON number exactly as written, or null when the member is absent or no finite JSON number. org.json
-     * keeps a number with a fraction or an exponent as a {@code BigDecimal} and an integer as an {@code Integer},
-     * {@code Long} or {@code BigInteger}, so nothing is rounded through {@code double} (review round 9: a
-     * {@code status_list.idx} of {@code 3.0000000000000001} was read as 3, and {@code -18446744073709551616} wrapped).
+     * A member's JSON number exactly as written, or null when the member is absent or no finite JSON number. Nothing is
+     * rounded through {@code double} (review round 9: a {@code status_list.idx} of {@code 3.0000000000000001} was read
+     * as 3, and {@code -18446744073709551616} wrapped), and no exponent is too large (review round 10: {@link JsonNumber}).
      */
-    static BigDecimal jsonNumber(JSONObject object, String name) {
+    static JsonNumber jsonNumber(JSONObject object, String name) {
         Object value = object == null ? null : object.opt(name);
+        if (value instanceof JsonNumber exact) {
+            return exact;
+        }
         if (!(value instanceof Number number)) {
             return null;
         }
         try {
-            return new BigDecimal(number.toString()); // -0 is org.json's Double -0.0, which reads as 0.0
+            return JsonNumber.parse(number.toString()); // org.json's -0 is the Double -0.0, which reads as 0
         } catch (NumberFormatException e) {
             return null; // NaN or an infinity: no JSON number (RFC 8259 6)
         }
@@ -602,17 +632,25 @@ public final class IndependentSdJwtVerifier {
         return "crit " + names + " makes the JWS invalid" + rule + ": " + String.join("; ", reasons);
     }
 
-    /** A NumericDate as written, and as an instant when the JDK can hold it. */
-    static String date(BigDecimal seconds) {
+    /**
+     * A NumericDate as written, and as an instant when the JDK can hold it. The value is never written out digit by
+     * digit ({@link JsonNumber#toString}): review round 10, {@code 1e2000000000} ran the JVM out of memory in
+     * {@code BigDecimal.toPlainString}.
+     */
+    static String date(JsonNumber seconds) {
         if (seconds == null) {
             return "null";
         }
+        BigDecimal exact = seconds.bigDecimal();
+        if (exact == null) {
+            return seconds.toString(); // a scale beyond an int
+        }
         try {
-            BigDecimal[] parts = seconds.divideAndRemainder(BigDecimal.ONE);
-            return seconds.toPlainString() + " (" + Instant.ofEpochSecond(parts[0].longValueExact(),
+            BigDecimal[] parts = exact.divideAndRemainder(BigDecimal.ONE);
+            return seconds + " (" + Instant.ofEpochSecond(parts[0].longValueExact(),
                     parts[1].movePointRight(9).longValue()) + ")";
         } catch (ArithmeticException | java.time.DateTimeException e) {
-            return seconds.toPlainString();
+            return seconds.toString();
         }
     }
 
@@ -627,91 +665,199 @@ public final class IndependentSdJwtVerifier {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
-    private static JSONObject base64UrlJson(String segment) {
-        return new JSONObject(new String(Base64.getUrlDecoder().decode(segment), StandardCharsets.UTF_8));
+    /**
+     * RFC 7515 5.2 step 3, the rule a JOSE header is read under (the issuer JWS's and the KB-JWT's), quoted in each
+     * {@code notJson} problem (review round 10).
+     */
+    static final String JOSE_HEADER_RULE = "RFC 7515 5.2 step 3: \"Verify that the resulting octet sequence is a "
+            + "UTF-8-encoded representation of a completely valid JSON object conforming to RFC 7159 [RFC7159]; let the JWS "
+            + "Protected Header be this JSON object\", and 5.2: \"If any of the listed steps fails, then the signature or MAC "
+            + "cannot be validated\"";
+    /** RFC 7519 7.2 step 10, the rule a JWT's claims set is read under (the issuer payload's and the KB-JWT's). */
+    static final String CLAIMS_RULE = "RFC 7519 7.2 step 10: \"Verify that the resulting octet sequence is a UTF-8-encoded "
+            + "representation of a completely valid JSON object conforming to RFC 7159 [RFC7159]; let the JWT Claims Set be "
+            + "this JSON object\", and 7.2: \"If any of the listed steps fail, then the JWT MUST be rejected\"";
+
+    /** Why a JWS part's bytes are no JSON object; the message completes "the ... header's bytes". */
+    static final class NotJson extends IllegalArgumentException {
+        NotJson(String reason) {
+            super(reason);
+        }
+    }
+
+    /** The issuer JWS's header or payload is no JSON object: {@code sdjwt.signature} reports why, nothing else runs. */
+    static final class IssuerJwsNotJson extends IllegalArgumentException {
+        final transient List<VerificationReport.Problem> problems;
+
+        IssuerJwsNotJson(List<VerificationReport.Problem> problems) {
+            super(problems.toString());
+            this.problems = List.copyOf(problems);
+        }
+    }
+
+    /**
+     * A JWS header's or a JWT claims set's decoded bytes as the JSON object RFC 7515 5.2 step 3 and RFC 7519 7.2 step 10
+     * ask for, read by this verifier alone, before anything else reads them (review round 10, the owner's decision of
+     * 2026-12-07: "spec compliance is important"). They were read by org.json, which decodes UTF-8 with replacement and
+     * takes an unquoted token ({@code "foo":bar}) or a leading zero ({@code 01}) as a string, so all three passed in
+     * either JWS. The bytes are decoded as strict UTF-8 (RFC 8259 8.1), read by {@link Rfc8259}, and must be one object;
+     * a member name repeated in an object is refused too (RFC 7515 4 and RFC 7519 4 have a parser "either reject" it or
+     * keep "only the lexically last duplicate member name", and org.json rejected it before, as this reader does).
+     *
+     * @throws NotJson why the bytes are none
+     */
+    static JSONObject jsonObject(byte[] bytes) {
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            throw new NotJson("are no UTF-8 byte sequence (" + describe(e) + "; RFC 8259 8.1: \"JSON text exchanged "
+                    + "between systems that are not part of a closed ecosystem MUST be encoded using UTF-8\")");
+        }
+        Object value;
+        try {
+            value = Rfc8259.read(text);
+        } catch (IllegalArgumentException e) {
+            throw new NotJson("are no RFC 8259 JSON object (" + e.getMessage() + ")");
+        }
+        if (!(value instanceof JSONObject object)) {
+            throw new NotJson("are a JSON " + (value instanceof JSONArray ? "array" : value instanceof String ? "string"
+                    : value instanceof Boolean ? "boolean" : JSONObject.NULL.equals(value) ? "null" : "number")
+                    + ", not an object");
+        }
+        return object;
+    }
+
+    /** {@code bytes} as a JSON object, or null with why they are none added to {@code notJson}. */
+    static JSONObject jsonObject(byte[] bytes, String part, String rule, List<String> notJson) {
+        try {
+            return jsonObject(bytes);
+        } catch (NotJson e) {
+            notJson.add(part + "'s bytes " + e.getMessage() + ": " + rule);
+            return null;
+        }
     }
 
     /**
      * An RFC 8259 JSON text, read strictly: the grammar of RFC 8259 2 to 7 and nothing else, so no unquoted token, single
-     * quote, trailing comma, leading zero or comment (review round 9). A Disclosure's bytes are read with it because the
-     * parser Multipaz 0.102.0 hands them to (kotlinx.serialization's {@code parseToJsonElement}) takes an unquoted token
-     * such as {@code abc} as a value of its own. Nesting is limited to 512 levels (RFC 8259 9: "An implementation may set
-     * limits on the maximum depth of nesting").
+     * quote, trailing comma, leading zero or comment (review round 9). A Disclosure's bytes are checked with it because
+     * the parser Multipaz 0.102.0 hands them to (kotlinx.serialization's {@code parseToJsonElement}) takes an unquoted
+     * token such as {@code abc} as a value of its own; since review round 10 it also reads the JWS headers and payloads
+     * ({@link #read}), building their values as it goes, so no second parser can read them otherwise. Nesting is limited
+     * to 512 levels (RFC 8259 9: "An implementation may set limits on the maximum depth of nesting").
      */
     static final class Rfc8259 {
 
         private static final int MAX_DEPTH = 512;
         private final String text;
+        /** True when the values are built ({@link #read}); {@link #problem} only checks the grammar. */
+        private final boolean build;
         private int at;
 
-        private Rfc8259(String text) {
+        private Rfc8259(String text, boolean build) {
             this.text = text;
+            this.build = build;
         }
 
         /** Why {@code text} is no JSON text (RFC 8259 2: {@code JSON-text = ws value ws}), or null when it is one. */
         static String problem(String text) {
-            Rfc8259 reader = new Rfc8259(text);
             try {
-                reader.whitespace();
-                reader.value(0);
-                reader.whitespace();
-                if (reader.at != text.length()) {
-                    throw reader.expected("the end of the text");
-                }
+                new Rfc8259(text, false).text();
                 return null;
             } catch (IllegalArgumentException e) {
                 return e.getMessage();
             }
         }
 
-        private void value(int depth) {
+        /**
+         * {@code text}'s value, as org.json holds one: a {@code JSONObject}, {@code JSONArray}, {@code String},
+         * {@code Boolean} or {@code JSONObject.NULL}, and a number as an {@code Integer}, {@code Long} or
+         * {@code BigInteger} when written without a fraction or an exponent, a {@code BigDecimal} when written with one,
+         * and a {@link JsonNumber} when its exponent is beyond BigDecimal's (review round 10). A member name an object
+         * repeats is refused.
+         *
+         * @throws IllegalArgumentException why {@code text} is no JSON text, or the repeated name
+         */
+        static Object read(String text) {
+            return new Rfc8259(text, true).text();
+        }
+
+        private Object text() {
+            whitespace();
+            Object value = value(0);
+            whitespace();
+            if (at != text.length()) {
+                throw expected("the end of the text");
+            }
+            return value;
+        }
+
+        private Object value(int depth) {
             if (depth >= MAX_DEPTH) {
                 throw new IllegalArgumentException("nesting deeper than " + MAX_DEPTH + " levels");
             }
             char c = at < text.length() ? text.charAt(at) : 0;
-            switch (c) {
+            return switch (c) {
                 case '{' -> members(depth, '}', true);
                 case '[' -> members(depth, ']', false);
                 case '"' -> string();
-                case 't' -> literal("true");
-                case 'f' -> literal("false");
-                case 'n' -> literal("null");
+                case 't' -> literal("true", Boolean.TRUE);
+                case 'f' -> literal("false", Boolean.FALSE);
+                case 'n' -> literal("null", JSONObject.NULL);
                 default -> number();
-            }
+            };
         }
 
         /** An object (RFC 8259 4) or an array (5): the opening character, then members or values, comma-separated. */
-        private void members(int depth, char close, boolean object) {
+        private Object members(int depth, char close, boolean object) {
+            JSONObject members = build && object ? new JSONObject() : null;
+            JSONArray values = build && !object ? new JSONArray() : null;
             at++;
             whitespace();
             if (peek(close)) {
                 at++;
-                return;
+                return object ? members : values;
             }
             while (true) {
                 whitespace();
+                String name = null;
+                int nameAt = at;
                 if (object) {
                     if (!peek('"')) {
                         throw expected("a member name, a string");
                     }
-                    string();
+                    name = string();
                     whitespace();
                     expect(':');
                     whitespace();
                 }
-                value(depth + 1);
+                Object value = value(depth + 1);
+                if (members != null) {
+                    if (members.has(name)) {
+                        throw new IllegalArgumentException("the member name \"" + name + "\" at index " + nameAt + " is "
+                                + "already a member of its object (RFC 8259 4: \"The names within an object SHOULD be "
+                                + "unique\"; RFC 7515 4 and RFC 7519 4: a parser MUST \"either reject\" duplicate names or "
+                                + "return \"only the lexically last duplicate member name\", and this verifier rejects)");
+                    }
+                    members.put(name, value);
+                } else if (values != null) {
+                    values.put(value);
+                }
                 whitespace();
                 if (peek(',')) {
                     at++;
                     continue;
                 }
                 expect(close);
-                return;
+                return object ? members : values;
             }
         }
 
         /** RFC 8259 7: '"', then unescaped characters (U+0020 and above, less '"' and '\\') or escapes, then '"'. */
-        private void string() {
+        private String string() {
+            StringBuilder out = build ? new StringBuilder() : null;
             at++;
             while (true) {
                 if (at >= text.length()) {
@@ -719,32 +865,43 @@ public final class IndependentSdJwtVerifier {
                 }
                 char c = text.charAt(at++);
                 if (c == '"') {
-                    return;
+                    return out == null ? null : out.toString();
                 }
                 if (c < 0x20) {
                     at--;
                     throw expected("no control character in a string (it must be escaped)");
                 }
-                if (c == '\\') {
-                    char escape = at < text.length() ? text.charAt(at) : 0;
-                    if (escape == 'u') {
-                        for (int i = 1; i <= 4; i++) {
-                            if (at + i >= text.length() || "0123456789abcdefABCDEF".indexOf(text.charAt(at + i)) < 0) {
-                                throw expected("four hex digits after \\u");
-                            }
-                        }
-                        at += 5;
-                    } else if (escape != 0 && "\"\\/bfnrt".indexOf(escape) >= 0) {
-                        at++;
-                    } else {
-                        throw expected("an escape: one of \" \\ / b f n r t u");
+                if (c != '\\') {
+                    if (out != null) {
+                        out.append(c);
                     }
+                    continue;
+                }
+                char escape = at < text.length() ? text.charAt(at) : 0;
+                if (escape == 'u') {
+                    for (int i = 1; i <= 4; i++) {
+                        if (at + i >= text.length() || "0123456789abcdefABCDEF".indexOf(text.charAt(at + i)) < 0) {
+                            throw expected("four hex digits after \\u");
+                        }
+                    }
+                    if (out != null) {
+                        out.append((char) Integer.parseInt(text, at + 1, at + 5, 16));
+                    }
+                    at += 5;
+                } else if (escape != 0 && "\"\\/bfnrt".indexOf(escape) >= 0) {
+                    if (out != null) {
+                        out.append("\"\\/\b\f\n\r\t".charAt("\"\\/bfnrt".indexOf(escape)));
+                    }
+                    at++;
+                } else {
+                    throw expected("an escape: one of \" \\ / b f n r t u");
                 }
             }
         }
 
         /** RFC 8259 6: {@code [ minus ] int [ frac ] [ exp ]}, {@code int = zero / ( digit1-9 *DIGIT )}. */
-        private void number() {
+        private Number number() {
+            int start = at;
             if (peek('-')) {
                 at++;
             }
@@ -757,9 +914,11 @@ public final class IndependentSdJwtVerifier {
             } else {
                 throw expected("a value (an object, array, string, number, true, false or null)");
             }
+            boolean integer = true;
             if (peek('.')) {
                 at++;
                 digits("a digit after the decimal point");
+                integer = false;
             }
             if (peek('e') || peek('E')) {
                 at++;
@@ -767,6 +926,22 @@ public final class IndependentSdJwtVerifier {
                     at++;
                 }
                 digits("a digit in the exponent");
+                integer = false;
+            }
+            return build ? number(text.substring(start, at), integer) : null;
+        }
+
+        /** A number the grammar has read, held as org.json would hold it, or exactly when BigDecimal cannot. */
+        private static Number number(String literal, boolean integer) {
+            if (integer) {
+                java.math.BigInteger value = new java.math.BigInteger(literal);
+                return value.bitLength() <= 31 ? (Number) value.intValue() : value.bitLength() <= 63
+                        ? (Number) value.longValue() : value;
+            }
+            try {
+                return new BigDecimal(literal);
+            } catch (NumberFormatException e) {
+                return JsonNumber.parse(literal); // an exponent beyond BigDecimal's 32-bit scale
             }
         }
 
@@ -783,11 +958,12 @@ public final class IndependentSdJwtVerifier {
             return at < text.length() && text.charAt(at) >= '0' && text.charAt(at) <= '9';
         }
 
-        private void literal(String word) {
+        private Object literal(String word, Object value) {
             if (!text.startsWith(word, at)) {
                 throw expected("a value (an object, array, string, number, true, false or null)");
             }
             at += word.length();
+            return build ? value : null;
         }
 
         /** RFC 8259 2: {@code ws = *( %x20 / %x09 / %x0A / %x0D )}. */
@@ -811,6 +987,148 @@ public final class IndependentSdJwtVerifier {
         private IllegalArgumentException expected(String what) {
             return new IllegalArgumentException("expected " + what + " at index " + at + (at < text.length() ? ", found '"
                     + text.charAt(at) + "'" : ", found the end of the text"));
+        }
+    }
+
+    /**
+     * A JSON number, exactly: {@code unscaled × 10^exponent}, the unscaled value without trailing zeros (zero is
+     * {@code 0 × 10^0}), both of any size (review round 10). RFC 8259 6 has one number type and lets an implementation
+     * "set limits on the range and precision of numbers accepted"; this verifier sets none, so a number is never read as
+     * another one: BigDecimal's 32-bit scale cannot hold {@code 1e999999999999}, which org.json then kept as the string it
+     * was written as (an {@code idx} of it was {@code idxNotInteger}, though it is an integer), and
+     * {@code 1e-999999999999}, which org.json turned into the double 0.0 (an {@code idx} of it passed as the integer 0).
+     * Integer-ness, sign and order are decided exactly, and the value is never written out digit by digit unless it is
+     * short ({@link #toString}), so {@code 1e2000000000} no longer runs the JVM out of memory in a message.
+     */
+    static final class JsonNumber extends Number implements Comparable<JsonNumber> {
+
+        private static final JsonNumber ZERO = new JsonNumber(java.math.BigInteger.ZERO, java.math.BigInteger.ZERO);
+        private final java.math.BigInteger unscaled;
+        private final java.math.BigInteger exponent;
+
+        private JsonNumber(java.math.BigInteger unscaled, java.math.BigInteger exponent) {
+            this.unscaled = unscaled;
+            this.exponent = exponent;
+        }
+
+        /**
+         * A number written {@code [ "-" ] digits [ "." digits ] [ ("e" / "E") [ "+" / "-" ] digits ]}: RFC 8259 6, or a
+         * Java number's {@code toString} ({@code 1E+400}, {@code -0.0}).
+         *
+         * @throws NumberFormatException when it is none ({@code NaN}, {@code Infinity})
+         */
+        static JsonNumber parse(String literal) {
+            boolean negative = literal.startsWith("-");
+            int e = Math.max(literal.indexOf('e'), literal.indexOf('E'));
+            String mantissa = literal.substring(negative ? 1 : 0, e < 0 ? literal.length() : e);
+            java.math.BigInteger exponent = e < 0 ? java.math.BigInteger.ZERO
+                    : new java.math.BigInteger(literal.substring(e + 1));
+            int dot = mantissa.indexOf('.');
+            String digits = dot < 0 ? mantissa : mantissa.substring(0, dot) + mantissa.substring(dot + 1);
+            if (dot >= 0) {
+                exponent = exponent.subtract(java.math.BigInteger.valueOf(mantissa.length() - dot - 1L));
+            }
+            if (digits.isEmpty() || !digits.chars().allMatch(c -> c >= '0' && c <= '9')) {
+                throw new NumberFormatException("not a JSON number: " + literal);
+            }
+            int end = digits.length();
+            while (end > 1 && digits.charAt(end - 1) == '0') {
+                end--;
+            }
+            java.math.BigInteger unscaled = new java.math.BigInteger(digits.substring(0, end));
+            if (unscaled.signum() == 0) {
+                return ZERO;
+            }
+            return new JsonNumber(negative ? unscaled.negate() : unscaled,
+                    exponent.add(java.math.BigInteger.valueOf(digits.length() - (long) end)));
+        }
+
+        /** {@code value} exactly. */
+        static JsonNumber of(BigDecimal value) {
+            return parse(value.toString());
+        }
+
+        /**
+         * True when the fractional part is zero (JSON Schema 2020-12 validation 6.1.1's "integer"): the unscaled value has
+         * no trailing zeros, so only a non-negative exponent leaves none (zero is {@code 0 × 10^0}).
+         */
+        boolean isInteger() {
+            return exponent.signum() >= 0;
+        }
+
+        int signum() {
+            return unscaled.signum();
+        }
+
+        /** The value as a BigDecimal when its scale is a 32-bit int, or null. */
+        BigDecimal bigDecimal() {
+            java.math.BigInteger scale = exponent.negate();
+            return scale.bitLength() < 32 ? new BigDecimal(unscaled, scale.intValue()) : null;
+        }
+
+        /** Exactly: by sign, then by the power of ten of the leading digit, then digit by digit. */
+        @Override
+        public int compareTo(JsonNumber other) {
+            int sign = unscaled.signum();
+            if (sign != other.unscaled.signum()) {
+                return Integer.compare(sign, other.unscaled.signum());
+            }
+            java.math.BigInteger leading = exponent.add(java.math.BigInteger.valueOf(digits(unscaled)));
+            int magnitude = leading.compareTo(other.exponent.add(java.math.BigInteger.valueOf(digits(other.unscaled))));
+            if (magnitude == 0) {
+                // the same leading power of ten: the exponents differ by no more than the digit counts do
+                int shift = exponent.subtract(other.exponent).intValueExact();
+                java.math.BigInteger a = unscaled.abs();
+                java.math.BigInteger b = other.unscaled.abs();
+                magnitude = shift >= 0 ? a.multiply(java.math.BigInteger.TEN.pow(shift)).compareTo(b)
+                        : a.compareTo(b.multiply(java.math.BigInteger.TEN.pow(-shift)));
+            }
+            return sign * magnitude;
+        }
+
+        private static int digits(java.math.BigInteger value) {
+            return value.abs().toString().length();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof JsonNumber number && unscaled.equals(number.unscaled) && exponent.equals(number.exponent);
+        }
+
+        @Override
+        public int hashCode() {
+            return unscaled.hashCode() * 31 + exponent.hashCode();
+        }
+
+        /**
+         * A JSON number literal for the value: plain when its exponent is within 64 of the units ({@code 1796621440.5}),
+         * otherwise {@code <unscaled>e<exponent>} ({@code 1e999999999999}), which never expands an exponent's worth of
+         * zeros.
+         */
+        @Override
+        public String toString() {
+            return exponent.abs().compareTo(java.math.BigInteger.valueOf(64)) <= 0
+                    ? new BigDecimal(unscaled, -exponent.intValue()).toPlainString() : unscaled + "e" + exponent;
+        }
+
+        @Override
+        public int intValue() {
+            return (int) doubleValue();
+        }
+
+        @Override
+        public long longValue() {
+            return (long) doubleValue();
+        }
+
+        @Override
+        public float floatValue() {
+            return (float) doubleValue();
+        }
+
+        @Override
+        public double doubleValue() {
+            return Double.parseDouble(unscaled + "e" + exponent);
         }
     }
 
@@ -842,9 +1160,15 @@ public final class IndependentSdJwtVerifier {
      * reading of Appendix B); each component is then held to its own rule. Every IPv4address is a reg-name, so the host
      * is an IP-literal or a reg-name. ABNF strings match without case (RFC 5234 2.3), so "v" and the HEXDIG letters do.
      *
-     * @param host the host as written, brackets included; null when there is no authority
+     * @param host     the host as written, brackets included; null when there is no authority
+     * @param userinfo the userinfo before the host's '@', empty when nothing precedes it; null when there is no '@' (review
+     *                 round 10, RFC 9110 4.2.4); set only on a URI without a problem
      */
-    record Rfc3986(String scheme, String host, String problem) {
+    record Rfc3986(String scheme, String host, String problem, String userinfo) {
+
+        Rfc3986(String scheme, String host, String problem) {
+            this(scheme, host, problem, null);
+        }
 
         private static final Pattern SCHEME = Pattern.compile("[A-Za-z][A-Za-z0-9+\\-.]*");
         private static final Pattern IP_FUTURE = Pattern.compile("[vV][0-9A-Fa-f]+\\.[A-Za-z0-9\\-._~!$&'()*+,;=:]+");
@@ -872,6 +1196,7 @@ public final class IndependentSdJwtVerifier {
             String query = question < 0 ? null : beforeFragment.substring(question + 1);
             String path = question < 0 ? beforeFragment : beforeFragment.substring(0, question);
             String host = null;
+            String userinfo = null;
             if (path.startsWith("//")) {
                 int end = path.indexOf('/', 2);
                 String authority = end < 0 ? path.substring(2) : path.substring(2, end);
@@ -885,6 +1210,7 @@ public final class IndependentSdJwtVerifier {
                         return new Rfc3986(scheme, null, problem);
                     }
                     hostPort = authority.substring(at + 1);
+                    userinfo = authority.substring(0, at);
                 }
                 String port;
                 if (hostPort.startsWith("[")) {
@@ -931,7 +1257,7 @@ public final class IndependentSdJwtVerifier {
             if (problem == null && fragment != null) {
                 problem = component(fragment, ":@/?", "fragment", "fragment = *( pchar / \"/\" / \"?\" ) (RFC 3986 3.5)");
             }
-            return new Rfc3986(scheme, host, problem);
+            return new Rfc3986(scheme, host, problem, problem == null ? userinfo : null);
         }
 
         /**
@@ -1138,11 +1464,27 @@ public final class IndependentSdJwtVerifier {
             this.disclosures = List.copyOf(disclosures);
             this.structureProblems = List.copyOf(structureProblems);
             String[] jws = issuerJws.split("\\.", -1);
+            byte[] headerBytes;
+            byte[] payloadBytes;
             try {
-                this.header = base64UrlJson(jws[0]);
-                this.payload = base64UrlJson(jws[1]);
+                headerBytes = Base64.getUrlDecoder().decode(jws[0]);
+                payloadBytes = Base64.getUrlDecoder().decode(jws[1]);
             } catch (RuntimeException e) {
-                throw new IllegalArgumentException("the issuer JWS header or payload is not base64url JSON: " + describe(e), e);
+                throw new IllegalArgumentException("the issuer JWS header or payload is not base64url: " + describe(e), e);
+            }
+            // review round 10: both are read strictly before anything else reads them (RFC 7515 5.2 step 3, RFC 7519 7.2
+            // step 10); either one that is no JSON object stops the verification at sdjwt.signature:notJson
+            List<String> notJson = new ArrayList<>();
+            this.header = jsonObject(headerBytes, "the issuer JWS header", JOSE_HEADER_RULE, notJson);
+            this.payload = jsonObject(payloadBytes, "the issuer JWS payload", CLAIMS_RULE, notJson);
+            if (!notJson.isEmpty()) {
+                List<VerificationReport.Problem> problems = new ArrayList<>();
+                String parts = jwsPartsProblem(jws);
+                if (parts != null) {
+                    problems.add(new VerificationReport.Problem("notBase64url", "in the issuer JWS, " + parts));
+                }
+                problems.add(new VerificationReport.Problem("notJson", String.join("; ", notJson)));
+                throw new IssuerJwsNotJson(problems);
             }
         }
 
@@ -1689,6 +2031,24 @@ public final class IndependentSdJwtVerifier {
          * {@link #MAX_PROVISIONAL_RSA_BITS} (review round 9), or one no key the JDK makes has, throws, which fails the
          * check with {@code error}, never a pass.
          */
+        /**
+         * The modulus length, in bits, of the provisional RSA key for {@code certificate}: its signatureValue's length
+         * (RFC 8017 8.1.1), at most {@link #MAX_PROVISIONAL_RSA_BITS}, read without making a key so the cap's boundary is
+         * tested exactly (review round 10).
+         *
+         * @throws IllegalStateException when the signatureValue is longer than the cap
+         */
+        static int provisionalRsaBits(X509Certificate certificate) {
+            int modulusBits = certificate.getSignature().length * 8;
+            if (modulusBits > MAX_PROVISIONAL_RSA_BITS) {
+                throw new IllegalStateException("no provisional key for the x5c certificate " + certificate
+                        .getSubjectX500Principal() + ": its " + modulusBits + "-bit RSA signatureValue is above the "
+                        + MAX_PROVISIONAL_RSA_BITS + "-bit cap (RFC 8017 8.1.1: the signature is as long as the modulus, and "
+                        + "nothing has authenticated this one yet), so the unanchored path cannot be processed");
+            }
+            return modulusBits;
+        }
+
         private static KeyPair provisionalKey(X509Certificate certificate) {
             String signatureAlgorithm = certificate.getSigAlgName();
             String upper = signatureAlgorithm.toUpperCase(java.util.Locale.ROOT);
@@ -1698,13 +2058,7 @@ public final class IndependentSdJwtVerifier {
                 throw new IllegalStateException("no provisional key for an x5c certificate signed with "
                         + signatureAlgorithm + ": the unanchored path cannot be processed");
             }
-            int modulusBits = family.equals("RSA") ? certificate.getSignature().length * 8 : 0;
-            if (modulusBits > MAX_PROVISIONAL_RSA_BITS) {
-                throw new IllegalStateException("no provisional key for the x5c certificate " + certificate
-                        .getSubjectX500Principal() + ": its " + modulusBits + "-bit RSA signatureValue is above the "
-                        + MAX_PROVISIONAL_RSA_BITS + "-bit cap (RFC 8017 8.1.1: the signature is as long as the modulus, and "
-                        + "nothing has authenticated this one yet), so the unanchored path cannot be processed");
-            }
+            int modulusBits = family.equals("RSA") ? provisionalRsaBits(certificate) : 0;
             String name = family.equals("RSA") ? "RSA-" + modulusBits : family;
             return PROVISIONAL_KEYS.computeIfAbsent(name, key -> {
                 try {
@@ -2580,7 +2934,8 @@ public final class IndependentSdJwtVerifier {
          * The code the verifier's own reading gives Multipaz's "cnf does not contain 'jwk'": {@code kidOnly} for a kid,
          * {@code holderKeyUnresolvable} for neither jwk nor kid. Multipaz 0.102.0 emits it only when
          * {@code cnf.containsKey("jwk")} is false on the issuer-signed payload, the same test {@link #holderKey()} makes
-         * with {@code has("jwk")} on the same bytes (org.json refuses a duplicate key before Multipaz is asked), so a
+         * with {@code has("jwk")} on the same bytes (the strict reader refuses a duplicate key, {@code
+         * sdjwt.signature:notJson}, before Multipaz is asked), so a
          * {@code cnf} with a {@code jwk} member never reaches here (review round 4 removed that dead branch).
          */
         private String cnfWithoutJwkCode() {
@@ -2802,17 +3157,21 @@ public final class IndependentSdJwtVerifier {
          * round 8: they are read from the processed payload, as RFC 9901 7.1 step 6 says ("Check that the SD-JWT is valid
          * using claims such as nbf, exp, and aud in the processed payload, if present"), because SD-JWT VC -28 2.2.2.3
          * lets iat be disclosed; a disclosed nbf or exp is sdjwt.disclosures:notDisclosable as well. A NumericDate may be
-         * fractional (RFC 7519 2) and is compared exactly, so an integer date is held as before.
+         * fractional (RFC 7519 2) and is compared exactly, so an integer date is held as before; review round 10: of any
+         * exponent ({@link JsonNumber}). An {@code aud}, when present, is held to RFC 7519 4.1.3 ({@link #audience}).
+         *
+         * @param identity the value this verifier identifies itself with: the audience it asked its presentation for
+         *                 (RFC 9901 4.3), or null when it was given no presentation and so has none
          */
-        String validity(Problems problems, Instant at) {
+        String validity(Problems problems, Instant at, String identity) {
             JSONObject claims = processedClaims();
             String source = processed != null ? "read from the processed payload (RFC 9901 7.1 step 6)"
                     : "read from the Issuer-signed payload: Multipaz could not process the disclosures (sdjwt.disclosures)";
-            BigDecimal now = seconds(at);
-            BigDecimal skewed = now.add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS));
-            BigDecimal iat = dateClaim(problems, claims, "iat", source);
-            BigDecimal nbf = dateClaim(problems, claims, "nbf", source);
-            BigDecimal exp = dateClaim(problems, claims, "exp", source);
+            JsonNumber now = JsonNumber.of(seconds(at));
+            JsonNumber skewed = JsonNumber.of(seconds(at).add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS)));
+            JsonNumber iat = dateClaim(problems, claims, "iat", source);
+            JsonNumber nbf = dateClaim(problems, claims, "nbf", source);
+            JsonNumber exp = dateClaim(problems, claims, "exp", source);
             if (iat != null && iat.compareTo(skewed) > 0) {
                 problems.add("iatFuture", "iat " + date(iat) + " is more than " + CLOCK_SKEW_SECONDS
                         + "s after the verification time " + at + "; " + source);
@@ -2829,20 +3188,76 @@ public final class IndependentSdJwtVerifier {
             if (nbf != null && exp != null && exp.compareTo(nbf) <= 0) {
                 problems.add("expBeforeNbf", "exp " + date(exp) + " is not after nbf " + date(nbf) + "; " + source);
             }
-            return "at " + at + ": iat " + plain(iat) + ", nbf " + plain(nbf) + ", exp " + plain(exp) + ", " + source;
+            String aud = claims.has("aud") ? audience(problems, claims.opt("aud"), identity, source) : "no aud";
+            return "at " + at + ": iat " + iat + ", nbf " + nbf + ", exp " + exp + ", " + aud + ", " + source;
         }
 
-        /** The payload Multipaz processed the disclosures into, or the Issuer-signed payload when it could not. */
+        /**
+         * The JWT {@code aud} (review round 10). RFC 7519 4.1.3: "Each principal intended to process the JWT MUST identify
+         * itself with a value in the audience claim. If the principal processing the claim does not identify itself with
+         * a value in the "aud" claim when this claim is present, then the JWT MUST be rejected. In the general case, the
+         * "aud" value is an array of case-sensitive strings, each containing a StringOrURI value. In the special case
+         * when the JWT has one audience, the "aud" value MAY be a single case-sensitive string containing a StringOrURI
+         * value"; RFC 7519 2: a StringOrURI is "A JSON string value, with the additional requirement that while arbitrary
+         * string values MAY be used, any value containing a ":" character MUST be a URI [RFC3986]", compared "as
+         * case-sensitive strings with no transformations or canonicalizations applied". RFC 9901 7.1 step 6 checks it in
+         * the processed payload, where 9.7 lets an issuer make the array's entries disclosable; SD-JWT VC -28 2.2.2.3
+         * lets an SD-JWT VC "use any claim registered in the "JSON Web Token Claims" registry". A value of another type
+         * is {@code audInvalid}, declarable like the other shape rules; a verifier that is not among the values is
+         * {@code audMismatch}, never declarable, because RFC 7519 has it reject the credential.
+         */
+        private static String audience(Problems problems, Object aud, String identity, String source) {
+            List<String> values = new ArrayList<>();
+            List<String> invalid = new ArrayList<>();
+            for (Object member : aud instanceof JSONArray array ? array : List.of(aud)) {
+                if (!(member instanceof String value)) {
+                    invalid.add(JSONObject.NULL.equals(member) ? "null" : JSONObject.valueToString(member));
+                    continue;
+                }
+                values.add(value);
+                String uri = value.indexOf(':') < 0 ? null : Rfc3986.parse(value).problem();
+                if (uri != null) {
+                    invalid.add("\"" + value + "\", which holds a ':' and " + uri);
+                }
+            }
+            String shown = JSONObject.NULL.equals(aud) ? "null" : JSONObject.valueToString(aud);
+            if (!invalid.isEmpty()) {
+                problems.add("audInvalid", "aud " + shown + " is no StringOrURI or array of them: " + String.join(", ",
+                        invalid) + " (RFC 7519 4.1.3: the \"aud\" value is \"an array of case-sensitive strings, each "
+                        + "containing a StringOrURI value\" or \"a single case-sensitive string containing a StringOrURI "
+                        + "value\"; RFC 7519 2: \"any value containing a \":\" character MUST be a URI [RFC3986]\"); " + source);
+            }
+            if (identity == null || !values.contains(identity)) {
+                problems.add("audMismatch", "aud " + shown + (identity == null ? " is present, and this verifier was given "
+                        + "no presentation, so it identifies itself with no audience" : " does not name this verifier ("
+                        + identity + ", the audience of its presentation request)") + ": RFC 7519 4.1.3: \"If the "
+                        + "principal processing the claim does not identify itself with a value in the \"aud\" claim when "
+                        + "this claim is present, then the JWT MUST be rejected\"; RFC 9901 7.1 step 6 holds it in the "
+                        + "processed payload; " + source);
+            }
+            return "aud " + shown;
+        }
+
+        /**
+         * The payload Multipaz processed the disclosures into, or the Issuer-signed payload when it could not. Review
+         * round 10: Multipaz's output is read by the strict reader too, so a number keeps its exact value; only when
+         * Multipaz took a disclosure the strict reader refused (sdjwt.disclosures:notDisclosure, never declarable) does
+         * its output need org.json.
+         */
         private JSONObject processedClaims() {
-            return processed == null ? payload : new JSONObject(processed.toString());
+            if (processed == null) {
+                return payload;
+            }
+            String json = processed.toString();
+            try {
+                return (JSONObject) Rfc8259.read(json);
+            } catch (IllegalArgumentException e) {
+                return new JSONObject(json);
+            }
         }
 
-        private static String plain(BigDecimal value) {
-            return value == null ? "null" : value.toPlainString();
-        }
-
-        private static BigDecimal dateClaim(Problems problems, JSONObject claims, String name, String source) {
-            BigDecimal value = numericDate(claims, name);
+        private static JsonNumber dateClaim(Problems problems, JSONObject claims, String name, String source) {
+            JsonNumber value = numericDate(claims, name);
             if (value == null && claims.has(name)) {
                 problems.add(name + "NotNumber", name + " is not a numeric date: " + claims.get(name) + " (RFC 7519 2: "
                         + "\"A JSON numeric value\"); " + source);
@@ -2855,14 +3270,19 @@ public final class IndependentSdJwtVerifier {
          * "MUST specify a String value" ({@code uriMissing} when absent, {@code uriInvalid} when not a string) and "MUST
          * be a URI conforming to [RFC3986]" ({@code uriInvalid}, review rounds 8 and 9); that it uses https is this gate's
          * own rule ({@code uriNotHttps}): -21 6.2 asks for no scheme, and 11 secures the list by its signature. The idx
-         * "MUST specify a non-negative Integer", read exactly as written (review round 9).
+         * "MUST specify a non-negative Integer", read exactly as written (review round 9), of any exponent (review round
+         * 10). Review round 10: a present status that is no object, {@code null} included, is {@code notObject}; only an
+         * absent one is "no status entry". An http(s) uri with userinfo is {@code uriUserinfo}, this gate's policy.
          */
         String status(Problems problems) {
-            if (payload.opt("status") == null || payload.isNull("status")) {
+            if (!payload.has("status")) {
                 return "no status entry";
             }
             if (!(payload.get("status") instanceof JSONObject status)) {
-                problems.add("notObject", "status is not a JSON object: " + payload.get("status"));
+                problems.add("notObject", "status is " + (payload.isNull("status") ? "null" : JSONObject.valueToString(
+                        payload.get("status"))) + ", not a JSON object: Token Status List -21 6.2: \"status: REQUIRED. The "
+                        + "status (status) claim MUST specify a JSON Object that contains at least one reference to a status "
+                        + "mechanism\"; only an absent status is the OPTIONAL case (SD-JWT VC -28 2.2.2.3)");
                 return null;
             }
             if (!(status.opt("status_list") instanceof JSONObject list)) {
@@ -2870,9 +3290,9 @@ public final class IndependentSdJwtVerifier {
                 return null;
             }
             Object rawIndex = list.opt("idx");
-            BigDecimal index = jsonNumber(list, "idx");
+            JsonNumber index = jsonNumber(list, "idx");
             String integer = "Token Status List -21 6.2: \"The idx (index) claim MUST specify a non-negative Integer\"";
-            if (index == null || index.stripTrailingZeros().scale() > 0) {
+            if (index == null || !index.isInteger()) {
                 problems.add("idxNotInteger", "status_list.idx is not an integer: " + (rawIndex == null ? "absent"
                         : JSONObject.valueToString(rawIndex)) + " (" + integer + "; RFC 8259 6 has one number type, and an "
                         + "integer is a number with a zero fractional part, read here exactly as written, as JSON Schema "
@@ -2898,10 +3318,24 @@ public final class IndependentSdJwtVerifier {
             String invalid = uriProblem(uri);
             if (invalid != null) {
                 problems.add("uriInvalid", "status_list.uri \"" + uri + "\" " + invalid);
-            } else if (!"https".equalsIgnoreCase(Rfc3986.parse(uri).scheme())) {
+                return where + ", uri " + uri;
+            }
+            Rfc3986 parsed = Rfc3986.parse(uri);
+            String scheme = parsed.scheme().toLowerCase(java.util.Locale.ROOT);
+            if (!"https".equals(scheme)) {
                 problems.add("uriNotHttps", "status_list.uri " + uri + " is not https: this gate's rule, so a wallet "
                         + "fetches the list from an authenticated host (Token Status List -21 6.2 asks only for an RFC 3986 "
                         + "URI)");
+            }
+            if (parsed.userinfo() != null && ("https".equals(scheme) || "http".equals(scheme))) {
+                // review round 10: valid RFC 3986 (3.2.1), so not uriInvalid; refused as x5c.san:issUserinfo refuses an iss
+                problems.add("uriUserinfo", "status_list.uri " + uri + " carries userinfo before its host: RFC 9110 4.2.4: "
+                        + "\"A sender MUST NOT generate the userinfo subcomponent (and its \"@\" delimiter) when an \"http\" "
+                        + "or \"https\" URI reference is generated within a message as a target URI or field value\", and "
+                        + "\"Before making use of an \"http\" or \"https\" URI reference received from an untrusted source, a "
+                        + "recipient SHOULD parse for userinfo and treat its presence as an error; it is likely being used "
+                        + "to obscure the authority for the sake of phishing attacks\". This gate's policy takes the SHOULD, "
+                        + "as x5c.san:issUserinfo does for iss; the uri is still RFC 3986 syntax (3.2.1)");
             }
             return where + ", uri " + uri;
         }
@@ -2957,18 +3391,22 @@ public final class IndependentSdJwtVerifier {
             int last = presentation.lastIndexOf('~');
             String kbJwt = presentation.substring(last + 1);
             String[] segments = kbJwt.split("\\.", -1);
-            JSONObject kbHeader;
-            JSONObject claims;
+            byte[] headerBytes;
+            byte[] claimsBytes;
             try {
                 if (last < 0 || segments.length != 3) {
                     throw new IllegalArgumentException("the last segment is not a compact JWS");
                 }
-                kbHeader = base64UrlJson(segments[0]);
-                claims = base64UrlJson(segments[1]);
+                headerBytes = Base64.getUrlDecoder().decode(segments[0]);
+                claimsBytes = Base64.getUrlDecoder().decode(segments[1]);
             } catch (RuntimeException e) {
                 problems.add("notPresentation", "the presentation is not <credential>~<kb+jwt>: " + describe(e));
                 return null;
             }
+            // review round 10: read strictly before anything else reads them (RFC 7515 5.2 step 3, RFC 7519 7.2 step 10)
+            List<String> notJson = new ArrayList<>();
+            JSONObject kbHeader = jsonObject(headerBytes, "the KB-JWT header", JOSE_HEADER_RULE, notJson);
+            JSONObject claims = jsonObject(claimsBytes, "the KB-JWT payload", CLAIMS_RULE, notJson);
             String credentialPart = presentation.substring(0, last + 1);
             if (!credentialPart.equals(text)) {
                 problems.add("notThisCredential", "the presentation's issuer part is not this credential with every "
@@ -2977,6 +3415,13 @@ public final class IndependentSdJwtVerifier {
             String parts = jwsPartsProblem(segments);
             if (parts != null) {
                 problems.add("notBase64url", "in the KB-JWT, " + parts);
+            }
+            if (!notJson.isEmpty()) {
+                problems.add("notJson", String.join("; ", notJson) + ": the KB-JWT is refused unread (RFC 9901 7.3 step "
+                        + "5.c: \"Validate the signature over the Key Binding JWT per Section 5.2 of [RFC7515]\", and 5.h "
+                        + "per [RFC7519]; \"If any step fails, the presentation is not valid and processing MUST be "
+                        + "aborted\")");
+                return null;
             }
             String crit = critProblem(kbHeader);
             if (crit != null) {
@@ -2988,15 +3433,16 @@ public final class IndependentSdJwtVerifier {
             if (!ALLOWED_ALGS.contains(String.valueOf(kbHeader.opt("alg")))) {
                 problems.add("alg", "the KB-JWT alg " + kbHeader.opt("alg") + " is not one of " + ALLOWED_ALGS);
             }
-            BigDecimal iat = numericDate(claims, "iat");
-            // review round 9: both bounds exact, to the nanosecond (the lower one was floored to the second)
+            JsonNumber iat = numericDate(claims, "iat");
+            // review round 9: both bounds exact, to the nanosecond (the lower one was floored to the second); review
+            // round 10: an iat of any exponent compared exactly (JsonNumber)
             BigDecimal earliest = seconds(at).subtract(seconds(maxAge));
             BigDecimal latest = seconds(at).add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS));
             if (iat == null) {
                 problems.add("iatMissing", "the KB-JWT carries no numeric iat");
-            } else if (iat.compareTo(latest) > 0) {
+            } else if (iat.compareTo(JsonNumber.of(latest)) > 0) {
                 problems.add("iatFuture", "the KB-JWT iat " + date(iat) + " is after " + at);
-            } else if (iat.compareTo(earliest) < 0) {
+            } else if (iat.compareTo(JsonNumber.of(earliest)) < 0) {
                 problems.add("iatTooOld", "the KB-JWT iat " + date(iat) + " is more than " + maxAge
                         + " before " + at + ": a replayed presentation");
             }
@@ -3060,7 +3506,7 @@ public final class IndependentSdJwtVerifier {
                         + "0.102.0 reads aud only as one";
             } else if (iat != null && !(claims.opt("iat") instanceof Integer || claims.opt("iat") instanceof Long)) {
                 // review round 8: Multipaz 0.102.0 reads the KB-JWT iat with toLong (NumberFormatException on 1.5)
-                multipazNote = "SdJwtKb.verify not run: the KB-JWT iat " + iat.toPlainString() + " is not written as an "
+                multipazNote = "SdJwtKb.verify not run: the KB-JWT iat " + iat + " is not written as an "
                         + "integer, which RFC 7519 2 allows (\"non-integer values can be represented\") and Multipaz "
                         + "0.102.0 cannot read (a recorded deviation); the checks above cover what it would";
             } else {

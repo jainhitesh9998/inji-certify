@@ -50,8 +50,12 @@ clear claim (`sdjwt.disclosures:notDisclosable`, reported beside its clear copy 
 reference to its digest, review round 7), an `iss` the
 leaf does not bind (`x5c.san:issMismatch`), a `crit` header the verifier cannot process (`sdjwt.signature:crit`,
 `sdjwt.kb:crit`, RFC 7515 4.1.11) or a JWS part that is no unpadded base64url (`sdjwt.signature:notBase64url`,
-`sdjwt.kb:notBase64url`, RFC 7515 5.2; both review round 9), may be declared by any sidecar: these are the twenty-one
-codes of `IndependentSdJwtVerifier.NEVER_DECLARABLE`. The keymanager samples' `x5c.anchor:noAnchorSupplied` stands for the trust
+`sdjwt.kb:notBase64url`, RFC 7515 5.2; both review round 9), a JWS header or payload that is no strict UTF-8 JSON
+object (`sdjwt.signature:notJson`, `sdjwt.kb:notJson`, RFC 7515 5.2 step 3 and RFC 7519 7.2 step 10), a Disclosure that
+is no array of a string salt, a string claim name and a value (`sdjwt.disclosures:notDisclosure`,
+`sdjwt.disclosures:saltNotString`, `sdjwt.disclosures:nameNotString`, RFC 9901 7.1 step 3.c.ii.1) or an `aud` that does
+not name the verifier (`sdjwt.validity:audMismatch`, RFC 7519 4.1.3; all review round 10), may be declared by any
+sidecar: these are the twenty-seven codes of `IndependentSdJwtVerifier.NEVER_DECLARABLE`. The keymanager samples' `x5c.anchor:noAnchorSupplied` stands for the trust
 decision alone: without an anchor the verifier still runs JDK PKIX over every `x5c` certificate, the topmost under a
 provisional anchor (review round 6), and those samples' single leaf passes it, so their declared gaps are unchanged. The
 `flipped-signature` mutation still reports `sdjwt.signature:invalid`: it is held to that `.expect` code, never declared.

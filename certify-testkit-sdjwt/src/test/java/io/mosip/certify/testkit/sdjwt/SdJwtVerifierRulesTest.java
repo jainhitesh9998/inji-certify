@@ -40,6 +40,7 @@ import static io.mosip.certify.testkit.sdjwt.IndependentSdJwtVerifier.CHECK_LEAF
 import static io.mosip.certify.testkit.sdjwt.IndependentSdJwtVerifier.CHECK_MULTIPAZ;
 import static io.mosip.certify.testkit.sdjwt.IndependentSdJwtVerifier.CHECK_SIGNATURE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -2475,12 +2476,15 @@ class SdJwtVerifierRulesTest {
         for (String valid : List.of("https://[v1.fe]/list", "https://[V1F.a:b!~]/list", "https://[::ffff:192.0.2.1]/list",
                 "https://[2001:db8::]/list", "https://[::]/list", "https://[1:2:3:4:5:6:7:8]/list",
                 "https://[1:2:3:4:5:6:1.2.3.4]/list", "https://[1::2:3:4:5:6:7]/list", "https://[FFFF::abcd]/list",
-                "https://host:/list", "https://%65xample.org/list", "https://user@host:8443/list",
-                "https://u%40:p;=@host/list", "https://host?x", "https://host", "https://host/a?b=c/d?e#f/g?h",
+                "https://host:/list", "https://%65xample.org/list", "https://host?x", "https://host",
+                "https://host/a?b=c/d?e#f/g?h",
                 "https://host/l#", "https://999.1.1.1/list", "https://192.0.2.1:443/list",
                 "https://host/!$&'()*+,;=:@-._~%2F", "HTTPS://Host/List")) {
             uris.put(valid, List.of());
         }
+        // review round 10: valid RFC 3986 userinfo (3.2.1), refused in an http(s) uri by RFC 9110 4.2.4's SHOULD
+        uris.put("https://user@host:8443/list", List.of("sdjwt.status:uriUserinfo"));
+        uris.put("https://u%40:p;=@host/list", List.of("sdjwt.status:uriUserinfo"));
         uris.put("http://[v1.fe]/list", List.of("sdjwt.status:uriNotHttps"));
         uris.put("a+b-c.d:opaque/path?q#f", List.of("sdjwt.status:uriNotHttps")); // path-rootless (3.3)
         uris.put("urn:/x", List.of("sdjwt.status:uriNotHttps")); // path-absolute
@@ -2553,6 +2557,11 @@ class SdJwtVerifierRulesTest {
         invalid.put("[\"a\\", "an escape");
         invalid.put("[\"\\u12G4\"]", "four hex digits");
         invalid.put("[\"\\u12\"]", "four hex digits");
+        // review round 10, nit 8: the text ends inside the escape, at each of its four digits
+        invalid.put("\"\\u", "four hex digits");
+        invalid.put("[\"\\u12", "four hex digits");
+        invalid.put("\"\\u123", "four hex digits");
+        invalid.put("\"\\u1234", "the closing quotation mark");
         invalid.put("[\"\\u\uFF11\uFF12\uFF13\uFF14\"]", "four hex digits"); // HEXDIG is ASCII
         invalid.put("[\"a\u0001\"]", "control character");
         invalid.put("[\"a\u001f\"]", "control character");
@@ -2591,14 +2600,16 @@ class SdJwtVerifierRulesTest {
         SdJwtFixture fixture = new SdJwtFixture();
         Map<String, List<String>> cases = new LinkedHashMap<>();
         for (String integer : List.of("3", "0", "-0", "3e0", "3E+0", "3.0", "30e-1", "3E2", "18446744073709551616",
-                "1e400")) {
+                "1e400", /* review round 10, nit 9: beyond BigDecimal's 32-bit scale */ "1e999999999999",
+                "1E+999999999999", "0e999999999999", "-0e999999999999", "0e-999999999999", "1.50e1", "1e2147483648")) {
             cases.put(integer, List.of());
         }
         for (String fraction : List.of("3.0000000000000001", "-1e-400", "1.5", "1e-400", "\"3\"", "true", "null",
-                "[3]")) {
+                "[3]", /* review round 10: org.json read this one as the double 0.0, an integer */ "1e-999999999999",
+                "15e-1", "1.5e-999999999999")) {
             cases.put(fraction, List.of("sdjwt.status:idxNotInteger"));
         }
-        for (String negative : List.of("-3", "-18446744073709551616", "-3.0", "-1e400")) {
+        for (String negative : List.of("-3", "-18446744073709551616", "-3.0", "-1e400", "-1e999999999999")) {
             cases.put(negative, List.of("sdjwt.status:idxNegative"));
         }
         for (Map.Entry<String, List<String>> entry : cases.entrySet()) {
@@ -2943,6 +2954,461 @@ class SdJwtVerifierRulesTest {
             assertEquals(List.of("x5c.anchor:error"), failures(report), report.toString());
             assertProblem(report, IndependentSdJwtVerifier.CHECK_ANCHOR, "error", "8192-bit cap", "the cap is named");
         }
+        // review round 10, nit 7: the cap's boundary, exactly, read without making a key
+        assertEquals(8192, IndependentSdJwtVerifier.Doc.provisionalRsaBits(withSignature(top, new byte[1024])));
+        assertEquals(2048, IndependentSdJwtVerifier.Doc.provisionalRsaBits(withSignature(top, new byte[256])));
+        X509Certificate above = withSignature(top, new byte[1025]);
+        IllegalStateException refused = assertThrows(IllegalStateException.class,
+                () -> IndependentSdJwtVerifier.Doc.provisionalRsaBits(above));
+        assertTrue(refused.getMessage().contains("its 8200-bit RSA signatureValue is above the 8192-bit cap"),
+                refused.getMessage());
+    }
+
+    // ---- review round 10 -----------------------------------------------------------------------------------------
+
+    /** A JSON text's bytes, malformed or not, to splice into a JWS part. */
+    record Form(String label, byte[] bytes, String reason) {
+        Form(String label, String text, String reason) {
+            this(label, text.getBytes(StandardCharsets.UTF_8), reason);
+        }
+    }
+
+    /** {@code json}, an object, with {@code member} spliced in just before its closing brace. */
+    static byte[] splice(String json, byte[] member) {
+        return concat(json.substring(0, json.length() - 1).getBytes(StandardCharsets.UTF_8), member,
+                "}".getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** What makes a JWS part's bytes no JSON object, each spliced in as an extra member, with the reason reported. */
+    static List<Form> lenientMembers() {
+        byte[] utf8 = ",\"foo\":\"a".getBytes(StandardCharsets.UTF_8);
+        byte[] end = "b\"".getBytes(StandardCharsets.UTF_8);
+        return List.of(new Form("an unquoted token", ",\"foo\":bar", "no RFC 8259 JSON object"),
+                new Form("single quotes", ",'foo':'bar'", "no RFC 8259 JSON object"),
+                new Form("a leading zero", ",\"foo\":01", "no RFC 8259 JSON object"),
+                new Form("a trailing comma", ",\"foo\":1,", "no RFC 8259 JSON object"),
+                new Form("a comment", ",\"foo\":1/*c*/", "no RFC 8259 JSON object"),
+                new Form("a repeated member name", ",\"foo\":1,\"foo\":1", "is already a member of its object"),
+                new Form("a 0xFF byte", concat(utf8, new byte[] {(byte) 0xFF}, end), "no UTF-8 byte sequence"),
+                new Form("an overlong '/'", concat(utf8, new byte[] {(byte) 0xC0, (byte) 0xAF}, end),
+                        "no UTF-8 byte sequence"),
+                new Form("a UTF-8-encoded surrogate", concat(utf8, new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80}, end),
+                        "no UTF-8 byte sequence"),
+                new Form("a truncated sequence", concat(utf8, new byte[] {(byte) 0xE2, (byte) 0x82}, end),
+                        "no UTF-8 byte sequence"));
+    }
+
+    /** Whole JWS parts that are a JSON value but not an object. */
+    static List<Form> notObjects() {
+        return List.of(new Form("an array", "[]", "are a JSON array, not an object"),
+                new Form("a string", "\"x\"", "are a JSON string, not an object"),
+                new Form("a boolean", "true", "are a JSON boolean, not an object"),
+                new Form("null", "null", "are a JSON null, not an object"),
+                new Form("a number", "5", "are a JSON number, not an object"));
+    }
+
+    /** Every check of a report stopped at {@code sdjwt.signature} with {@code codes}. */
+    static List<String> stoppedAtTheSignature(String... codes) {
+        List<String> stopped = new ArrayList<>();
+        for (String name : IndependentSdJwtVerifier.CHECKS) {
+            if (name.equals(CHECK_SIGNATURE)) {
+                for (String code : codes) {
+                    stopped.add(name + ":" + code);
+                }
+            } else {
+                stopped.add(name + ":" + IndependentSdJwtVerifier.NOT_RUN);
+            }
+        }
+        return stopped.stream().sorted().toList();
+    }
+
+    /**
+     * Review round 10, finding 1 (major), the owner's decision of 2026-12-07 ("spec compliance is important"): the
+     * issuer JWS's and the KB-JWT's header and payload were read by org.json, which decodes UTF-8 with replacement and
+     * takes an unquoted token or a leading zero as a string, so on {@code 16fb6d89} {@code "foo":bar}, {@code "foo":01}
+     * and a 0xFF byte passed in all four with no problem. RFC 7515 5.2 step 3: "Verify that the resulting octet sequence
+     * is a UTF-8-encoded representation of a completely valid JSON object conforming to RFC 7159 [RFC7159]"; RFC 7519
+     * 7.2 step 10 says the same of the claims set. Each part is read by the verifier's own strict reader before anything
+     * else reads it: an issuer part that is no JSON object stops every check at {@code sdjwt.signature:notJson} (RFC
+     * 9901 7.1: "processing MUST be aborted"), a KB-JWT part fails {@code sdjwt.kb:notJson}; neither is declarable.
+     */
+    @Test
+    void everyJwsHeaderAndPayloadIsAStrictUtf8JsonObject() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String x5c = SdJwtFixture.certificateBase64(fixture.leaf);
+        String header = "{\"typ\":\"dc+sd-jwt\",\"alg\":\"ES256\",\"x5c\":[\"" + x5c + "\"]}";
+        String payload = fixture.claims().toString();
+        java.security.PrivateKey issuer = fixture.issuerKey.getPrivate();
+        String credential = fixture.credential();
+        java.security.PrivateKey holder = fixture.holder.toECPrivateKey();
+        String kbHeader = "{\"typ\":\"kb+jwt\",\"alg\":\"ES256\"}";
+        String kbClaims = kbClaims(credential);
+        Map<String, Form> parts = new LinkedHashMap<>();
+        for (Form form : lenientMembers()) {
+            parts.put("header, " + form.label(), new Form("header", splice(header, form.bytes()), form.reason()));
+            parts.put("payload, " + form.label(), new Form("payload", splice(payload, form.bytes()), form.reason()));
+            parts.put("KB header, " + form.label(), new Form("KB header", splice(kbHeader, form.bytes()), form.reason()));
+            parts.put("KB payload, " + form.label(), new Form("KB payload", splice(kbClaims, form.bytes()), form.reason()));
+        }
+        for (Form form : notObjects()) {
+            for (String part : List.of("header", "payload", "KB header", "KB payload")) {
+                parts.put(part + ", " + form.label(), new Form(part, form.bytes(), form.reason()));
+            }
+        }
+        for (Map.Entry<String, Form> entry : parts.entrySet()) {
+            Form part = entry.getValue();
+            String encoded = SdJwtFixture.base64Url(part.bytes());
+            switch (part.label()) {
+                case "header", "payload" -> {
+                    boolean isHeader = part.label().equals("header");
+                    String signed = signSegments(isHeader ? encoded : b64(header), isHeader ? b64(payload) : encoded,
+                            issuer) + "~";
+                    VerificationReport report = verifier.verify(signed, fixture.holder, Optional.of(fixture.ca),
+                            Optional.of(kb(signed, signSegments(b64(kbHeader), b64(kbClaims(signed)), holder))), at,
+                            Options.strict());
+                    assertEquals(stoppedAtTheSignature("notJson"), failures(report), entry.getKey() + ": " + report);
+                    assertProblem(report, CHECK_SIGNATURE, "notJson", "the issuer JWS " + part.label() + "'s bytes ",
+                            entry.getKey());
+                    assertProblem(report, CHECK_SIGNATURE, "notJson", part.reason(), entry.getKey());
+                    assertProblem(report, CHECK_SIGNATURE, "notJson", isHeader ? "RFC 7515 5.2 step 3"
+                            : "RFC 7519 7.2 step 10", "the clause is quoted: " + entry.getKey());
+                    assertProblem(report, CHECK_KB, IndependentSdJwtVerifier.NOT_RUN, "processing MUST be aborted",
+                            "nothing else reads it: " + entry.getKey());
+                }
+                default -> {
+                    boolean isHeader = part.label().equals("KB header");
+                    String kbJwt = signSegments(isHeader ? encoded : b64(kbHeader), isHeader ? b64(kbClaims) : encoded,
+                            holder);
+                    VerificationReport report = verifier.verify(credential, fixture.holder, Optional.of(fixture.ca),
+                            Optional.of(kb(credential, kbJwt)), at, Options.strict());
+                    assertEquals(List.of("sdjwt.kb:notJson"), failures(report), entry.getKey() + ": " + report);
+                    assertProblem(report, CHECK_KB, "notJson", "the KB-JWT " + (isHeader ? "header" : "payload")
+                            + "'s bytes ", entry.getKey());
+                    assertProblem(report, CHECK_KB, "notJson", part.reason(), entry.getKey());
+                    assertProblem(report, CHECK_KB, "notJson", isHeader ? "RFC 7515 5.2 step 3" : "RFC 7519 7.2 step 10",
+                            "the clause is quoted: " + entry.getKey());
+                }
+            }
+        }
+        // both issuer parts at once: one problem naming both; beside a padded part, both codes
+        byte[] ff = lenientMembers().get(6).bytes();
+        VerificationReport both = verifier.verify(signSegments(SdJwtFixture.base64Url(splice(header, ff)),
+                SdJwtFixture.base64Url(splice(payload, ",\"foo\":bar".getBytes(StandardCharsets.UTF_8))), issuer) + "~",
+                fixture.holder, Optional.of(fixture.ca), Optional.empty(), at, Options.strict());
+        assertEquals(stoppedAtTheSignature("notJson"), failures(both), both.toString());
+        assertProblem(both, CHECK_SIGNATURE, "notJson", "the issuer JWS header's bytes are no UTF-8 byte sequence", "1");
+        assertProblem(both, CHECK_SIGNATURE, "notJson", "; the issuer JWS payload's bytes are no RFC 8259 JSON object",
+                "2");
+        VerificationReport padded = verifier.verify(signSegments(padded(b64(paddable(header))), SdJwtFixture.base64Url(
+                splice(payload, ff)), issuer) + "~", fixture.holder, Optional.of(fixture.ca), Optional.empty(), at,
+                Options.strict());
+        assertEquals(stoppedAtTheSignature("notBase64url", "notJson"), failures(padded), padded.toString());
+        assertEquals(List.of("notBase64url", "notJson"), kbCodes(fixture, credential, kb(credential, signSegments(
+                padded(b64(paddable(kbHeader))), SdJwtFixture.base64Url(splice(kbClaims, ff)), holder)), Options.strict()));
+        // strict is not narrow: RFC 8259 whitespace, escapes and non-ASCII UTF-8 are JSON
+        String spaced = " {\n\t\"typ\" : \"dc\\u002bsd-jwt\" ,\r\n \"alg\":\"ES256\", \"x5c\":[\"" + x5c + "\"] } ";
+        String named = payload.substring(0, payload.length() - 1) + ",\"given_name\":\"Zo\u00eb \\u00e9\\uD83D\\uDE00\"}";
+        String strict = signSegments(b64(spaced), b64(named), issuer) + "~";
+        assertEquals(List.of(), failures(verify(fixture, strict, Optional.of(fixture.ca), Options.strict())));
+        assertEquals(List.of(), kbCodes(fixture, credential, kb(credential, signSegments(b64(" { \"typ\" : \"kb\\u002bjwt\","
+                + "\"alg\":\"ES256\"}\n"), b64(kbClaims), holder)), Options.strict()));
+        assertTrue(IndependentSdJwtVerifier.NEVER_DECLARABLE.containsAll(List.of("sdjwt.signature:notJson",
+                "sdjwt.kb:notJson")));
+    }
+
+    /**
+     * Review round 10, finding 2 (major): an {@code aud} in the issuer payload was ignored, so on {@code 16fb6d89} a
+     * credential for {@code https://another-verifier.example}, or with {@code "aud":17}, passed. RFC 7519 4.1.3: "If the
+     * principal processing the claim does not identify itself with a value in the "aud" claim when this claim is
+     * present, then the JWT MUST be rejected"; RFC 9901 7.1 step 6 checks "nbf, exp, and aud in the processed payload, if
+     * present". The verifier identifies itself by the audience it asked its presentation for (RFC 9901 4.3), compared as
+     * a case-sensitive string; a value that is no StringOrURI or array of them is {@code audInvalid} (declarable), and a
+     * verifier not among the values is {@code audMismatch} (never declarable). SD-JWT VC -28 2.2.2.3 permits {@code aud}.
+     */
+    @Test
+    void anIssuerAudMustNameThisVerifier() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String payload = fixture.claims().toString();
+        String me = "\"" + SdJwtFixture.AUDIENCE + "\"";
+        List<String> mismatch = List.of("sdjwt.validity:audMismatch");
+        List<String> invalid = List.of("sdjwt.validity:audInvalid");
+        List<String> neither = List.of("sdjwt.validity:audInvalid", "sdjwt.validity:audMismatch");
+        Map<String, List<String>> cases = new LinkedHashMap<>();
+        cases.put(me, List.of());
+        cases.put("[" + me + "]", List.of());
+        cases.put("[\"https://another-verifier.example\"," + me + "]", List.of());
+        cases.put("[\"verifier\"," + me + "]", List.of()); // a StringOrURI without ':' may be any string
+        cases.put("\"https://another-verifier.example\"", mismatch);
+        cases.put("\"https://Verifier.example.org\"", mismatch); // case-sensitive (RFC 7519 2)
+        cases.put("\"https://verifier.example.org/\"", mismatch); // with no canonicalization
+        cases.put("\"verifier\"", mismatch);
+        cases.put("[]", mismatch);
+        cases.put("[\"https://another-verifier.example\"]", mismatch);
+        cases.put("17", neither);
+        cases.put("null", neither);
+        cases.put("true", neither);
+        cases.put("{\"aud\":" + me + "}", neither);
+        cases.put("\"a:b c\"", neither); // it holds ':', so it MUST be a URI (RFC 7519 2), and a space is none
+        cases.put("[" + me + ",17]", invalid);
+        cases.put("[" + me + ",null]", invalid);
+        cases.put("[" + me + ",[" + me + "]]", invalid);
+        cases.put("[" + me + ",\"a:b c\"]", invalid);
+        for (Map.Entry<String, List<String>> entry : cases.entrySet()) {
+            String credential = SdJwtFixture.signRaw(payload.substring(0, payload.length() - 1) + ",\"aud\":"
+                    + entry.getKey() + "}", fixture.issuerKey, fixture.leaf) + "~";
+            VerificationReport report = verify(fixture, credential, Optional.of(fixture.ca), Options.strict());
+            assertEquals(entry.getValue(), failures(report), "aud " + entry.getKey() + ": " + report);
+            if (entry.getValue().contains("sdjwt.validity:audMismatch")) {
+                assertProblem(report, IndependentSdJwtVerifier.CHECK_VALIDITY, "audMismatch", "does not name this "
+                        + "verifier (" + SdJwtFixture.AUDIENCE + ", the audience of its presentation request)", entry.getKey());
+                assertProblem(report, IndependentSdJwtVerifier.CHECK_VALIDITY, "audMismatch", "RFC 7519 4.1.3: \"If the "
+                        + "principal processing the claim does not identify itself", "the clause is quoted");
+            }
+            if (entry.getValue().contains("sdjwt.validity:audInvalid")) {
+                assertProblem(report, IndependentSdJwtVerifier.CHECK_VALIDITY, "audInvalid", "is no StringOrURI or array "
+                        + "of them", entry.getKey());
+            }
+        }
+        // the processed payload's aud (RFC 9901 7.1 step 6): an entry may be disclosable (9.7), and one withheld is none
+        String entry = SdJwtFixture.arrayDisclosure("aud", SdJwtFixture.AUDIENCE);
+        // signed raw: Nimbus's claims set refuses an aud array holding an object
+        String disclosable = SdJwtFixture.signRaw(fixture.claims().put("aud", new JSONArray().put(new JSONObject()
+                .put("...", SdJwtFixture.digest(entry)))).toString(), fixture.issuerKey, fixture.leaf) + "~";
+        assertEquals(List.of(), failures(verify(fixture, disclosable + entry + "~", Optional.of(fixture.ca),
+                Options.strict())));
+        assertEquals(mismatch, failures(verify(fixture, disclosable, Optional.of(fixture.ca), Options.strict())));
+        // without a presentation the verifier has no audience to identify itself with
+        String addressed = SdJwtFixture.signRaw(payload.substring(0, payload.length() - 1) + ",\"aud\":" + me + "}",
+                fixture.issuerKey, fixture.leaf) + "~";
+        VerificationReport unpresented = verifier.verify(addressed, fixture.holder, Optional.of(fixture.ca),
+                Optional.empty(), at, Options.strict());
+        assertEquals(List.of("sdjwt.kb:noPresentation", "sdjwt.validity:audMismatch"), failures(unpresented));
+        assertProblem(unpresented, IndependentSdJwtVerifier.CHECK_VALIDITY, "audMismatch", "this verifier was given no "
+                + "presentation", "the reason is named");
+        assertEquals(List.of("sdjwt.kb:noPresentation"), failures(verifier.verify(fixture.credential(), fixture.holder,
+                Optional.of(fixture.ca), Optional.empty(), at, Options.strict())), "no aud, nothing to identify with");
+        assertTrue(IndependentSdJwtVerifier.NEVER_DECLARABLE.contains("sdjwt.validity:audMismatch"));
+        assertFalse(IndependentSdJwtVerifier.NEVER_DECLARABLE.contains("sdjwt.validity:audInvalid"));
+    }
+
+    /**
+     * Review round 10, finding 3 (major): {@code "status":null} was read as an absent status by the verifier's own check
+     * (on {@code 16fb6d89} only Multipaz's {@code validateVc} finding failed it). Token Status List -21 6.2: "status:
+     * REQUIRED. The status (status) claim MUST specify a JSON Object that contains at least one reference to a status
+     * mechanism": a present status that is no object, null included, is {@code notObject}; only an absent one is fine.
+     */
+    @Test
+    void aPresentStatusIsAnObjectNullIncluded() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String payload = fixture.claims().toString();
+        for (String status : List.of("null", "\"x\"", "false", "0", "[]", "[{\"status_list\":{}}]")) {
+            String credential = SdJwtFixture.signRaw(payload.substring(0, payload.length() - 1) + ",\"status\":" + status + "}",
+                    fixture.issuerKey, fixture.leaf) + "~";
+            VerificationReport report = verify(fixture, credential, Optional.of(fixture.ca), Options.strict());
+            assertEquals(List.of("sdjwt.status:notObject"), failures(report), "status " + status + ": " + report);
+            List<String> messages = report.check(IndependentSdJwtVerifier.CHECK_STATUS).problems().stream()
+                    .map(VerificationReport.Problem::message).toList();
+            assertTrue(messages.stream().anyMatch(message -> message.startsWith("status is " + status + ", not a JSON "
+                    + "object: Token Status List -21 6.2: \"status: REQUIRED. The status (status) claim MUST specify a "
+                    + "JSON Object")), "the verifier's own check, not only Multipaz's: " + messages);
+        }
+        VerificationReport absent = verify(fixture, fixture.credential(), Optional.of(fixture.ca), Options.strict());
+        assertEquals(List.of(), failures(absent));
+        assertMessage(absent, IndependentSdJwtVerifier.CHECK_STATUS, "no status entry");
+    }
+
+    /**
+     * Review round 10, finding 4 (minor): an http(s) status uri with userinfo passed. RFC 9110 4.2.4: "A sender MUST NOT
+     * generate the userinfo subcomponent (and its "@" delimiter) when an "http" or "https" URI reference is generated
+     * within a message as a target URI or field value", and a recipient "SHOULD parse for userinfo and treat its presence
+     * as an error". The uri is still RFC 3986 (3.2.1), so it is {@code uriUserinfo}, declarable, not {@code uriInvalid}.
+     */
+    @Test
+    void anHttpStatusUriCarriesNoUserinfo() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        Map<String, List<String>> uris = new LinkedHashMap<>();
+        uris.put("https://user:pw@issuer.example.org/l", List.of("sdjwt.status:uriUserinfo"));
+        uris.put("https://@issuer.example.org/l", List.of("sdjwt.status:uriUserinfo")); // an empty userinfo and its '@'
+        uris.put("HTTPS://u@issuer.example.org/l", List.of("sdjwt.status:uriUserinfo")); // the scheme is case-insensitive
+        uris.put("http://user@issuer.example.org/l", List.of("sdjwt.status:uriNotHttps", "sdjwt.status:uriUserinfo"));
+        uris.put("Http://u@issuer.example.org/l", List.of("sdjwt.status:uriNotHttps", "sdjwt.status:uriUserinfo"));
+        uris.put("ftp://user@issuer.example.org/l", List.of("sdjwt.status:uriNotHttps")); // RFC 9110 is http(s) only
+        uris.put("https://issuer.example.org/l@x", List.of()); // an '@' in the path is no userinfo
+        uris.put("https://issuer.example.org/l?u@x#f@y", List.of());
+        uris.put("https://us%g0er@issuer.example.org/l", List.of("sdjwt.status:uriInvalid")); // invalid comes first
+        for (Map.Entry<String, List<String>> entry : uris.entrySet()) {
+            VerificationReport report = verify(fixture, fixture.credential(null, body -> body.put("status",
+                    statusList(3, entry.getKey()))), Optional.of(fixture.ca), Options.strict());
+            assertEquals(entry.getValue(), failures(report), "uri " + entry.getKey() + ": " + report);
+            if (entry.getValue().contains("sdjwt.status:uriUserinfo")) {
+                assertProblem(report, IndependentSdJwtVerifier.CHECK_STATUS, "uriUserinfo", "RFC 9110 4.2.4: \"A sender "
+                        + "MUST NOT generate the userinfo subcomponent", entry.getKey());
+            }
+        }
+        assertFalse(IndependentSdJwtVerifier.NEVER_DECLARABLE.contains("sdjwt.status:uriUserinfo"));
+    }
+
+    /**
+     * Review round 10, finding 6 (minor): the KB-JWT window's bounds in the callback Multipaz {@code SdJwtKb.verify} is
+     * given were reached by no test at an integer verification time, so {@code >= 0} could be {@code > 0} and {@code <=
+     * 0} could be {@code < 0}. An integer {@code iat} exactly {@code at - 300} and exactly {@code at + 60} is inside the
+     * window, in the verifier's own check and in Multipaz's.
+     */
+    @Test
+    void theKbJwtWindowIncludesItsIntegerBoundsInMultipazToo() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String credential = fixture.credential();
+        long now = at.getEpochSecond();
+        Map<String, List<String>> iats = new LinkedHashMap<>();
+        iats.put(String.valueOf(now - 300), List.of()); // exactly the 5-minute window's lower bound
+        iats.put(String.valueOf(now + 60), List.of()); // exactly the 60 s skew's upper bound
+        iats.put(String.valueOf(now - 301), List.of("iatTooOld", "multipaz"));
+        iats.put(String.valueOf(now + 61), List.of("iatFuture", "multipaz"));
+        for (Map.Entry<String, List<String>> entry : iats.entrySet()) {
+            VerificationReport report = verifier.verify(credential, fixture.holder, Optional.of(fixture.ca), Optional.of(
+                    rawPresentation(fixture, credential, entry.getKey())), at, Options.strict());
+            assertEquals(entry.getValue(), report.check(CHECK_KB).codes().stream().sorted().toList(), "a KB-JWT iat of "
+                    + entry.getKey() + " at " + at + ": " + report);
+            if (entry.getValue().isEmpty()) {
+                assertMessage(report, CHECK_KB, "Multipaz SdJwtKb.verify accepts it");
+            }
+        }
+    }
+
+    /**
+     * Review round 10, nit 9: a number beyond BigDecimal's 32-bit scale was kept by org.json as a string or rounded to a
+     * double, so an {@code idx} of {@code 1e999999999999} was {@code idxNotInteger}, one of {@code 1e-999999999999} the
+     * integer 0, an {@code exp} of {@code 1e999999999999} {@code expNotNumber}, and an {@code iat} of {@code 1e2000000000}
+     * ran the JVM out of memory writing its message. A number is read exactly whatever its exponent ({@link
+     * IndependentSdJwtVerifier.JsonNumber}): RFC 8259 6 lets an implementation set limits, and this one sets none.
+     */
+    @Test
+    void aJsonNumberOfAnyExponentIsReadExactly() throws Exception {
+        IndependentSdJwtVerifier.JsonNumber huge = IndependentSdJwtVerifier.JsonNumber.parse("1e999999999999");
+        assertTrue(huge.isInteger());
+        assertEquals(1, huge.signum());
+        assertNull(huge.bigDecimal());
+        assertEquals("1e999999999999", huge.toString());
+        assertEquals(Double.POSITIVE_INFINITY, huge.doubleValue());
+        assertEquals(huge, number("1E+999999999999"));
+        assertEquals(huge, number("10e999999999998"));
+        assertEquals(huge.hashCode(), number("10.000e999999999998").hashCode());
+        assertFalse(number("1e-999999999999").isInteger());
+        assertEquals(-1, number("-1e-999999999999").signum());
+        assertEquals(0, number("-0e5").signum());
+        assertTrue(number("0e-999999999999").isInteger());
+        assertTrue(number("150e-1").isInteger());
+        assertFalse(number("15e-1").isInteger());
+        assertEquals(number("1000"), number("1.000e3"));
+        assertEquals(number("1500"), IndependentSdJwtVerifier.JsonNumber.of(new java.math.BigDecimal("1.50E+3")));
+        assertEquals("1500", number("1.5e3").toString());
+        assertEquals("0.015", number("1.5e-2").toString());
+        assertEquals("0", number("-0.0e7").toString());
+        assertEquals("1796621440.5", number("17966214405e-1").toString());
+        assertEquals("1" + "0".repeat(64), number("1e64").toString());
+        assertEquals("1e65", number("1e65").toString());
+        assertEquals("1e-65", number("1e-65").toString());
+        assertEquals(0, new java.math.BigDecimal("1.5").compareTo(number("1.5").bigDecimal()));
+        assertNotNull(number("1e2147483648").bigDecimal());
+        assertNull(number("1e-2147483648").bigDecimal());
+        for (String nan : List.of("NaN", "Infinity", "-Infinity", "1e", "", "-", "1.2.3", "0x10")) {
+            assertThrows(NumberFormatException.class, () -> IndependentSdJwtVerifier.JsonNumber.parse(nan), nan);
+        }
+        List<String> ordered = List.of("-1.0000000001e999999999999", "-1e999999999999", "-9e999999999998", "-1e65", "-1.5",
+                "-1e-999999999999", "0", "1e-999999999999", "2e-999999999999", "1e-999999999998", "0.5", "1",
+                "1.0000000000000000000000001", "9.99e999999999998", "1e999999999999", "1.0000000001e999999999999");
+        for (int i = 0; i < ordered.size(); i++) {
+            for (int j = 0; j < ordered.size(); j++) {
+                assertEquals(Integer.compare(i, j), Integer.signum(number(ordered.get(i)).compareTo(number(ordered.get(j)))),
+                        ordered.get(i) + " against " + ordered.get(j));
+            }
+        }
+        // the strict reader builds org.json's values, and a number beyond BigDecimal as a JsonNumber
+        JSONArray read = (JSONArray) IndependentSdJwtVerifier.Rfc8259.read("[1, 3000000000, 99999999999999999999, 1.5, "
+                + "1e999999999999, \"\\u00e9\\n\\uD83D\\uDE00\\/\", true, false, null, {\"a\":{}}, -0]");
+        assertEquals(List.of(1, 3000000000L, new java.math.BigInteger("99999999999999999999"),
+                new java.math.BigDecimal("1.5"), huge, "\u00e9\n\uD83D\uDE00/", true, false, JSONObject.NULL), read.toList()
+                .subList(0, 9).stream().map(value -> value == null ? JSONObject.NULL : value).toList());
+        assertTrue(read.getJSONObject(9).getJSONObject("a").isEmpty());
+        assertEquals(0, read.get(10));
+        for (String repeated : List.of("{\"a\":1,\"a\":1}", "{\"a\":{\"b\":1,\"b\":2}}", "[{\"a\":null,\"a\":null}]",
+                "{\"a\":1, \"\\u0061\":2}")) {
+            IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+                    () -> IndependentSdJwtVerifier.Rfc8259.read(repeated), repeated);
+            assertTrue(refused.getMessage().contains("is already a member of its object"), refused.getMessage());
+        }
+        assertEquals(2, ((JSONObject) IndependentSdJwtVerifier.Rfc8259.read("{\"a\":{\"b\":1},\"c\":{\"b\":2}}")).length());
+        // dates of any exponent, through the verifier
+        SdJwtFixture fixture = new SdJwtFixture();
+        String payload = fixture.claims().toString();
+        Map<String, List<String>> dates = new LinkedHashMap<>();
+        dates.put("\"exp\":1e999999999999", List.of());
+        dates.put("\"exp\":-1e999999999999", List.of("sdjwt.validity:expired"));
+        dates.put("\"exp\":1e-999999999999", List.of("sdjwt.validity:expired")); // just after the epoch
+        dates.put("\"exp\":1e-2000000000", List.of("sdjwt.validity:expired")); // a scale BigDecimal holds
+        dates.put("\"exp\":-0", List.of("sdjwt.validity:expired"));
+        dates.put("\"nbf\":1e999999999999", List.of("sdjwt.validity:nbfFuture"));
+        dates.put("\"iat\":1e2000000000", List.of("sdjwt.validity:iatFuture")); // OutOfMemoryError on 16fb6d89
+        dates.put("\"iat\":-1e2000000000", List.of());
+        dates.put("\"iat\":2e999999999999,\"exp\":1e999999999999", List.of("sdjwt.validity:expBeforeIat",
+                "sdjwt.validity:iatFuture"));
+        for (Map.Entry<String, List<String>> entry : dates.entrySet()) {
+            String credential = SdJwtFixture.signRaw(payload.substring(0, payload.length() - 1) + "," + entry.getKey()
+                    + "}", fixture.issuerKey, fixture.leaf) + "~";
+            long started = System.nanoTime();
+            VerificationReport report = verify(fixture, credential, Optional.of(fixture.ca), Options.strict());
+            assertTrue(System.nanoTime() - started < java.util.concurrent.TimeUnit.SECONDS.toNanos(20), entry.getKey());
+            assertEquals(entry.getValue(), failures(report), entry.getKey() + ": " + report);
+        }
+    }
+
+    /**
+     * Review round 10: the validity bounds, now compared as {@link IndependentSdJwtVerifier.JsonNumber}s, exactly at
+     * each bound and in another notation: {@code iat} and {@code nbf} may be up to the 60 s skew ahead, {@code exp} must
+     * be after the verification time and after {@code iat} and {@code nbf}. Multipaz {@code validateVc} flags any
+     * {@code nbf} after the verification time, with no skew, so an {@code nbf} case is read by the verifier's own
+     * message as well as by the code.
+     */
+    @Test
+    void theValidityBoundsAreExactInAnyNotation() throws Exception {
+        SdJwtFixture fixture = new SdJwtFixture();
+        String payload = fixture.claims().toString();
+        long now = at.getEpochSecond();
+        Map<String, List<String>> cases = new LinkedHashMap<>();
+        cases.put("\"iat\":" + (now + 60), List.of());
+        cases.put("\"iat\":" + scientific(now + 60), List.of());
+        cases.put("\"iat\":" + (now + 61), List.of("sdjwt.validity:iatFuture"));
+        List<String> multipazNbf = List.of("sdjwt.validity:nbfFuture"); // Multipaz's, not the verifier's (below)
+        cases.put("\"nbf\":" + (now + 60), multipazNbf);
+        cases.put("\"nbf\":" + (now + 60) + "0e-1", multipazNbf);
+        cases.put("\"nbf\":" + (now + 61), List.of("sdjwt.validity:nbfFuture"));
+        cases.put("\"exp\":" + now, List.of("sdjwt.validity:expired"));
+        cases.put("\"exp\":" + scientific(now), List.of("sdjwt.validity:expired"));
+        cases.put("\"exp\":" + (now + 1), List.of());
+        cases.put("\"iat\":" + (now + 30) + ",\"exp\":" + scientific(now + 30), List.of("sdjwt.validity:expBeforeIat"));
+        cases.put("\"iat\":" + (now + 30) + ",\"exp\":" + (now + 31), List.of());
+        cases.put("\"nbf\":" + (now + 30) + ",\"exp\":" + scientific(now + 30), List.of("sdjwt.validity:expBeforeNbf",
+                "sdjwt.validity:nbfFuture"));
+        cases.put("\"nbf\":" + (now + 30) + ",\"exp\":" + (now + 31), multipazNbf);
+        for (Map.Entry<String, List<String>> entry : cases.entrySet()) {
+            String credential = SdJwtFixture.signRaw(payload.substring(0, payload.length() - 1) + "," + entry.getKey()
+                    + "}", fixture.issuerKey, fixture.leaf) + "~";
+            VerificationReport report = verify(fixture, credential, Optional.of(fixture.ca), Options.strict());
+            assertEquals(entry.getValue(), failures(report), entry.getKey() + " at " + at + ": " + report);
+            boolean ownNbf = report.check(IndependentSdJwtVerifier.CHECK_VALIDITY).problems().stream().anyMatch(
+                    problem -> problem.code().equals("nbfFuture") && problem.message().startsWith("nbf "));
+            assertEquals(entry.getKey().equals("\"nbf\":" + (now + 61)), ownNbf, "the verifier's own nbfFuture, "
+                    + entry.getKey() + ": " + report);
+        }
+    }
+
+    /** {@code seconds} as {@code d.ddddddddde9}, the same number in another notation. */
+    static String scientific(long seconds) {
+        return new java.math.BigDecimal(seconds).movePointLeft(9).toPlainString() + "e9";
+    }
+
+    static IndependentSdJwtVerifier.JsonNumber number(String literal) {
+        return IndependentSdJwtVerifier.JsonNumber.parse(literal);
     }
 
     /** {@code certificate} with its signatureValue replaced by {@code signature}: the TBSCertificate stays as it was. */

@@ -135,7 +135,9 @@ class ProblemCodeRegistryTest {
      * another credential or key (round 4, the coordinator's decision under non-negotiable 2), that {@code cnf} represents
      * more than one key (round 4, RFC 7800 3.1), that the x5c chain is broken or the credential must not be issued (round
      * 5), that a JWS carries a crit this verifier cannot process or a part that is no base64url (round 9, RFC 7515
-     * 4.1.11 and 5.2), or that the sample must not exist, are registered codes the verifier
+     * 4.1.11 and 5.2), that a JWS header or payload is no JSON object, that a Disclosure is no array of strings, or that
+     * the credential names another audience (round 10: RFC 7515 5.2 step 3, RFC 7519 7.2 step 10, RFC 9901 7.1 step
+     * 3.c.ii.1, RFC 7519 4.1.3), or that the sample must not exist, are registered codes the verifier
      * reports, and the gap registry refuses each as a {@code .gaps} line however it is offered: parsed, added, or carried
      * over by {@code plus}.
      */
@@ -156,7 +158,13 @@ class ProblemCodeRegistryTest {
                 "sdjwt.disclosures:nestedSdAlg", "sdjwt.disclosures:notDisclosable", "x5c.san:issMismatch",
                 // review round 9: a crit the verifier cannot process makes the JWS invalid (RFC 7515 4.1.11), and a part
                 // that is no unpadded base64url means "the signature or MAC cannot be validated" (5.2)
-                "sdjwt.signature:crit", "sdjwt.signature:notBase64url", "sdjwt.kb:crit", "sdjwt.kb:notBase64url");
+                "sdjwt.signature:crit", "sdjwt.signature:notBase64url", "sdjwt.kb:crit", "sdjwt.kb:notBase64url",
+                // review round 10: a header or payload that is no JSON object (RFC 7515 5.2 step 3, RFC 7519 7.2 step
+                // 10), a Disclosure that is no array of a string salt and a string name (RFC 9901 7.1 step 3.c.ii.1, "the
+                // SD-JWT MUST be rejected"), and an aud that does not name this verifier (RFC 7519 4.1.3, "the JWT MUST
+                // be rejected")
+                "sdjwt.signature:notJson", "sdjwt.kb:notJson", "sdjwt.disclosures:notDisclosure",
+                "sdjwt.disclosures:saltNotString", "sdjwt.disclosures:nameNotString", "sdjwt.validity:audMismatch");
         for (String key : neverDeclarable) {
             String check = key.substring(0, key.indexOf(':'));
             String code = key.substring(key.indexOf(':') + 1);
@@ -180,12 +188,15 @@ class ProblemCodeRegistryTest {
                 + "cnf:kidOnly # F3\nsdjwt.kb:noCnfJwk # F3\nx5c.san:noSan # N-03\nx5c.anchor:issuerNotCa # r\n", "s.gaps")
                 .gaps().keySet());
         // review round 9: an issuer's breach of an RFC 9901 producer rule is declarable, like weakSalt; a padded
-        // disclosure is another Disclosure, hashed as sent (4.2.3), not a JWS that cannot be validated
-        assertEquals(Set.of("sdjwt.compact:notBase64url", "sdjwt.disclosures:saltNotString",
-                "sdjwt.disclosures:nameNotString", "sdjwt.disclosures:notDigest", "sdjwt.disclosures:saltReused"),
-                IndependentSdJwtVerifier.parseGaps("sdjwt.compact:notBase64url # r\nsdjwt.disclosures:saltNotString # r\n"
-                        + "sdjwt.disclosures:nameNotString # r\nsdjwt.disclosures:notDigest # r\n"
-                        + "sdjwt.disclosures:saltReused # r\n", "s.gaps").gaps().keySet());
+        // disclosure is another Disclosure, hashed as sent (4.2.3), not a JWS that cannot be validated. Review round 10:
+        // these stay declarable as issuer hygiene (no RFC 9901 7.1 step rejects them: a digest that is no string or a
+        // reused salt is a producer rule, 4.2.1 and 4.2.4.1), and so do an aud of the wrong type and an http(s) status
+        // uri with userinfo, this gate's own shape rules; saltNotString and nameNotString moved to the set above
+        assertEquals(Set.of("sdjwt.compact:notBase64url", "sdjwt.disclosures:notDigest", "sdjwt.disclosures:saltReused",
+                "sdjwt.validity:audInvalid", "sdjwt.status:uriUserinfo"),
+                IndependentSdJwtVerifier.parseGaps("sdjwt.compact:notBase64url # r\nsdjwt.disclosures:notDigest # r\n"
+                        + "sdjwt.disclosures:saltReused # r\nsdjwt.validity:audInvalid # r\n"
+                        + "sdjwt.status:uriUserinfo # r\n", "s.gaps").gaps().keySet());
     }
 
     /** Review round 2, M-A: a never-declarable entry must be a code of the registry it protects, so a typo cannot protect nothing. */
