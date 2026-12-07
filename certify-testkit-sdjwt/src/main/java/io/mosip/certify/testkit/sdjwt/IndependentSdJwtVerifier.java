@@ -34,7 +34,6 @@ import org.multipaz.validation.ValidationResult;
 import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
@@ -151,6 +150,12 @@ public final class IndependentSdJwtVerifier {
      *       {@code sdjwt.disclosures:notDisclosable}: a claim SD-JWT VC or RFC 9901 keeps in the clear was disclosed;
      *       and {@code x5c.san:issMismatch}: a present {@code iss} the signing certificate does not bind. Each is a
      *       credential that must not be issued (review round 5).</li>
+     *   <li>{@code sdjwt.signature:crit}, {@code sdjwt.signature:notBase64url}, {@code sdjwt.kb:crit} and
+     *       {@code sdjwt.kb:notBase64url}: the issuer JWS or the KB-JWT cannot be validated. RFC 7515 4.1.11: "If any of
+     *       the listed extension Header Parameters are not understood and supported by the recipient, then the JWS is
+     *       invalid"; 5.2 base64url-decodes each part "following the restriction that no line breaks, whitespace, or
+     *       other additional characters have been used", and "If any of the listed steps fails, then the signature or MAC
+     *       cannot be validated" (review round 9).</li>
      * </ul>
      * The set travels with the codes as {@link #GAP_REGISTRY}, so no sidecar can be read under this gate's codes without
      * it ({@link AcceptedGaps.Registry}).
@@ -161,7 +166,8 @@ public final class IndependentSdJwtVerifier {
             CHECK_KB + ":notThisCredential", CHECK_KB + ":sdHashMismatch", CHECK_CNF + ":notTheHolderKey",
             CHECK_CNF + ":keysDisagree", CHECK_CNF + ":multipleMethods", CHECK_CNF + ":privateKey",
             CHECK_ANCHOR + ":issuerNameMismatch", CHECK_ANCHOR + ":issuerSignatureInvalid",
-            CHECK_DISCLOSURES + ":nestedSdAlg", CHECK_DISCLOSURES + ":notDisclosable", CHECK_SAN + ":issMismatch")));
+            CHECK_DISCLOSURES + ":nestedSdAlg", CHECK_DISCLOSURES + ":notDisclosable", CHECK_SAN + ":issMismatch",
+            CHECK_SIGNATURE + ":crit", CHECK_SIGNATURE + ":notBase64url", CHECK_KB + ":crit", CHECK_KB + ":notBase64url")));
 
     /**
      * This gate's codes and its never-declarable problems as one value, made while this class initialises.
@@ -224,22 +230,37 @@ public final class IndependentSdJwtVerifier {
     /** iat and nbf may lead the verifier's clock this far: a sample's issuer and its producer test share one host. */
     private static final long CLOCK_SKEW_SECONDS = 60;
     private static final Pattern CODE = Pattern.compile("([A-Za-z][A-Za-z0-9]*)(?::([A-Za-z0-9_.\\-/]+))?");
+    /**
+     * RFC 9901 4: "BASE64URL = 1*(ALPHA / DIGIT / "-" / "_")", every part of a JWT and every Disclosure; RFC 7515 2 writes
+     * base64url "with all trailing '=' characters omitted" (review round 9).
+     */
+    static final Pattern BASE64URL = Pattern.compile("[A-Za-z0-9_-]+");
+    /**
+     * The Header Parameter names RFC 7515 4.1 defines for JWS (JWA, RFC 7518, defines none of its own for JWS): a
+     * {@code crit} list "MUST NOT include" them (4.1.11).
+     */
+    static final Set<String> JWS_HEADER_PARAMETERS = Set.of("alg", "jku", "jwk", "kid", "x5u", "x5c", "x5t", "x5t#S256",
+            "typ", "cty", "crit");
+    /** The output length, in bytes, of each {@code _sd_alg} hash: a digest decodes to exactly this many (RFC 9901 4.2.3). */
+    private static final Map<Algorithm, Integer> DIGEST_LENGTHS = Map.of(Algorithm.SHA256, 32, Algorithm.SHA384, 48,
+            Algorithm.SHA512, 64);
 
     private static Map<String, List<String>> problemCodes() {
         Map<String, List<String>> codes = new LinkedHashMap<>();
-        codes.put(CHECK_COMPACT, List.of("notCompact", "noTrailingTilde", "emptyDisclosure", "whitespace"));
+        codes.put(CHECK_COMPACT, List.of("notCompact", "noTrailingTilde", "emptyDisclosure", "whitespace", "notBase64url"));
         codes.put(CHECK_TYP, List.of("missing", "wrong"));
         codes.put(CHECK_ALG, List.of("missing", "notAllowed"));
         codes.put(CHECK_X5C, List.of("missing", "notArray", "empty", "unreadable"));
         codes.put(CHECK_NO_SELF_SIGNED, List.of("selfSigned:*"));
         codes.put(CHECK_LEAF_PROFILE, List.of("isCa", "keyCertSign", "noDigitalSignature"));
-        codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid"));
+        codes.put(CHECK_SIGNATURE, List.of("noCertificate", "invalid", "crit", "notBase64url"));
         codes.put(CHECK_ANCHOR, List.of("issuerNameMismatch", "issuerSignatureInvalid", "issuerNotCa", "pathLenExceeded",
                 "notValidAt:*", "noAnchorSupplied", "anchorInX5c", "onlyAnchor", "notAnchored", "pkix:*"));
         codes.put(CHECK_SAN, List.of("noIss", "noSan", "issMismatch", "issUserinfo", "unreadable"));
         codes.put(CHECK_DISCLOSURES, List.of("sdAlgNotString", "unknownSdAlg", "notDisclosure", "sdNotArray", "nonString",
                 "duplicateDigest", "duplicateDisclosure", "orphan", "arrayDisclosureInSd", "objectDisclosureInArray",
-                "illegalName", "claimExists", "notDisclosable", "nestedSdAlg", "misplacedEllipsis", "weakSalt", "rejected"));
+                "illegalName", "claimExists", "notDisclosable", "nestedSdAlg", "misplacedEllipsis", "weakSalt", "rejected",
+                "saltNotString", "nameNotString", "notDigest", "saltReused"));
         codes.put(CHECK_VCT, List.of("missing", "notText", "akaVctsNotArray", "akaVctsEmpty", "akaVctsNotText",
                 "akaVctsHasVct"));
         codes.put(CHECK_CNF, List.of("missing", "notObject", "kidOnly", "jwkMalformed", "holderKeyUnresolvable",
@@ -250,7 +271,7 @@ public final class IndependentSdJwtVerifier {
                 "uriInvalid", "uriNotHttps", "unreadable"));
         codes.put(CHECK_KB, List.of("noPresentation", "notPresentation", "notThisCredential", "noCnfJwk", "typ", "alg",
                 "iatMissing", "iatFuture", "iatTooOld", "audMismatch", "nonceMismatch", "sdHashMismatch", "unknownSdAlg",
-                "signatureUnchecked", "signatureInvalid", "multipaz"));
+                "signatureUnchecked", "signatureInvalid", "multipaz", "crit", "notBase64url"));
         codes.put(CHECK_MULTIPAZ, List.of("unmapped", "validateSkipped"));
         if (!List.copyOf(codes.keySet()).equals(CHECKS)) {
             throw new IllegalStateException("PROBLEM_CODES must list every check in report order");
@@ -447,30 +468,138 @@ public final class IndependentSdJwtVerifier {
      * represented", so a fractional value is read exactly (review round 8); a string, a boolean and null are none.
      */
     static BigDecimal numericDate(JSONObject object, String name) {
+        return jsonNumber(object, name);
+    }
+
+    /**
+     * A member's JSON number exactly as written, or null when the member is absent or no finite JSON number. org.json
+     * keeps a number with a fraction or an exponent as a {@code BigDecimal} and an integer as an {@code Integer},
+     * {@code Long} or {@code BigInteger}, so nothing is rounded through {@code double} (review round 9: a
+     * {@code status_list.idx} of {@code 3.0000000000000001} was read as 3, and {@code -18446744073709551616} wrapped).
+     */
+    static BigDecimal jsonNumber(JSONObject object, String name) {
         Object value = object == null ? null : object.opt(name);
-        if (!(value instanceof Number number)
-                || (number instanceof Double || number instanceof Float) && !Double.isFinite(number.doubleValue())) {
+        if (!(value instanceof Number number)) {
             return null;
         }
         try {
-            return new BigDecimal(number.toString());
+            return new BigDecimal(number.toString()); // -0 is org.json's Double -0.0, which reads as 0.0
         } catch (NumberFormatException e) {
-            return null;
+            return null; // NaN or an infinity: no JSON number (RFC 8259 6)
         }
-    }
-
-    /** An integer member ({@code status_list.idx}), or null when the member is absent or not an integer. */
-    static Long integral(JSONObject object, String name) {
-        Object value = object == null ? null : object.opt(name);
-        if (value instanceof Number number && number.doubleValue() == Math.rint(number.doubleValue())) {
-            return number.longValue();
-        }
-        return null;
     }
 
     /** {@code at} as a NumericDate, to the nanosecond. */
     static BigDecimal seconds(Instant at) {
         return BigDecimal.valueOf(at.getEpochSecond()).add(BigDecimal.valueOf(at.getNano(), 9));
+    }
+
+    /** {@code duration} in seconds, to the nanosecond. */
+    static BigDecimal seconds(Duration duration) {
+        return BigDecimal.valueOf(duration.getSeconds()).add(BigDecimal.valueOf(duration.getNano(), 9));
+    }
+
+    /**
+     * Which parts of a compact JWS are no base64url, or null when all three are (review round 9). RFC 7515 2 defines
+     * base64url "with all trailing '=' characters omitted", 5.2 decodes each part "following the restriction that no
+     * line breaks, whitespace, or other additional characters have been used" and "If any of the listed steps fails,
+     * then the signature or MAC cannot be validated"; RFC 9901 4: "JWT = BASE64URL "." BASE64URL "." BASE64URL".
+     */
+    static String jwsPartsProblem(String[] parts) {
+        List<String> bad = new ArrayList<>();
+        String[] names = {"header", "payload", "signature"};
+        for (int i = 0; i < names.length && i < parts.length; i++) {
+            if (!BASE64URL.matcher(parts[i]).matches()) {
+                bad.add("the " + names[i] + " part (" + outsideBase64url(parts[i]) + ")");
+            }
+        }
+        return bad.isEmpty() ? null : String.join(", ", bad) + (bad.size() == 1 ? " is" : " are") + " not base64url: "
+                + "RFC 7515 2 writes base64url \"with all trailing '=' characters omitted\", and 5.2 decodes each part "
+                + "\"following the restriction that no line breaks, whitespace, or other additional characters have been "
+                + "used\" (\"If any of the listed steps fails, then the signature or MAC cannot be validated\"); RFC 9901 4: "
+                + "\"JWT = BASE64URL \".\" BASE64URL \".\" BASE64URL\", \"BASE64URL = 1*(ALPHA / DIGIT / \"-\" / \"_\")\"";
+    }
+
+    /** Where a would-be base64url value leaves RFC 9901 4's {@code BASE64URL}: empty, or its first other character. */
+    static String outsideBase64url(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_')) {
+                return "'" + c + "' (U+" + String.format("%04X", (int) c) + ") at index " + i + " of " + value.length();
+            }
+        }
+        return "empty";
+    }
+
+    /**
+     * Why a JOSE header's {@code crit} makes the JWS invalid for this verifier, or null when the header has none (review
+     * round 9). RFC 7515 4.1.11: "Its value is an array listing the Header Parameter names present in the JOSE Header
+     * that use those extensions. If any of the listed extension Header Parameters are not understood and supported by the
+     * recipient, then the JWS is invalid. Producers MUST NOT include Header Parameter names defined by this
+     * specification or [JWA] for use with JWS, duplicate names, or names that do not occur as Header Parameter names
+     * within the JOSE Header in the "crit" list. Producers MUST NOT use the empty list "[]" as the "crit" value.
+     * Recipients MAY consider the JWS to be invalid if the critical list contains any Header Parameter names defined by
+     * this specification or [JWA] for use with JWS or if any other constraints on its use are violated." This verifier
+     * understands no extension, so a well-formed {@code crit} always lists one it does not (the MUST), and every other
+     * {@code crit} breaks a producer rule, for which it takes the MAY: any {@code crit} makes the JWS invalid.
+     */
+    static String critProblem(JSONObject header) {
+        if (header == null || !header.has("crit")) {
+            return null;
+        }
+        String rule = " (RFC 7515 4.1.11)";
+        Object crit = header.opt("crit");
+        if (!(crit instanceof JSONArray names)) {
+            return "crit is " + (JSONObject.NULL.equals(crit) ? "null" : crit) + ", not an array" + rule + ": \"Its value "
+                    + "is an array listing the Header Parameter names present in the JOSE Header that use those "
+                    + "extensions\", and \"This Header Parameter MUST be understood and processed by implementations\", so a "
+                    + "crit that cannot be processed leaves the JWS invalid";
+        }
+        if (names.isEmpty()) {
+            return "crit is the empty list" + rule + ": \"Producers MUST NOT use the empty list \"[]\" as the \"crit\" "
+                    + "value\", and \"Recipients MAY consider the JWS to be invalid if ... any other constraints on its use "
+                    + "are violated\", which this verifier does";
+        }
+        Set<String> seen = new HashSet<>();
+        Set<String> extensions = new LinkedHashSet<>();
+        Set<String> registered = new LinkedHashSet<>();
+        Set<String> duplicates = new LinkedHashSet<>();
+        Set<String> absent = new LinkedHashSet<>();
+        List<String> notNames = new ArrayList<>();
+        for (Object name : names) {
+            if (!(name instanceof String text)) {
+                notNames.add(String.valueOf(name));
+                continue;
+            }
+            if (!seen.add(text)) {
+                duplicates.add(text);
+            }
+            (JWS_HEADER_PARAMETERS.contains(text) ? registered : extensions).add(text);
+            if (!header.has(text)) {
+                absent.add(text);
+            }
+        }
+        List<String> reasons = new ArrayList<>();
+        if (!notNames.isEmpty()) {
+            reasons.add("it is not an array of Header Parameter names: " + notNames + " are no strings");
+        }
+        if (!extensions.isEmpty()) {
+            reasons.add("it lists the extension(s) " + extensions + ", not understood and supported by this verifier: \"If "
+                    + "any of the listed extension Header Parameters are not understood and supported by the recipient, "
+                    + "then the JWS is invalid\"");
+        }
+        if (!registered.isEmpty()) {
+            reasons.add("it lists " + registered + ", defined by RFC 7515 for use with JWS, which \"Producers MUST NOT "
+                    + "include\", and \"Recipients MAY consider the JWS to be invalid\" for them, as this verifier does");
+        }
+        if (!duplicates.isEmpty()) {
+            reasons.add("it lists " + duplicates + " more than once (producers MUST NOT include \"duplicate names\")");
+        }
+        if (!absent.isEmpty()) {
+            reasons.add("it lists " + absent + ", absent from the header (producers MUST NOT include \"names that do not "
+                    + "occur as Header Parameter names within the JOSE Header\")");
+        }
+        return "crit " + names + " makes the JWS invalid" + rule + ": " + String.join("; ", reasons);
     }
 
     /** A NumericDate as written, and as an instant when the JDK can hold it. */
@@ -500,6 +629,370 @@ public final class IndependentSdJwtVerifier {
 
     private static JSONObject base64UrlJson(String segment) {
         return new JSONObject(new String(Base64.getUrlDecoder().decode(segment), StandardCharsets.UTF_8));
+    }
+
+    /**
+     * An RFC 8259 JSON text, read strictly: the grammar of RFC 8259 2 to 7 and nothing else, so no unquoted token, single
+     * quote, trailing comma, leading zero or comment (review round 9). A Disclosure's bytes are read with it because the
+     * parser Multipaz 0.102.0 hands them to (kotlinx.serialization's {@code parseToJsonElement}) takes an unquoted token
+     * such as {@code abc} as a value of its own. Nesting is limited to 512 levels (RFC 8259 9: "An implementation may set
+     * limits on the maximum depth of nesting").
+     */
+    static final class Rfc8259 {
+
+        private static final int MAX_DEPTH = 512;
+        private final String text;
+        private int at;
+
+        private Rfc8259(String text) {
+            this.text = text;
+        }
+
+        /** Why {@code text} is no JSON text (RFC 8259 2: {@code JSON-text = ws value ws}), or null when it is one. */
+        static String problem(String text) {
+            Rfc8259 reader = new Rfc8259(text);
+            try {
+                reader.whitespace();
+                reader.value(0);
+                reader.whitespace();
+                if (reader.at != text.length()) {
+                    throw reader.expected("the end of the text");
+                }
+                return null;
+            } catch (IllegalArgumentException e) {
+                return e.getMessage();
+            }
+        }
+
+        private void value(int depth) {
+            if (depth >= MAX_DEPTH) {
+                throw new IllegalArgumentException("nesting deeper than " + MAX_DEPTH + " levels");
+            }
+            char c = at < text.length() ? text.charAt(at) : 0;
+            switch (c) {
+                case '{' -> members(depth, '}', true);
+                case '[' -> members(depth, ']', false);
+                case '"' -> string();
+                case 't' -> literal("true");
+                case 'f' -> literal("false");
+                case 'n' -> literal("null");
+                default -> number();
+            }
+        }
+
+        /** An object (RFC 8259 4) or an array (5): the opening character, then members or values, comma-separated. */
+        private void members(int depth, char close, boolean object) {
+            at++;
+            whitespace();
+            if (peek(close)) {
+                at++;
+                return;
+            }
+            while (true) {
+                whitespace();
+                if (object) {
+                    if (!peek('"')) {
+                        throw expected("a member name, a string");
+                    }
+                    string();
+                    whitespace();
+                    expect(':');
+                    whitespace();
+                }
+                value(depth + 1);
+                whitespace();
+                if (peek(',')) {
+                    at++;
+                    continue;
+                }
+                expect(close);
+                return;
+            }
+        }
+
+        /** RFC 8259 7: '"', then unescaped characters (U+0020 and above, less '"' and '\\') or escapes, then '"'. */
+        private void string() {
+            at++;
+            while (true) {
+                if (at >= text.length()) {
+                    throw expected("the closing quotation mark");
+                }
+                char c = text.charAt(at++);
+                if (c == '"') {
+                    return;
+                }
+                if (c < 0x20) {
+                    at--;
+                    throw expected("no control character in a string (it must be escaped)");
+                }
+                if (c == '\\') {
+                    char escape = at < text.length() ? text.charAt(at) : 0;
+                    if (escape == 'u') {
+                        for (int i = 1; i <= 4; i++) {
+                            if (at + i >= text.length() || "0123456789abcdefABCDEF".indexOf(text.charAt(at + i)) < 0) {
+                                throw expected("four hex digits after \\u");
+                            }
+                        }
+                        at += 5;
+                    } else if (escape != 0 && "\"\\/bfnrt".indexOf(escape) >= 0) {
+                        at++;
+                    } else {
+                        throw expected("an escape: one of \" \\ / b f n r t u");
+                    }
+                }
+            }
+        }
+
+        /** RFC 8259 6: {@code [ minus ] int [ frac ] [ exp ]}, {@code int = zero / ( digit1-9 *DIGIT )}. */
+        private void number() {
+            if (peek('-')) {
+                at++;
+            }
+            if (peek('0')) {
+                at++;
+            } else if (digit()) {
+                while (digit()) {
+                    at++;
+                }
+            } else {
+                throw expected("a value (an object, array, string, number, true, false or null)");
+            }
+            if (peek('.')) {
+                at++;
+                digits("a digit after the decimal point");
+            }
+            if (peek('e') || peek('E')) {
+                at++;
+                if (peek('+') || peek('-')) {
+                    at++;
+                }
+                digits("a digit in the exponent");
+            }
+        }
+
+        private void digits(String what) {
+            if (!digit()) {
+                throw expected(what);
+            }
+            while (digit()) {
+                at++;
+            }
+        }
+
+        private boolean digit() {
+            return at < text.length() && text.charAt(at) >= '0' && text.charAt(at) <= '9';
+        }
+
+        private void literal(String word) {
+            if (!text.startsWith(word, at)) {
+                throw expected("a value (an object, array, string, number, true, false or null)");
+            }
+            at += word.length();
+        }
+
+        /** RFC 8259 2: {@code ws = *( %x20 / %x09 / %x0A / %x0D )}. */
+        private void whitespace() {
+            while (at < text.length() && " \t\n\r".indexOf(text.charAt(at)) >= 0) {
+                at++;
+            }
+        }
+
+        private boolean peek(char c) {
+            return at < text.length() && text.charAt(at) == c;
+        }
+
+        private void expect(char c) {
+            if (!peek(c)) {
+                throw expected("'" + c + "'");
+            }
+            at++;
+        }
+
+        private IllegalArgumentException expected(String what) {
+            return new IllegalArgumentException("expected " + what + " at index " + at + (at < text.length() ? ", found '"
+                    + text.charAt(at) + "'" : ", found the end of the text"));
+        }
+    }
+
+    /**
+     * A URI as RFC 3986 Appendix A's {@code URI} rule reads it, or why it is none (review round 9). Written from the ABNF,
+     * not from {@code java.net.URI} (RFC 2396: it refuses an IPvFuture literal and reads a malformed authority such as
+     * {@code a:b:c} as a registry name):
+     * <pre>
+     * URI         = scheme ":" hier-part [ "?" query ] [ "#" fragment ]
+     * hier-part   = "//" authority path-abempty / path-absolute / path-rootless / path-empty
+     * scheme      = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+     * authority   = [ userinfo "@" ] host [ ":" port ]
+     * userinfo    = *( unreserved / pct-encoded / sub-delims / ":" )
+     * host        = IP-literal / IPv4address / reg-name
+     * port        = *DIGIT
+     * IP-literal  = "[" ( IPv6address / IPvFuture  ) "]"
+     * IPvFuture   = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+     * reg-name    = *( unreserved / pct-encoded / sub-delims )
+     * path-abempty, path-absolute, path-rootless, path-empty: segments of *pchar separated by "/"
+     * pchar       = unreserved / pct-encoded / sub-delims / ":" / "@"
+     * query       = *( pchar / "/" / "?" )
+     * fragment    = *( pchar / "/" / "?" )
+     * pct-encoded = "%" HEXDIG HEXDIG
+     * unreserved  = ALPHA / DIGIT / "-" / "." / "_" / "~"
+     * sub-delims  = "!" / "$" / "&amp;" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+     * </pre>
+     * No component may hold the character that ends it, so the first ':' ends the scheme, "//" opens the authority and
+     * the first '/', '?' or '#' after it ends it, the first '?' opens the query and the first '#' the fragment (the
+     * reading of Appendix B); each component is then held to its own rule. Every IPv4address is a reg-name, so the host
+     * is an IP-literal or a reg-name. ABNF strings match without case (RFC 5234 2.3), so "v" and the HEXDIG letters do.
+     *
+     * @param host the host as written, brackets included; null when there is no authority
+     */
+    record Rfc3986(String scheme, String host, String problem) {
+
+        private static final Pattern SCHEME = Pattern.compile("[A-Za-z][A-Za-z0-9+\\-.]*");
+        private static final Pattern IP_FUTURE = Pattern.compile("[vV][0-9A-Fa-f]+\\.[A-Za-z0-9\\-._~!$&'()*+,;=:]+");
+        private static final Pattern H16 = Pattern.compile("[0-9A-Fa-f]{1,4}");
+        private static final String DEC_OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])";
+        private static final Pattern IPV4 = Pattern.compile(DEC_OCTET + "(?:\\." + DEC_OCTET + "){3}");
+        private static final String SUB_DELIMS = "!$&'()*+,;=";
+
+        static Rfc3986 parse(String uri) {
+            int colon = uri.indexOf(':');
+            if (colon < 0) {
+                return new Rfc3986(null, null, "has no scheme, so it is a relative reference, not a URI (RFC 3986 4.1, "
+                        + "4.2: URI = scheme \":\" hier-part [ \"?\" query ] [ \"#\" fragment ])");
+            }
+            String scheme = uri.substring(0, colon);
+            if (!SCHEME.matcher(scheme).matches()) {
+                return new Rfc3986(null, null, "has the scheme \"" + scheme + "\", which is not scheme = ALPHA *( ALPHA "
+                        + "/ DIGIT / \"+\" / \"-\" / \".\" ) (RFC 3986 3.1)");
+            }
+            String rest = uri.substring(colon + 1);
+            int hash = rest.indexOf('#');
+            String fragment = hash < 0 ? null : rest.substring(hash + 1);
+            String beforeFragment = hash < 0 ? rest : rest.substring(0, hash);
+            int question = beforeFragment.indexOf('?');
+            String query = question < 0 ? null : beforeFragment.substring(question + 1);
+            String path = question < 0 ? beforeFragment : beforeFragment.substring(0, question);
+            String host = null;
+            if (path.startsWith("//")) {
+                int end = path.indexOf('/', 2);
+                String authority = end < 0 ? path.substring(2) : path.substring(2, end);
+                path = end < 0 ? "" : path.substring(end);
+                String hostPort = authority;
+                int at = authority.indexOf('@');
+                if (at >= 0) {
+                    String problem = component(authority.substring(0, at), ":", "userinfo", "userinfo = *( unreserved "
+                            + "/ pct-encoded / sub-delims / \":\" ) (RFC 3986 3.2.1)");
+                    if (problem != null) {
+                        return new Rfc3986(scheme, null, problem);
+                    }
+                    hostPort = authority.substring(at + 1);
+                }
+                String port;
+                if (hostPort.startsWith("[")) {
+                    int close = hostPort.indexOf(']');
+                    if (close < 0) {
+                        return new Rfc3986(scheme, null, "opens an IP-literal with \"[\" and never closes it (RFC 3986 "
+                                + "3.2.2: IP-literal = \"[\" ( IPv6address / IPvFuture ) \"]\")");
+                    }
+                    host = hostPort.substring(0, close + 1);
+                    String literal = hostPort.substring(1, close);
+                    if (!IP_FUTURE.matcher(literal).matches() && !ipv6(literal)) {
+                        return new Rfc3986(scheme, host, "has the IP-literal " + host + ", which is neither an IPv6address "
+                                + "nor an IPvFuture (RFC 3986 3.2.2: IPvFuture = \"v\" 1*HEXDIG \".\" 1*( unreserved / "
+                                + "sub-delims / \":\" ); an IPv6address is eight h16 = 1*4HEXDIG pieces, the last two "
+                                + "possibly an IPv4address of four dec-octets, with one \"::\" at most standing for one or "
+                                + "more zero pieces)");
+                    }
+                    String after = hostPort.substring(close + 1);
+                    if (!after.isEmpty() && after.charAt(0) != ':') {
+                        return new Rfc3986(scheme, host, "has \"" + after + "\" after the IP-literal " + host + ", where "
+                                + "only \":\" port may follow (RFC 3986 3.2: authority = [ userinfo \"@\" ] host "
+                                + "[ \":\" port ])");
+                    }
+                    port = after.isEmpty() ? null : after.substring(1);
+                } else {
+                    int portAt = hostPort.indexOf(':');
+                    host = portAt < 0 ? hostPort : hostPort.substring(0, portAt);
+                    port = portAt < 0 ? null : hostPort.substring(portAt + 1);
+                    String problem = component(host, "", "host", "reg-name = *( unreserved / pct-encoded / sub-delims ) "
+                            + "(RFC 3986 3.2.2; an IPv4address is a reg-name too, and a reg-name holds no \":\" or \"@\")");
+                    if (problem != null) {
+                        return new Rfc3986(scheme, host, problem);
+                    }
+                }
+                if (port != null && !port.chars().allMatch(c -> c >= '0' && c <= '9')) {
+                    return new Rfc3986(scheme, host, "has the port \"" + port + "\", and port = *DIGIT (RFC 3986 3.2.3)");
+                }
+            }
+            String problem = component(path, ":@/", "path", "a path is segments of pchar separated by \"/\", and pchar "
+                    + "= unreserved / pct-encoded / sub-delims / \":\" / \"@\" (RFC 3986 3.3)");
+            if (problem == null && query != null) {
+                problem = component(query, ":@/?", "query", "query = *( pchar / \"/\" / \"?\" ) (RFC 3986 3.4)");
+            }
+            if (problem == null && fragment != null) {
+                problem = component(fragment, ":@/?", "fragment", "fragment = *( pchar / \"/\" / \"?\" ) (RFC 3986 3.5)");
+            }
+            return new Rfc3986(scheme, host, problem);
+        }
+
+        /**
+         * Why {@code value} breaks its rule, or null: every character unreserved, a sub-delim or one of {@code extra},
+         * and every '%' the start of a pct-encoded triplet (RFC 3986 2.1: pct-encoded = "%" HEXDIG HEXDIG).
+         */
+        private static String component(String value, String extra, String name, String rule) {
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c == '%') {
+                    if (i + 2 >= value.length() || Character.digit(value.charAt(i + 1), 16) < 0
+                            || Character.digit(value.charAt(i + 2), 16) < 0 || value.charAt(i + 1) > 0x7f
+                            || value.charAt(i + 2) > 0x7f) {
+                        return "has the " + name + " \"" + value + "\", whose '%' at index " + i + " is not followed by "
+                                + "two hex digits (RFC 3986 2.1: pct-encoded = \"%\" HEXDIG HEXDIG)";
+                    }
+                    i += 2;
+                } else if (!(c < 0x80 && (Character.isLetterOrDigit(c) || "-._~".indexOf(c) >= 0)
+                        || SUB_DELIMS.indexOf(c) >= 0 || extra.indexOf(c) >= 0)) {
+                    return "has the " + name + " \"" + value + "\", which holds '" + c + "' (U+" + String.format("%04X",
+                            (int) c) + ") at index " + i + ": " + rule + (c < 0x21 || c > 0x7e ? "; a URI is a sequence "
+                            + "of ASCII characters (RFC 3986 2)" : "");
+                }
+            }
+            return null;
+        }
+
+        /**
+         * RFC 3986 3.2.2's IPv6address: eight 16-bit pieces, h16 = 1*4HEXDIG, the last two possibly one IPv4address
+         * (ls32), separated by ":", with at most one "::" that stands for one or more zero pieces; so without "::" there
+         * are exactly eight and with it at most seven.
+         */
+        static boolean ipv6(String address) {
+            int gap = address.indexOf("::");
+            if (gap < 0) {
+                return pieces(address, true) == 8;
+            }
+            // a second "::" leaves an empty piece on the right, which no h16 matches
+            int left = pieces(address.substring(0, gap), false);
+            int right = pieces(address.substring(gap + 2), true);
+            return left >= 0 && right >= 0 && left + right <= 7;
+        }
+
+        /** The 16-bit pieces {@code h16 *( ":" h16 )} stands for, an IPv4address last counting two, or -1. */
+        private static int pieces(String part, boolean ipv4Last) {
+            if (part.isEmpty()) {
+                return 0;
+            }
+            String[] groups = part.split(":", -1);
+            int count = 0;
+            for (int i = 0; i < groups.length; i++) {
+                if (ipv4Last && i == groups.length - 1 && IPV4.matcher(groups[i]).matches()) {
+                    count += 2;
+                } else if (H16.matcher(groups[i]).matches()) {
+                    count++;
+                } else {
+                    return -1;
+                }
+            }
+            return count;
+        }
     }
 
     // ---- Multipaz's own validation, mapped to the checks ---------------------------------------------------------
@@ -830,7 +1323,10 @@ public final class IndependentSdJwtVerifier {
 
         // ---- sdjwt.compact ---------------------------------------------------------------------------------------
 
-        /** The compact serialization: no surrounding whitespace, the trailing {@code ~}, no empty segment, Multipaz reads it. */
+        /**
+         * The compact serialization: no surrounding whitespace, the trailing {@code ~}, no empty segment, every disclosure
+         * unpadded base64url (review round 9), Multipaz reads it.
+         */
         String structure(Problems problems) {
             if (!received.equals(text)) {
                 problems.add("whitespace", "the credential carries whitespace around it; the compact serialization is the "
@@ -842,6 +1338,20 @@ public final class IndependentSdJwtVerifier {
             if (structureProblems.contains("emptyDisclosure")) {
                 problems.add("emptyDisclosure", "the credential has an empty segment ('~~'): an empty disclosure is not a "
                         + "base64url disclosure");
+            }
+            List<String> notBase64url = new ArrayList<>();
+            for (int i = 0; i < disclosures.size(); i++) {
+                if (!BASE64URL.matcher(disclosures.get(i)).matches()) {
+                    notBase64url.add("disclosure " + i + " " + shorten(disclosures.get(i)) + " ("
+                            + outsideBase64url(disclosures.get(i)) + ")");
+                }
+            }
+            if (!notBase64url.isEmpty()) {
+                problems.add("notBase64url", String.join(", ", notBase64url) + (notBase64url.size() == 1 ? " is" : " are")
+                        + " not base64url: RFC 9901 4: \"DISCLOSURE = BASE64URL\", \"BASE64URL = 1*(ALPHA / DIGIT / \"-\" "
+                        + "/ \"_\")\", and 4.2.3: \"The digest MUST be computed over the US-ASCII bytes of the base64url-encoded value that is the Disclosure\", so a "
+                        + "padded or otherwise altered encoding is another Disclosure (RFC 7515 2: base64url \"with all "
+                        + "trailing '=' characters omitted\")");
             }
             if (multipazFailure != null) {
                 problems.add("notCompact", "Multipaz SdJwt.fromCompactSerialization refuses the bytes as received: "
@@ -974,6 +1484,14 @@ public final class IndependentSdJwtVerifier {
          * the signature before it processes the disclosures. Either refusal is {@code invalid}.
          */
         String signature(Problems problems) {
+            String crit = critProblem(header);
+            if (crit != null) {
+                problems.add("crit", "the issuer JWS header's " + crit);
+            }
+            String parts = jwsPartsProblem(issuerJws.split("\\.", -1));
+            if (parts != null) {
+                problems.add("notBase64url", "in the issuer JWS, " + parts);
+            }
             if (certificates.isEmpty()) {
                 problems.add("noCertificate", "no x5c leaf certificate to verify the issuer JWS with");
                 return null;
@@ -1153,6 +1671,13 @@ public final class IndependentSdJwtVerifier {
         private static final Map<String, KeyPair> PROVISIONAL_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
 
         /**
+         * The largest provisional RSA key made (review round 9). Its length comes from a signatureValue nothing has
+         * authenticated yet, and the JDK takes about two minutes to make a 16384-bit key, its own limit; 8192 bits covers
+         * every RSA issuer key in use (HAIP and the CA/Browser Forum baseline stop at 4096).
+         */
+        static final int MAX_PROVISIONAL_RSA_BITS = 8192;
+
+        /**
          * A key that can produce the signature {@code certificate}'s signatureAlgorithm names, wherever the certificate's
          * real issuer key could. ECDSA's AlgorithmIdentifier names no curve, and a key on any curve signs under any of
          * its hashes, so one P-256 key serves; Ed25519 and Ed448 have one key size each. RSA's names no modulus, but the
@@ -1160,8 +1685,9 @@ public final class IndependentSdJwtVerifier {
          * long salt needs a long modulus), and an RSA signature is "an octet string of length k, where k is the length
          * in octets of the RSA modulus n" (8.1.1, 8.2.1): the provisional RSA key has the issuer's modulus length, the
          * signatureValue's (review round 8; it was 2048 bits, which an RSA-4096 issuer's PSS signature with a 256-byte
-         * salt exceeds). A family outside ECDSA, RSA (PKCS #1 v1.5 or PSS) and EdDSA, or an RSA signatureValue no key
-         * the JDK makes has, throws, which fails the check with {@code error}, never a pass.
+         * salt exceeds). A family outside ECDSA, RSA (PKCS #1 v1.5 or PSS) and EdDSA, an RSA signatureValue longer than
+         * {@link #MAX_PROVISIONAL_RSA_BITS} (review round 9), or one no key the JDK makes has, throws, which fails the
+         * check with {@code error}, never a pass.
          */
         private static KeyPair provisionalKey(X509Certificate certificate) {
             String signatureAlgorithm = certificate.getSigAlgName();
@@ -1173,6 +1699,12 @@ public final class IndependentSdJwtVerifier {
                         + signatureAlgorithm + ": the unanchored path cannot be processed");
             }
             int modulusBits = family.equals("RSA") ? certificate.getSignature().length * 8 : 0;
+            if (modulusBits > MAX_PROVISIONAL_RSA_BITS) {
+                throw new IllegalStateException("no provisional key for the x5c certificate " + certificate
+                        .getSubjectX500Principal() + ": its " + modulusBits + "-bit RSA signatureValue is above the "
+                        + MAX_PROVISIONAL_RSA_BITS + "-bit cap (RFC 8017 8.1.1: the signature is as long as the modulus, and "
+                        + "nothing has authenticated this one yet), so the unanchored path cannot be processed");
+            }
             String name = family.equals("RSA") ? "RSA-" + modulusBits : family;
             return PROVISIONAL_KEYS.computeIfAbsent(name, key -> {
                 try {
@@ -1439,6 +1971,7 @@ public final class IndependentSdJwtVerifier {
             Problems problems = new Problems(CHECK_DISCLOSURES);
             Set<String> refused = new HashSet<>();
             Map<String, Disclosure> byDigest = new LinkedHashMap<>();
+            Map<String, Disclosure> bySalt = new HashMap<>();
             try {
                 if (sdAlg == null) {
                     throw new IllegalStateException("no usable _sd_alg to compute digests under");
@@ -1455,12 +1988,25 @@ public final class IndependentSdJwtVerifier {
                                 + "or [salt, value] disclosure Multipaz can read: " + describe(e));
                         continue;
                     }
+                    for (Finding shape : disclosureShape(disclosure)) {
+                        problems.add(shape.code(), shape.message());
+                    }
                     if (byDigest.putIfAbsent(digest, parsed) != null) {
                         problems.add("duplicateDisclosure", "the disclosure " + shorten(disclosure) + " is sent twice");
+                        continue;
+                    }
+                    Disclosure earlier = bySalt.putIfAbsent(parsed.getSalt(), parsed);
+                    if (earlier != null) {
+                        problems.add("saltReused", "the disclosures " + label(earlier) + " and " + label(parsed) + " share "
+                                + "the salt " + shorten(parsed.getSalt()) + ": RFC 9901 4.2.1: \"The salt value MUST be unique "
+                                + "for each claim that is to be selectively disclosed\" (4.2.2: an array element takes \"The "
+                                + "salt value as described in Section 4.2.1\"), and 9.3: \"The Issuer MUST ensure that a new "
+                                + "salt value is chosen for each claim, including when the same claim name occurs at "
+                                + "different places in the structure of the SD-JWT\"");
                     }
                 }
                 Set<String> seen = new HashSet<>();
-                new DigestWalk(byDigest, seen, problems, refused).object(payload, true, null);
+                new DigestWalk(byDigest, seen, problems, refused, DIGEST_LENGTHS.get(sdAlg)).object(payload, true, null);
                 byDigest.forEach((digest, disclosure) -> {
                     if (!seen.contains(digest)) {
                         problems.add("orphan", "the disclosure " + label(disclosure) + " (digest " + shorten(digest)
@@ -1478,6 +2024,71 @@ public final class IndependentSdJwtVerifier {
 
         private static String label(Disclosure disclosure) {
             return disclosure.isArrayElement() ? "of an array element" : "of " + disclosure.getClaimName();
+        }
+
+        /**
+         * What the disclosure's own bytes break, read by this verifier rather than through Multipaz (review round 9):
+         * Multipaz 0.102.0 decodes them leniently (kotlinx.serialization reads an unquoted token as a value, and the
+         * salt and claim name of any JSON type as text), so they are decoded here as UTF-8 (RFC 9901 4.2.1:
+         * "base64url-encode the UTF-8 byte sequence of the JSON array") and read as an RFC 8259 JSON text, then the salt
+         * and the claim name are held to their JSON type. A disclosure that breaks one of these is reported and still
+         * walked, so its name is held to the name rules as well. It is called only on a disclosure Multipaz read, so the
+         * bytes are base64url and, read leniently, an array.
+         */
+        static List<Finding> disclosureShape(String disclosure) {
+            String rejected = "RFC 9901 7.1 step 3.c.ii.1: \"If the contents of the respective Disclosure is not a JSON "
+                    + "array of three elements (salt, claim name, claim value), the SD-JWT MUST be rejected\", and 3.c.iii.1 "
+                    + "for an array element: \"is not a JSON array of two elements (salt, value)\"";
+            String text;
+            try {
+                text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(Base64.getUrlDecoder().decode(disclosure))).toString();
+            } catch (java.nio.charset.CharacterCodingException e) {
+                return List.of(new Finding("notDisclosure", "the disclosure " + shorten(disclosure) + " decodes to bytes "
+                        + "that are no UTF-8 byte sequence (" + describe(e) + "): RFC 9901 4.2.1: \"base64url-encode the "
+                        + "UTF-8 byte sequence of the JSON array\", and RFC 8259 8.1: \"JSON text exchanged between systems "
+                        + "that are not part of a closed ecosystem MUST be encoded using UTF-8\"; " + rejected));
+            }
+            String json = Rfc8259.problem(text);
+            if (json != null) {
+                return List.of(new Finding("notDisclosure", "the disclosure " + shorten(disclosure) + " is no RFC 8259 "
+                        + "JSON text (" + json + "), though Multipaz's lenient reader takes it: RFC 9901 4.2.1: \"Create a "
+                        + "JSON array of three elements\"; " + rejected));
+            }
+            kotlinx.serialization.json.JsonArray array = (kotlinx.serialization.json.JsonArray) Json.Default
+                    .parseToJsonElement(text);
+            List<Finding> found = new ArrayList<>();
+            if (!array.isEmpty() && !jsonString(array.get(0))) {
+                found.add(new Finding("saltNotString", "the disclosure " + shorten(disclosure) + " carries the salt "
+                        + array.get(0) + ", not a JSON string: RFC 9901 4.2.1: \"A salt value. MUST be a string\" (4.2.2: "
+                        + "an array element takes \"The salt value as described in Section 4.2.1\"); Multipaz reads it as "
+                        + "the text " + array.get(0)));
+            }
+            if (array.size() == 3 && !jsonString(array.get(1))) {
+                found.add(new Finding("nameNotString", "the disclosure " + shorten(disclosure) + " carries the claim name "
+                        + array.get(1) + ", not a JSON string: RFC 9901 4.2.1: the claim name \"MUST be a string\"; "
+                        + "Multipaz reads it as the text " + array.get(1)));
+            }
+            return found;
+        }
+
+        private static boolean jsonString(kotlinx.serialization.json.JsonElement element) {
+            return element instanceof kotlinx.serialization.json.JsonPrimitive primitive && primitive.isString();
+        }
+
+        /**
+         * Whether {@code digest} is what RFC 9901 4.2.3 makes of a hash: the unpadded base64url (RFC 7515 2) of exactly
+         * {@code length} bytes, in its one canonical spelling (RFC 4648 3.5: the pad bits are zero).
+         */
+        static boolean isDigest(String digest, int length) {
+            try {
+                byte[] bytes = Base64.getUrlDecoder().decode(digest);
+                // re-encoding gives back only an unpadded, canonical base64url value: no '=', no other character
+                return bytes.length == length && base64Url(bytes).equals(digest);
+            } catch (IllegalArgumentException e) {
+                return false; // no base64url at all
+            }
         }
 
         /**
@@ -1528,7 +2139,7 @@ public final class IndependentSdJwtVerifier {
          * {@code refused} collects the names of the disclosures refused as {@code notDisclosable}.
          */
         private record DigestWalk(Map<String, Disclosure> byDigest, Set<String> seen, Problems problems,
-                                  Set<String> refused) {
+                                  Set<String> refused, int digestLength) {
 
             void value(Object value, String within) {
                 if (value instanceof JSONObject object) {
@@ -1603,6 +2214,15 @@ public final class IndependentSdJwtVerifier {
              * the first reference, is not walked again.
              */
             private void reference(String digest, Set<String> names, boolean top, boolean arrayElement, String within) {
+                if (!isDigest(digest, digestLength)) {
+                    problems.add("notDigest", "the " + (arrayElement ? "'...' array element" : "_sd entry") + " \""
+                            + shorten(digest) + "\" is no digest: not the unpadded base64url of " + digestLength + " bytes, "
+                            + "the output of the _sd_alg hash; RFC 9901 4.2.3: \"The bytes of the digest MUST then be "
+                            + "base64url encoded\"; 4.2.4.1: \"The _sd key MUST refer to an array of strings, each string "
+                            + "being a digest of a Disclosure or a decoy digest\"; 4.2.5: for a decoy, \"The bytes of the "
+                            + "digest MUST then be base64url encoded as above. The same digest function as for the "
+                            + "Disclosures MUST be used\"");
+                }
                 boolean repeated = !seen.add(digest);
                 if (repeated) {
                     problems.add("duplicateDigest", "the digest " + shorten(digest) + " appears more than once (RFC 9901 "
@@ -2232,8 +2852,10 @@ public final class IndependentSdJwtVerifier {
 
         /**
          * {@code status.status_list {idx, uri}} when a status entry is present (Token Status List -21 6.2). The uri
-         * "MUST be a URI conforming to [RFC3986]" ({@code uriInvalid}, review round 8); that it uses https is this
-         * gate's own rule ({@code uriNotHttps}): -21 6.2 asks for no scheme, and 11 secures the list by its signature.
+         * "MUST specify a String value" ({@code uriMissing} when absent, {@code uriInvalid} when not a string) and "MUST
+         * be a URI conforming to [RFC3986]" ({@code uriInvalid}, review rounds 8 and 9); that it uses https is this gate's
+         * own rule ({@code uriNotHttps}): -21 6.2 asks for no scheme, and 11 secures the list by its signature. The idx
+         * "MUST specify a non-negative Integer", read exactly as written (review round 9).
          */
         String status(Problems problems) {
             if (payload.opt("status") == null || payload.isNull("status")) {
@@ -2247,84 +2869,66 @@ public final class IndependentSdJwtVerifier {
                 problems.add("noStatusList", "status carries no status_list object {idx, uri}: " + status.opt("status_list"));
                 return null;
             }
-            Long index = integral(list, "idx");
-            if (index == null) {
-                problems.add("idxNotInteger", "status_list.idx is not an integer: " + list.opt("idx"));
-            } else if (index < 0) {
-                problems.add("idxNegative", "status_list.idx " + index + " is negative");
+            Object rawIndex = list.opt("idx");
+            BigDecimal index = jsonNumber(list, "idx");
+            String integer = "Token Status List -21 6.2: \"The idx (index) claim MUST specify a non-negative Integer\"";
+            if (index == null || index.stripTrailingZeros().scale() > 0) {
+                problems.add("idxNotInteger", "status_list.idx is not an integer: " + (rawIndex == null ? "absent"
+                        : JSONObject.valueToString(rawIndex)) + " (" + integer + "; RFC 8259 6 has one number type, and an "
+                        + "integer is a number with a zero fractional part, read here exactly as written, as JSON Schema "
+                        + "2020-12 validation 6.1.1 reads it: \"integer\" which matches any number with a zero fractional "
+                        + "part)");
+            } else if (index.signum() < 0) {
+                problems.add("idxNegative", "status_list.idx " + JSONObject.valueToString(rawIndex) + " is negative ("
+                        + integer + ")");
             }
-            String uri = text(list, "uri");
-            if (uri == null) {
-                problems.add("uriMissing", "status_list carries no uri: the wallet cannot fetch the list");
-                return "status_list idx " + index + ", uri null";
+            String where = "status_list idx " + (rawIndex == null ? "null" : JSONObject.valueToString(rawIndex));
+            if (!list.has("uri")) {
+                problems.add("uriMissing", "status_list carries no uri: the wallet cannot fetch the list (Token Status "
+                        + "List -21 6.2: \"The uri (URI) claim MUST specify a String value that identifies the Status List "
+                        + "Token containing the status information for the Referenced Token\")");
+                return where + ", uri absent";
+            }
+            Object rawUri = list.opt("uri");
+            if (!(rawUri instanceof String uri)) {
+                problems.add("uriInvalid", "status_list.uri is " + JSONObject.valueToString(rawUri) + ", not a string: Token "
+                        + "Status List -21 6.2 says \"The uri (URI) claim MUST specify a String value\"");
+                return where + ", uri " + JSONObject.valueToString(rawUri);
             }
             String invalid = uriProblem(uri);
             if (invalid != null) {
                 problems.add("uriInvalid", "status_list.uri \"" + uri + "\" " + invalid);
-            } else if (!"https".equalsIgnoreCase(URI.create(uri).getScheme())) {
+            } else if (!"https".equalsIgnoreCase(Rfc3986.parse(uri).scheme())) {
                 problems.add("uriNotHttps", "status_list.uri " + uri + " is not https: this gate's rule, so a wallet "
                         + "fetches the list from an authenticated host (Token Status List -21 6.2 asks only for an RFC 3986 "
                         + "URI)");
             }
-            return "status_list idx " + index + ", uri " + uri;
+            return where + ", uri " + uri;
         }
 
         /**
-         * Why a status_list uri is no URI, or null when it is one (review round 8). Token Status List -21 6.2: "The value
-         * of uri MUST be a URI conforming to [RFC3986]": ASCII characters only (RFC 3986 2), the generic syntax with valid
-         * percent-encodings ({@code java.net.URI}, RFC 2396 with the RFC 3986 IPv6 literal), and a scheme, since a
-         * relative reference is no URI (RFC 3986 4.1, 4.2). RFC 9110 4.2.1 and 4.2.2: "A sender MUST NOT generate an
-         * "https" URI with an empty host identifier. A recipient that processes such a URI reference MUST reject it as
-         * invalid", and an http(s) URI is "//" authority (with a host) and a path.
+         * Why a status_list uri is no URI, or null when it is one (review rounds 8 and 9). Token Status List -21 6.2:
+         * "The value of uri MUST be a URI conforming to [RFC3986]": RFC 3986 Appendix A's {@code URI} rule, checked by
+         * {@link Rfc3986} from the ABNF (ASCII only, a scheme, a well-formed authority with a digits-only port and an
+         * IPv6 or IPvFuture literal, components without excluded characters, valid percent-encodings). For http and
+         * https, RFC 9110 4.2.1 and 4.2.2: an http(s) URI is "//" authority and a path, and "A sender MUST NOT generate
+         * an "https" URI with an empty host identifier. A recipient that processes such a URI reference MUST reject it as
+         * invalid".
          */
         static String uriProblem(String uri) {
-            for (int i = 0; i < uri.length(); i++) {
-                char c = uri.charAt(i);
-                if (c <= 0x20 || c >= 0x7f) {
-                    return "holds the character U+" + String.format("%04X", (int) c) + " at index " + i + ": RFC 3986 2 "
-                            + "builds a URI from ASCII characters only, and Token Status List -21 6.2 says \"The value of "
-                            + "uri MUST be a URI conforming to [RFC3986]\"";
-                }
+            String conforming = ": Token Status List -21 6.2 says \"The value of uri MUST be a URI conforming to "
+                    + "[RFC3986]\"";
+            Rfc3986 parsed = Rfc3986.parse(uri);
+            if (parsed.problem() != null) {
+                return parsed.problem() + conforming;
             }
-            URI parsed;
-            try {
-                parsed = new URI(uri);
-            } catch (URISyntaxException e) {
-                return "is not a URI (" + e.getMessage() + "): Token Status List -21 6.2 says \"The value of uri MUST "
-                        + "be a URI conforming to [RFC3986]\"";
-            }
-            if (parsed.getScheme() == null) {
-                return "is a relative reference, not a URI (RFC 3986 4.1, 4.2: a URI has a scheme): Token Status List "
-                        + "-21 6.2 says \"The value of uri MUST be a URI conforming to [RFC3986]\"";
-            }
-            String scheme = parsed.getScheme();
-            if (("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
-                    && (parsed.isOpaque() || hostOf(parsed).isEmpty())) {
-                return "has no host: RFC 9110 4.2.2 (4.2.1 for http) writes an " + scheme.toLowerCase(java.util.Locale.ROOT)
-                        + " URI as \"//\" authority and a path, and says \"A sender MUST NOT generate an \"https\" URI "
-                        + "with an empty host identifier. A recipient that processes such a URI reference MUST reject "
-                        + "it as invalid\"";
+            String scheme = parsed.scheme().toLowerCase(java.util.Locale.ROOT);
+            if (("https".equals(scheme) || "http".equals(scheme)) && (parsed.host() == null || parsed.host().isEmpty())) {
+                return "has no host: RFC 9110 4.2.2 (4.2.1 for http) writes an " + scheme + " URI as \"//\" authority "
+                        + "and a path, and says \"A sender MUST NOT generate an \"https\" URI with an empty host "
+                        + "identifier. A recipient that processes such a URI reference MUST reject it as invalid\"";
             }
             return null;
-        }
-
-        /**
-         * A hierarchical URI's host as written: {@code java.net.URI.getHost()}, or, when it reads the authority as a
-         * registry name (RFC 3986 3.2.2 allows {@code _} in a reg-name), the authority without userinfo and port.
-         */
-        private static String hostOf(URI uri) {
-            if (uri.getHost() != null) {
-                return uri.getHost();
-            }
-            String authority = uri.getRawAuthority();
-            if (authority == null) {
-                return "";
-            }
-            String host = authority.substring(authority.lastIndexOf('@') + 1);
-            if (host.startsWith("[")) {
-                return host.indexOf(']') < 0 ? "" : host.substring(0, host.indexOf(']') + 1);
-            }
-            return host.lastIndexOf(':') < 0 ? host : host.substring(0, host.lastIndexOf(':'));
         }
 
         // ---- sdjwt.kb --------------------------------------------------------------------------------------------
@@ -2370,6 +2974,14 @@ public final class IndependentSdJwtVerifier {
                 problems.add("notThisCredential", "the presentation's issuer part is not this credential with every "
                         + "disclosure: the key binding would be verified for other bytes");
             }
+            String parts = jwsPartsProblem(segments);
+            if (parts != null) {
+                problems.add("notBase64url", "in the KB-JWT, " + parts);
+            }
+            String crit = critProblem(kbHeader);
+            if (crit != null) {
+                problems.add("crit", "the KB-JWT header's " + crit);
+            }
             if (!KB_TYP.equals(text(kbHeader, "typ"))) {
                 problems.add("typ", "the KB-JWT typ is " + kbHeader.opt("typ") + ", not " + KB_TYP);
             }
@@ -2377,13 +2989,14 @@ public final class IndependentSdJwtVerifier {
                 problems.add("alg", "the KB-JWT alg " + kbHeader.opt("alg") + " is not one of " + ALLOWED_ALGS);
             }
             BigDecimal iat = numericDate(claims, "iat");
-            long earliest = at.minus(maxAge).getEpochSecond();
-            long latest = at.getEpochSecond() + CLOCK_SKEW_SECONDS;
+            // review round 9: both bounds exact, to the nanosecond (the lower one was floored to the second)
+            BigDecimal earliest = seconds(at).subtract(seconds(maxAge));
+            BigDecimal latest = seconds(at).add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS));
             if (iat == null) {
                 problems.add("iatMissing", "the KB-JWT carries no numeric iat");
-            } else if (iat.compareTo(seconds(at).add(BigDecimal.valueOf(CLOCK_SKEW_SECONDS))) > 0) {
+            } else if (iat.compareTo(latest) > 0) {
                 problems.add("iatFuture", "the KB-JWT iat " + date(iat) + " is after " + at);
-            } else if (iat.compareTo(BigDecimal.valueOf(earliest)) < 0) {
+            } else if (iat.compareTo(earliest) < 0) {
                 problems.add("iatTooOld", "the KB-JWT iat " + date(iat) + " is more than " + maxAge
                         + " before " + at + ": a replayed presentation");
             }
@@ -2454,8 +3067,11 @@ public final class IndependentSdJwtVerifier {
                 org.multipaz.crypto.PublicKey issuerKey = issuerSignatureVerified ? leafKey : null;
                 Function1<String, Boolean> nonceCheck = kb.nonce()::equals;
                 Function1<String, Boolean> audienceCheck = kb.audience()::equals;
-                Function1<kotlin.time.Instant, Boolean> iatCheck = instant -> instant.getEpochSeconds() >= earliest
-                        && instant.getEpochSeconds() <= latest;
+                // an integer iat (a fractional one never reaches Multipaz, above), against the exact bounds
+                Function1<kotlin.time.Instant, Boolean> iatCheck = instant -> {
+                    BigDecimal seconds = BigDecimal.valueOf(instant.getEpochSeconds());
+                    return seconds.compareTo(earliest) >= 0 && seconds.compareTo(latest) <= 0;
+                };
                 try {
                     SdJwtKb parsed = await(c -> SdJwtKb.Companion.fromCompactSerialization(presentation, c));
                     await(c -> parsed.verify(issuerKey, nonceCheck, audienceCheck, iatCheck, List.of(), c));

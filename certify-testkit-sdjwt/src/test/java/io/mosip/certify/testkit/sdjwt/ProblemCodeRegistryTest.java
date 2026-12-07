@@ -134,7 +134,8 @@ class ProblemCodeRegistryTest {
      * Review rounds 2 to 4: the problems that mean a rule was never verified, that the bytes were forged or bound to
      * another credential or key (round 4, the coordinator's decision under non-negotiable 2), that {@code cnf} represents
      * more than one key (round 4, RFC 7800 3.1), that the x5c chain is broken or the credential must not be issued (round
-     * 5), or that the sample must not exist, are registered codes the verifier
+     * 5), that a JWS carries a crit this verifier cannot process or a part that is no base64url (round 9, RFC 7515
+     * 4.1.11 and 5.2), or that the sample must not exist, are registered codes the verifier
      * reports, and the gap registry refuses each as a {@code .gaps} line however it is offered: parsed, added, or carried
      * over by {@code plus}.
      */
@@ -152,7 +153,10 @@ class ProblemCodeRegistryTest {
                 "x5c.anchor:issuerNameMismatch", "x5c.anchor:issuerSignatureInvalid",
                 // review round 5: _sd_alg below the top level (RFC 9901 4.1.1), a clear claim disclosed, an iss the
                 // signing certificate does not bind
-                "sdjwt.disclosures:nestedSdAlg", "sdjwt.disclosures:notDisclosable", "x5c.san:issMismatch");
+                "sdjwt.disclosures:nestedSdAlg", "sdjwt.disclosures:notDisclosable", "x5c.san:issMismatch",
+                // review round 9: a crit the verifier cannot process makes the JWS invalid (RFC 7515 4.1.11), and a part
+                // that is no unpadded base64url means "the signature or MAC cannot be validated" (5.2)
+                "sdjwt.signature:crit", "sdjwt.signature:notBase64url", "sdjwt.kb:crit", "sdjwt.kb:notBase64url");
         for (String key : neverDeclarable) {
             String check = key.substring(0, key.indexOf(':'));
             String code = key.substring(key.indexOf(':') + 1);
@@ -175,6 +179,13 @@ class ProblemCodeRegistryTest {
                 "x5c.anchor:issuerNotCa"), IndependentSdJwtVerifier.parseGaps("cnf:holderKeyUnresolvable # N-03\n"
                 + "cnf:kidOnly # F3\nsdjwt.kb:noCnfJwk # F3\nx5c.san:noSan # N-03\nx5c.anchor:issuerNotCa # r\n", "s.gaps")
                 .gaps().keySet());
+        // review round 9: an issuer's breach of an RFC 9901 producer rule is declarable, like weakSalt; a padded
+        // disclosure is another Disclosure, hashed as sent (4.2.3), not a JWS that cannot be validated
+        assertEquals(Set.of("sdjwt.compact:notBase64url", "sdjwt.disclosures:saltNotString",
+                "sdjwt.disclosures:nameNotString", "sdjwt.disclosures:notDigest", "sdjwt.disclosures:saltReused"),
+                IndependentSdJwtVerifier.parseGaps("sdjwt.compact:notBase64url # r\nsdjwt.disclosures:saltNotString # r\n"
+                        + "sdjwt.disclosures:nameNotString # r\nsdjwt.disclosures:notDigest # r\n"
+                        + "sdjwt.disclosures:saltReused # r\n", "s.gaps").gaps().keySet());
     }
 
     /** Review round 2, M-A: a never-declarable entry must be a code of the registry it protects, so a typo cannot protect nothing. */

@@ -296,8 +296,10 @@ jobs:
         # (cnf:keysDisagree, cnf:multipleMethods), cnf:privateKey, an x5c certificate the next one did not issue
         # (x5c.anchor:issuerNameMismatch, x5c.anchor:issuerSignatureInvalid: the chain's own RFC 5280 6.1 rules run with
         # or without an anchor), an _sd_alg below the top level (sdjwt.disclosures:nestedSdAlg), a disclosed clear claim
-        # (sdjwt.disclosures:notDisclosable, beside its clear copy or behind a repeated digest too) or an iss the leaf
-        # does not bind (x5c.san:issMismatch). The JDK PKIX validator anchors the chain, and without an anchor still
+        # (sdjwt.disclosures:notDisclosable, beside its clear copy or behind a repeated digest too), an iss the leaf
+        # does not bind (x5c.san:issMismatch), a crit header the verifier cannot process (sdjwt.signature:crit,
+        # sdjwt.kb:crit, RFC 7515 4.1.11) or a JWS part that is no unpadded base64url (sdjwt.signature:notBase64url,
+        # sdjwt.kb:notBase64url, RFC 7515 5.2). The JDK PKIX validator anchors the chain, and without an anchor still
         # processes every x5c certificate, the topmost under a provisional anchor, so x5c.anchor:noAnchorSupplied stands
         # for the trust decision alone; each sample is verified at its own .clock.
         # This step makes it a named merge gate: the samples must be there with their sidecars, the negative mutations

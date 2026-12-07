@@ -47,9 +47,11 @@ key (`cnf:notTheHolderKey`), a `cnf` that represents more than one key (`cnf:key
 a private key (`cnf:privateKey`), an `x5c` certificate the next one did not issue (`x5c.anchor:issuerNameMismatch`,
 `x5c.anchor:issuerSignatureInvalid`), an `_sd_alg` below the top level (`sdjwt.disclosures:nestedSdAlg`), a disclosed
 clear claim (`sdjwt.disclosures:notDisclosable`, reported beside its clear copy too, review round 6, and at every
-reference to its digest, review round 7) or an `iss` the
-leaf does not bind (`x5c.san:issMismatch`), may be declared by any sidecar: these are the seventeen codes of
-`IndependentSdJwtVerifier.NEVER_DECLARABLE`. The keymanager samples' `x5c.anchor:noAnchorSupplied` stands for the trust
+reference to its digest, review round 7), an `iss` the
+leaf does not bind (`x5c.san:issMismatch`), a `crit` header the verifier cannot process (`sdjwt.signature:crit`,
+`sdjwt.kb:crit`, RFC 7515 4.1.11) or a JWS part that is no unpadded base64url (`sdjwt.signature:notBase64url`,
+`sdjwt.kb:notBase64url`, RFC 7515 5.2; both review round 9), may be declared by any sidecar: these are the twenty-one
+codes of `IndependentSdJwtVerifier.NEVER_DECLARABLE`. The keymanager samples' `x5c.anchor:noAnchorSupplied` stands for the trust
 decision alone: without an anchor the verifier still runs JDK PKIX over every `x5c` certificate, the topmost under a
 provisional anchor (review round 6), and those samples' single leaf passes it, so their declared gaps are unchanged. The
 `flipped-signature` mutation still reports `sdjwt.signature:invalid`: it is held to that `.expect` code, never declared.
