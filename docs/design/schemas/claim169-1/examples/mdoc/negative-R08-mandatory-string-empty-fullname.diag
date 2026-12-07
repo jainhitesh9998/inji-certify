@@ -1,0 +1,15 @@
+{
+  "id": "TEST-NID-0002",
+  "language": "eng",
+  "fullName": "",
+  "dateOfBirth": 1004("1985-11-30"),
+  "countryOfIssuance": "IN",
+  "face": [
+    {
+      "data": h'FFD8FFE000104A46494600010100000100010000FFD9',
+      "format": 0,
+      "subFormat": 1
+    }
+  ],
+  "issuingAuthority": "Lorem Ipsum Demo National ID Authority (TEST ONLY)"
+}

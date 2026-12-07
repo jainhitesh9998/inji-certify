@@ -1,8 +1,9 @@
 /*
  * ISO/IEC 18013-5 IssuerSigned reading and the checks a credential must pass before this browser keeps it (P5-03a,
- * plan section 4.2). Nothing here re-encodes an issued item: an IssuerSignedItemBytes is returned as the exact byte
- * range it arrived in, because the digest the issuer signed is computed over those bytes (ISO/IEC 18013-5 9.1.2.5), and
- * a DeviceResponse later carries the same slice.
+ * plan section 4.2), and the presentation the wallet builds from it: the OpenID4VP 1.0 `SessionTranscript` and the
+ * `DeviceResponse` (P5-03b, plan sections 4.7 and 4.14). Nothing here re-encodes an issued item: an IssuerSignedItemBytes
+ * is returned as the exact byte range it arrived in, because the digest the issuer signed is computed over those bytes
+ * (ISO/IEC 18013-5 9.1.2.5), and a DeviceResponse carries the same slice.
  *
  * Depends on cbor.js (the global `Cbor`): `Cbor.spans` supplies the byte ranges, `Cbor.tagged` the tag of a data item,
  * `Cbor.decodeTyped` the values. Every map is read typed (a `Map` whose integer keys are numbers and whose text keys are
@@ -242,7 +243,8 @@ var Mdoc = (function () {
 
   /**
    * Reads one IssuerSigned (ISO/IEC 18013-5 8.3.2.1.2) without changing a byte:
-   * `{nameSpaces: {ns: [{elementIdentifier, digestID, elementValue, raw}]}, issuerAuth: {raw, alg, x5chain, mso}}`.
+   * `{nameSpaces: Map<ns, [{elementIdentifier, digestID, elementValue, raw}]>, issuerAuth: {raw, alg, x5chain,
+   * x5chainHeader, mso}}`.
    * `raw` is the exact `[start, end)` slice of `input`, so the tag-24 IssuerSignedItemBytes and the IssuerAuth can be
    * carried into a DeviceResponse exactly as issued. Throws a message naming what is wrong.
    *
@@ -264,8 +266,12 @@ var Mdoc = (function () {
    * behind them: each is a shape the CDDL or RFC 9052 / RFC 9053 / RFC 9360 does not allow, read from the bytes the
    * page would carry.
    *
-   * Maps are read typed (`Map`), so `mso` and each `elementValue` that is a map are `Map`s; `nameSpaces` is an object
-   * with no prototype, so a namespace named "__proto__" is a namespace like any other.
+   * Maps are read typed (`Map`), so `mso`, `nameSpaces` and each `elementValue` that is a map are `Map`s. Reading a
+   * `Map` is this page's own choice, and it keeps what the issuer wrote: the namespaces in their encoded order, and any
+   * text as a key. An object would reorder the namespaces whose names look like integers ("2" before "10") and, with a
+   * prototype, hide a namespace named "__proto__". What plan 4.7 requires is that the items of a namespace keep their
+   * order (encodings of the same items must not shuffle); keeping the namespaces' order too is the conservative reading,
+   * since the credential is written back with the items the user chose and the issuer's own order costs nothing.
    */
   function readIssuerSigned(input) {
     var bytes = bytesOf(input);
@@ -317,19 +323,23 @@ var Mdoc = (function () {
     var unprotectedRange = ranges.get(pathKey(["issuerAuth", 1]));
     var unprotectedHeader = headerOf(bytes.subarray(unprotectedRange.start, unprotectedRange.end), "unprotected header");
     requireDisjointBuckets(protectedHeader, unprotectedHeader);
-    var x5chain = x5chainOf(headerValue(protectedHeader, unprotectedHeader, 33));
+    // where the chain was found is kept, because a caller that validates it must refuse the protected placement
+    // (ISO/IEC 18013-5 9.1.2.4; `issuerChain`, P5-03c). `requireDisjointBuckets` has made sure only one bucket has it.
+    var protectedChain = intLabel(protectedHeader, 33);
+    var chainLabel = protectedChain !== undefined ? protectedChain : intLabel(unprotectedHeader, 33);
+    var x5chain = x5chainOf(chainLabel);
     var alg = headerValue(protectedHeader, unprotectedHeader, 1);
 
-    // no prototype: a namespace named "__proto__" is stored as one, not as this object's prototype (which would hide its
-    // items from every check that lists the namespaces)
-    var nameSpaces = Object.create(null);
+    // a Map, not an object: the order the namespaces arrived in is the order a DeviceResponse writes them back in, and
+    // a namespace named "2" or "__proto__" is a namespace like any other (plan 4.7)
+    var nameSpaces = new Map();
     var decoded = value.has("nameSpaces") ? value.get("nameSpaces") : new Map();
     if (value.has("nameSpaces")) requireMajor(bytes, ranges.get(pathKey(["nameSpaces"])), 5, "IssuerSigned nameSpaces");
     if (!(decoded instanceof Map)) throw new Error("IssuerSigned nameSpaces is not a map");
     decoded.forEach(function (items, namespace) {
       if (!Array.isArray(items)) throw new Error("the namespace " + namespace + " is not an array of IssuerSignedItems");
       requireMajor(bytes, ranges.get(pathKey(["nameSpaces", namespace])), 4, "the namespace " + namespace);
-      nameSpaces[namespace] = items.map(function (item, index) {
+      nameSpaces.set(namespace, items.map(function (item, index) {
         var elementIdentifier = field(item, "elementIdentifier");
         var digestID = field(item, "digestID");
         if (typeof elementIdentifier !== "string" || typeof digestID !== "number") {
@@ -348,7 +358,7 @@ var Mdoc = (function () {
           elementValue: item.get("elementValue"),
           raw: bytes.subarray(itemRange.start, itemRange.end),
         };
-      });
+      }));
     });
 
     return {
@@ -357,13 +367,230 @@ var Mdoc = (function () {
         raw: bytes.subarray(issuerAuthRange.start, issuerAuthRange.end),
         alg: alg === undefined ? undefined : alg.value,
         x5chain: x5chain,
+        x5chainHeader: chainLabel === undefined ? null : protectedChain === undefined ? "unprotected" : "protected",
         mso: mso,
       },
     };
   }
 
+  /**
+   * The certificates of one IssuerSigned's issuerAuth, for a caller that validates them (P5-03c).
+   *
+   * ISO/IEC 18013-5 9.1.2.4 puts the x5chain in the *unprotected* header. P5-03a reads it from either bucket, because it
+   * validates no chain, and refuses a label carried in both (RFC 9052 section 3); refusing the protected-only placement
+   * is left to the package that first reads a chain to validate it, and that is this one (decision log, P5-03a review
+   * round 3). The refusal comes before anything parses a certificate: this function returns the DER a caller would then
+   * read, and it throws instead when the placement is the wrong one. P5-03d's `trusted_authorities` aki filter matches
+   * the chain this check has placed.
+   */
+  function issuerChain(input) {
+    var read = readIssuerSigned(input);
+    if (read.issuerAuth.x5chainHeader === "protected") {
+      throw new Error("the issuerAuth x5chain is only in the protected header; ISO/IEC 18013-5 9.1.2.4 puts it in the "
+        + "unprotected header");
+    }
+    return read.issuerAuth.x5chain;
+  }
+
   function refuse(code, message) {
     return { ok: false, code: code, message: message };
+  }
+
+  /* ---------------------------------------------------------------- presentation (P5-03b, plan 4.7) */
+
+  /** The COSE algorithm identifiers a device signature may carry (HAIP 1.0 section 7 allows either). */
+  var DEVICE_SIGNATURE_ALGORITHMS = [-7, -9];
+
+  /**
+   * The OpenID4VP 1.0 `SessionTranscript` (VP 1.0 Appendix B.2.6.1):
+   *
+   *   SessionTranscript = [null, null, OpenID4VPHandover]
+   *   OpenID4VPHandover = ["OpenID4VPHandover", SHA-256(CBOR([client_id, nonce, jwkThumbprint, response_uri]))]
+   *
+   * `jwkThumbprint` is the 32-byte RFC 7638 SHA-256 thumbprint of the verifier's response-encryption key when the
+   * response is encrypted (`direct_post.jwt`), and null otherwise. DeviceEngagementBytes and EReaderKeyBytes are null
+   * because a browser redirect carries neither (B.2.6.1: "DeviceEngagementBytes MUST be null. EReaderKeyBytes MUST be
+   * null."). Returns the encoded `SessionTranscript` bytes.
+   */
+  async function oid4vpSessionTranscript(options) {
+    var nonce = (options || {}).nonce;
+    var responseUri = (options || {}).responseUri;
+    if (typeof (options || {}).clientId !== "string" || !options.clientId) {
+      throw new Error("the OpenID4VP handover needs the request object's client_id");
+    }
+    if (typeof nonce !== "string" || !nonce) {
+      throw new Error("the OpenID4VP handover needs the request object's nonce");
+    }
+    if (typeof responseUri !== "string" || !responseUri) {
+      throw new Error("the OpenID4VP handover needs the request object's response_uri");
+    }
+    var thumbprint = options.jwkThumbprint === undefined ? null : options.jwkThumbprint;
+    if (thumbprint !== null) {
+      if (!(thumbprint instanceof Uint8Array) || thumbprint.length !== 32) {
+        throw new Error("the OpenID4VP handover's jwkThumbprint is a 32-byte SHA-256 thumbprint (RFC 7638) or null");
+      }
+    }
+    var info = Cbor.encode([options.clientId, nonce, thumbprint === null ? null : thumbprint, responseUri]);
+    var hash = await digestOf("SHA-256", info);
+    return Cbor.encode([null, null, ["OpenID4VPHandover", hash]]);
+  }
+
+  /**
+   * Whether the MSO's `deviceKey` is the key a record holds (ISO/IEC 18013-5 9.1.2.4, plan 4.2 check 3): an EC2 P-256
+   * COSE_Key whose x and y are the record's public JWK's. Returns null when it is, and the reason when it is not.
+   * `-3` (y) may be a bool instead of a bstr, the compressed point whose sign is that bool (RFC 9053 7.1.1).
+   */
+  function deviceKeyProblem(mso, publicJwk) {
+    var deviceKey = field(field(mso, "deviceKeyInfo"), "deviceKey");
+    if (!(deviceKey instanceof Map)) return "the credential's MSO carries no deviceKey";
+    if (deviceKey.get(1) !== 2) return "the credential's deviceKey is not an EC2 COSE key (label 1 must be 2)";
+    if (deviceKey.get(-1) !== 1) return "the credential's deviceKey is not a P-256 key (label -1 must be 1)";
+    var keyY = deviceKey.get(-3);
+    if (!(deviceKey.get(-2) instanceof Uint8Array) || !(keyY instanceof Uint8Array || typeof keyY === "boolean")) {
+      return "the credential's deviceKey carries no P-256 coordinates (labels -2 and -3)";
+    }
+    var jwk = publicJwk || {};
+    var sameY = keyY instanceof Uint8Array ? base64url(keyY) === jwk.y : ySign(jwk.y) === keyY;
+    if (base64url(deviceKey.get(-2)) !== jwk.x || !sameY) {
+      return "the credential's deviceKey is not this record's key: it was issued to another holder";
+    }
+    return null;
+  }
+
+  /**
+   * The DeviceResponse for one kept credential (ISO/IEC 18013-5 8.3.2.1.2.2, plan 4.7):
+   *
+   *   DeviceResponse = {"version": "1.0", "documents": [Document], "status": 0}
+   *   Document     = {"docType", "issuerSigned": {? "nameSpaces", "issuerAuth"}, "deviceSigned": …}
+   *
+   * Every `nameSpaces` entry is a slice of the kept bytes (`item.raw`), and `issuerAuth` is the kept IssuerAuth's own
+   * slice, so the digests the issuer signed still cover exactly what is presented (9.1.2.5). `chosen` names the
+   * disclosed elements as `[namespace, elementIdentifier]` pairs; the kept order decides the order they are written in
+   * (9.1.3.4 hashes each item, so order only matters for reproducibility). A namespace with no chosen element is
+   * omitted, never written as an empty array (`[+ IssuerSignedItemBytes]` requires at least one).
+   *
+   * `deviceSigned.nameSpaces` is `#6.24(bstr .cbor {})`, `d8 18 41 a0`: the wallet asserts no device-signed element, and
+   * the mDL profile has none (18013-5 9.1.3.4). The device signature is a COSE_Sign1 with a detached payload over
+   * `DeviceAuthenticationBytes = #6.24(bstr .cbor ["DeviceAuthentication", SessionTranscript, docType,
+   * DeviceNameSpacesBytes])` (9.1.3.4, 9.1.3.6), signed by the record's own non-extractable key. The COSE signature of
+   * ES256 is WebCrypto's 64-byte `r ‖ s` (RFC 9053 2.1, W3C WebCrypto 23.7.1), which is what `subtle.sign` returns.
+   *
+   * `options.alg` is the COSE algorithm label in the protected header: -7 (ES256) by default, -9 (ESP256, the same
+   * algorithm fully specified) only when the verifier's `deviceauth_alg_values` lists -9 and not -7 (plan 4.7).
+   *
+   * The signature the page just made is verified against the record's public key before anything is returned: the
+   * record's public key is the MSO's `deviceKey` (checked above), so a signature that does not check under it was made
+   * with another key, which is a record whose private key does not belong to its credential. Such a record refuses to
+   * sign rather than present a response no verifier would accept (plan 4.7).
+   *
+   * Returns `{bytes, docType, alg, disclosed}`, where `disclosed` lists what the response carries in kept order. Throws
+   * with the reason instead: a chosen element the credential does not have, a docType other than the kept one, a record
+   * whose public key is not the MSO's `deviceKey` (a key from another credential) or whose private key does not match
+   * its own public key, a transcript that is not one CBOR item, or an algorithm the page does not sign with.
+   */
+  async function deviceResponse(record, chosen, sessionTranscript, options) {
+    var opts = options || {};
+    var read = readIssuerSigned(bytesOf(record.issuerSigned));
+    var mso = read.issuerAuth.mso;
+    var docType = field(mso, "docType");
+    if (typeof docType !== "string" || !docType) throw new Error("the credential's MSO names no docType");
+    if (typeof record.docType === "string" && record.docType !== docType) {
+      throw new Error("the record names the docType " + JSON.stringify(record.docType) + ", and its MSO "
+        + JSON.stringify(docType) + "; a DeviceResponse carries the docType the issuer signed");
+    }
+    if (opts.docType !== undefined && opts.docType !== docType) {
+      throw new Error("a DeviceResponse for " + JSON.stringify(opts.docType) + " cannot be built from this "
+        + JSON.stringify(docType) + " credential");
+    }
+    var problem = deviceKeyProblem(mso, record.publicJwk);
+    if (problem !== null) throw new Error(problem);
+    if (!record.privateKey) {
+      throw new Error("the record carries no signing key");
+    }
+    var alg = opts.alg === undefined ? -7 : opts.alg;
+    if (DEVICE_SIGNATURE_ALGORITHMS.indexOf(alg) < 0) {
+      throw new Error("a device signature carries the COSE algorithm -7 (ES256) or -9 (ESP256), not " + String(alg));
+    }
+    // The signature made below is checked with the record's own public key, so the key has to be one WebCrypto can
+    // import: refuse anything else before signing rather than after
+    if (record.publicJwk.kty !== "EC" || record.publicJwk.crv !== "P-256") {
+      throw new Error("the record's public key is not an EC P-256 key, so the signature this page makes cannot be checked"
+        + " against it");
+    }
+
+    // the disclosed items, grouped by namespace in the kept order (`read.nameSpaces` is a Map, so that order is the
+    // issuer's); a namespace with nothing chosen is omitted. A pair's key is its JSON array: a join on any separator
+    // can collide (a namespace that holds the separator), JSON cannot.
+    var keyOf = function (namespace, identifier) {
+      return JSON.stringify([namespace, identifier]);
+    };
+    var wanted = new Set();
+    (chosen || []).forEach(function (pair) {
+      if (!Array.isArray(pair) || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
+        throw new Error("a chosen element is a [namespace, elementIdentifier] pair");
+      }
+      wanted.add(keyOf(pair[0], pair[1]));
+    });
+    var known = new Set();
+    var nameSpaces = new Map();
+    var disclosed = [];
+    read.nameSpaces.forEach(function (namespaceItems, namespace) {
+      var items = namespaceItems.filter(function (item) {
+        known.add(keyOf(namespace, item.elementIdentifier));
+        return wanted.has(keyOf(namespace, item.elementIdentifier));
+      });
+      if (!items.length) return;
+      nameSpaces.set(namespace, items.map(function (item) {
+        disclosed.push([namespace, item.elementIdentifier]);
+        return new Cbor.Raw(item.raw);
+      }));
+    });
+    wanted.forEach(function (key) {
+      if (!known.has(key)) {
+        var pair = JSON.parse(key);
+        throw new Error("the credential carries no " + JSON.stringify(pair[0]) + "/" + JSON.stringify(pair[1])
+          + " element to disclose");
+      }
+    });
+
+    // DeviceNameSpacesBytes = #6.24(bstr .cbor {}); the bytes are d8 18 41 a0
+    var deviceNameSpaces = new Cbor.Tagged(24, Cbor.encode(new Map()));
+    var deviceAuthentication = ["DeviceAuthentication", new Cbor.Raw(sessionTranscript), docType, deviceNameSpaces];
+    // DeviceAuthenticationBytes = #6.24(bstr .cbor DeviceAuthentication): the payload the signature covers
+    var deviceAuthenticationBytes = Cbor.encode(new Cbor.Tagged(24, Cbor.encode(deviceAuthentication)));
+    var protectedHeader = Cbor.encode(new Map([[1, alg]]));
+    // RFC 9052 4.4: Sig_structure = ["Signature1", body_protected, external_aad, payload], payload detached
+    var toBeSigned = Cbor.encode(["Signature1", protectedHeader, new Uint8Array(0), deviceAuthenticationBytes]);
+    var signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, record.privateKey,
+      toBeSigned));
+    if (signature.length !== 64) {
+      throw new Error("WebCrypto returned a " + signature.length + "-byte signature; a COSE ES256 signature is the 64-byte"
+        + " r || s (RFC 9053 section 2.1)");
+    }
+    // The record's public key is the MSO's deviceKey (checked before signing), so a signature that does not verify under
+    // it was made with another key: the record's private key is not the one its credential was issued to. Refuse rather
+    // than present a response every verifier will reject (plan 4.7, "a record whose key was swapped refuses to sign").
+    var ownKey = await crypto.subtle.importKey("jwk",
+      { kty: "EC", crv: "P-256", x: record.publicJwk.x, y: record.publicJwk.y },
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, ownKey, signature, toBeSigned))) {
+      throw new Error("the device signature does not verify with the record's own public key: this record's private key"
+        + " is not the key its credential was issued to, so nothing was presented");
+    }
+
+    var issuerSigned = new Map();
+    if (nameSpaces.size) issuerSigned.set("nameSpaces", nameSpaces);
+    issuerSigned.set("issuerAuth", new Cbor.Raw(read.issuerAuth.raw));
+    var document = new Map([
+      ["docType", docType],
+      ["issuerSigned", issuerSigned],
+      ["deviceSigned", new Map([
+        ["nameSpaces", deviceNameSpaces],
+        ["deviceAuth", new Map([["deviceSignature", [protectedHeader, new Map(), null, signature]]])],
+      ])],
+    ]);
+    var response = new Map([["version", "1.0"], ["documents", [document]], ["status", 0]]);
+    return { bytes: Cbor.encode(response), docType: docType, alg: alg, disclosed: disclosed };
   }
 
   async function digestOf(algorithm, bytes) {
@@ -462,12 +689,12 @@ var Mdoc = (function () {
         + "; SHA-256, SHA-384 and SHA-512 are supported.");
     }
     var valueDigests = field(mso, "valueDigests");
-    for (var namespace of Object.keys(read.nameSpaces)) {
+    for (var namespace of read.nameSpaces.keys()) {
       var byDigestId = field(valueDigests, namespace);
       if (!(byDigestId instanceof Map)) {
         return refuse("digest", "The credential's MSO has no valueDigests for the namespace " + namespace + ".");
       }
-      var items = read.nameSpaces[namespace];
+      var items = read.nameSpaces.get(namespace);
       for (var item of items) {
         // DigestID = uint (ISO/IEC 18013-5 9.1.2.4): the integer key, never a text key that prints alike
         var expected = byDigestId.get(item.digestID);
@@ -491,7 +718,10 @@ var Mdoc = (function () {
 
   return {
     readIssuerSigned: readIssuerSigned,
+    issuerChain: issuerChain,
     checkKeepable: checkKeepable,
+    oid4vpSessionTranscript: oid4vpSessionTranscript,
+    deviceResponse: deviceResponse,
     MAX_ISSUER_SIGNED_BYTES: MAX_ISSUER_SIGNED_BYTES,
     MAX_CREDENTIALS: MAX_CREDENTIALS,
   };

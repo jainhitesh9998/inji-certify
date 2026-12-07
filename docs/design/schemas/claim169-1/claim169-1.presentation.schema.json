@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tag:loremipsum.co.in,2026-12-05:claim169-1:presentation-schema",
+  "title": "claim169-1: national-ID claims using the MOSIP Claim 169 vocabulary (SD-JWT VC as presented)",
+  "description": "Validates the processed payload of an SD-JWT VC presentation (RFC 9901 section 7.1; _sd and _sd_alg removed), which holds the plain claims and only the disclosures the holder chose. draft-ietf-oauth-sd-jwt-vc-28 section 5.6: 'Whether a mandatory claim was included can be determined by a Holder that has all Disclosures by evaluating the path against the complete Unsecured Payload. A Verifier MUST NOT treat absence of a selectively disclosable claim from a presentation as evidence that the Issuer failed to include a mandatory claim.' So a mandatory claim the profile makes selectively disclosable (id, fullName, dateOfBirth, face: SD 'always' in doc 21 section 2.3.3) may be absent here, while a mandatory plain claim (SD 'never': language, countryOfIssuance, issuingAuthority, and the registered claim vct) cannot be withheld and must be present. Every claim that is present obeys the same value rules as at issuance, and the claim set stays closed. The rules are not repeated here: they are the $defs of claim169-1.schema.json, referred to by its $id, a tag URI (RFC 4151) that resolves nowhere, so a validator is given both files and never fetches one. The issued credential, every disclosure applied, is validated with claim169-1.schema.json instead. The required names are also listed under properties, with no rule, so that a strict validator (ajv strictRequired) checks the list for typos.",
+  "type": "object",
+  "allOf": [
+    { "$ref": "tag:loremipsum.co.in,2026-12-05:claim169-1:schema#/$defs/envelope" },
+    { "$ref": "tag:loremipsum.co.in,2026-12-05:claim169-1:schema#/$defs/claim169-1-values" },
+    { "$ref": "tag:loremipsum.co.in,2026-12-05:claim169-1:schema#/$defs/claim169-1-closed" }
+  ],
+  "properties": {
+    "language": true, "countryOfIssuance": true, "issuingAuthority": true
+  },
+  "required": ["language", "countryOfIssuance", "issuingAuthority"]
+}

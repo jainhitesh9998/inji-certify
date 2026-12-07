@@ -71,7 +71,7 @@ excluded.
 | WP | What | Size | After |
 | --- | --- | --- | --- |
 | P5-03a | keep issued mDLs: non-extractable key, IndexedDB, CBOR encoder and byte-exact reader, wallet page shell, CSP, harness infrastructure | ~750 planned, ~1,950 built (overrun noted in its section) | - |
-| P5-03b | DeviceResponse and the OpenID4VP 1.0 SessionTranscript; `@owf/mdoc` and Multipaz checks; fixtures | ~750 | a |
+| P5-03b | DeviceResponse and the OpenID4VP 1.0 SessionTranscript; `@owf/mdoc` and Multipaz checks; fixtures | ~750 planned, ~1,580 built (overrun noted in its section) | a |
 | P5-03c | request intake and verifier authentication: links, request_uri GET/POST, JAR, `x509_hash`/`x509_san_dns`, X.509 reader, request checks panel | ~800 | a |
 | P5-03d | DCQL and consent: matching, `trusted_authorities` (aki), `claim_sets`, `credential_sets`, `values`, unticking, test mode | ~600 | b, c |
 | P5-03e | the response: `direct_post`/`direct_post.jwt` (ECDH-ES JWE), delivery, `redirect_uri`, decline, replay guard, log; `jose` and Multipaz `VerificationSession` gates | ~700 | d |
@@ -426,7 +426,9 @@ harness calls them directly and also drives them through the page.
     once, then calls `history.replaceState` back to the bare wallet URL, so a reload never re-fetches a single-use
     request object.
 - **Accepted links.** Schemes `openid4vp`, `haip-vp`, `eudi-openid4vp`, `mdoc-openid4vp` and `https` (for `https` the
-  link only carries parameters); at most 8 KiB.
+  link only carries parameters); at most 8 KiB, while a request object pasted by itself is held to 64 KiB (Limits
+  below); a parameter that appears more than once is refused (RFC 6749 §3.1).
+  Multipaz's scheme field produces `haip-vp://://?…`, the separator doubled; it is read as `haip-vp://?…`.
   - Parameters: `client_id`, `request_uri` and `request_uri_method` (`get` by default, or `post`); or `request` (a JAR
     by value); or, only with the `redirect_uri:` prefix, plain unsigned parameters.
   - A link without `client_id`, such as Paradym's `https://paradym.id/invitation?request_uri=…`, is accepted. The
@@ -438,15 +440,20 @@ harness calls them directly and also drives them through the page.
     `127.0.0.1` (local stacks, the CI jobs).
   - When its host is on the relay list (`GET /offer/wallet/config`, 4.9), the page fetches **only** through the relay;
     otherwise **only** directly, with `redirect: "error"`. Never both, and never twice: the page keeps the set of
-    request URIs it has fetched.
+    request URIs it has fetched, keyed by the URL without its fragment, and reads the body under the 64 KiB cap below
+    rather than handing it to the platform whole. (P5-03c reads directly; the relay half of this line arrives with
+    P5-03f, together with the server that makes an entry on the list mean something.)
   - The request carries `Accept: application/oauth-authz-req+jwt`.
   - For `post`, the form body is `wallet_nonce=<16 random bytes, base64url>` and nothing else. `wallet_metadata` is
     not sent (VP §5.10 makes both optional), because EUDI refuses a `wallet_metadata` that omits fields it treats as
     required (2.1). The JAR must then carry the same `wallet_nonce` (R4).
   - Any non-200 answer stops processing (VP §5.10.2).
-- **Limits.** The request object is at most 64 KiB (EUDI's is ~23 KB); JSON nesting at most 16 levels; DCQL at most 20
+- **Limits.** The request object is at most 64 KiB (EUDI's is ~23 KB); JSON nesting at most 16 levels, in the JOSE
+  header and in the payload alike; DCQL at most 20
   credential queries, 100 claims per query, 20 `claim_sets` and 20 `credential_sets`; `x5c` at most 5 certificates of
-  at most 8 KiB each. Anything larger is refused and nothing is sent.
+  at most 8 KiB each. Anything larger is refused and nothing is sent. A request object pasted by itself is recognised
+  as a compact JWS before the link rules apply, so it is held to these 64 KiB and not to the 8 KiB an invocation link
+  may be: EUDI's captured object is ~23 KB, and the paste field exists for exactly that object.
 
 ### 4.5 Checking the request and the verifier
 
@@ -454,17 +461,17 @@ harness calls them directly and also drives them through the page.
 
 | # | Rule | Source |
 | --- | --- | --- |
-| R1 | the request object is not a compact JWS of three base64url parts, or its header or payload is not a JSON object, or it is over a limit (4.4); the request_uri answered non-200 | VP §5.10.2 |
+| R1 | the request object is not a compact JWS of three base64url parts, or its header or payload is not a JSON object, or it is over a limit (4.4; the nesting limit holds for the JOSE header as well as the payload); its `crit` header is present (this page understands no JWS extension, and a `crit` that is not a non-empty array of header names is not one at all); the request_uri answered non-200 | VP §5.10.2, RFC 7515 §4.1.11 |
 | R2 | header `typ` is absent or not `oauth-authz-req+jwt` | VP §5 |
 | R3 | the link's `client_id` differs from the JAR's (when the link has one) | VP §5.10.1 |
 | R4 | `wallet_nonce` sent and the JAR's is missing or different | VP §5.10.1 |
 | R5 | `aud` present and not `https://self-issued.me/v2` (the page sends no wallet metadata, so static discovery applies); `exp` in the past; `iat` more than 5 minutes ahead | VP §5.8, RFC 9101 |
 | R6 | `x509_san_dns`: no `x5c`; the leaf has no dNSName SAN equal to the client_id value; the JWS does not verify with the leaf's key | VP §5.9.3 |
 | R7 | `x509_hash`: base64url(SHA-256(leaf DER)) differs from the client_id value; the JWS does not verify with the leaf's key | VP §5.9.3 |
-| R8 | `response_uri` is missing or not `https` (`http` only for a localhost page); for `x509_san_dns` its host differs from the DNS name; for `redirect_uri:` it differs from the client_id value | VP §5.9.3, §8.2 |
+| R8 | `response_uri` is missing, not `https` (`http` only for a localhost page), or carries userinfo; for `x509_san_dns` its host differs from the DNS name; for `redirect_uri:` it differs from the client_id value as written | VP §5.9.3, §8.2 |
 | R9 | prefixes: `origin` refused (VP says MUST NOT); `redirect_uri` with a signed request refused; `decentralized_identifier`, `verifier_attestation`, `openid_federation` and pre-registered (no prefix) refused as "not supported by this demo wallet" (D-P5-03-9) | VP §5.9.3 |
-| R10 | `x5c`: a certificate that does not parse; the leaf outside its validity (5 minutes skew); a certificate whose signature does not verify with the next one's key (ECDSA P-256/384/521 or RSA, WebCrypto); a JWS `alg` other than ES256/ES384/ES512/PS256/RS256 | VP §5.9.3 |
-| R11 | `response_type` other than `vp_token`; `response_mode` other than `direct_post`/`direct_post.jwt` | VP §5.6, §8.2 |
+| R10 | `x5c`: a certificate that does not parse as DER (X.690 §10-11: a DEFAULT written out, a BOOLEAN TRUE other than `0xFF`, a non-minimal INTEGER, a version other than v2/v3 when written, an extension twice, a time field out of range, a multi-valued RDN whose members are not in ascending order of their encodings (§11.6); and anywhere in it, a universal type in a form DER does not allow it - a BOOLEAN, INTEGER, NULL or OBJECT IDENTIFIER constructed (X.690 §8.2.1, §8.3.1, §8.8.1, §8.19.1), a BIT STRING, OCTET STRING, character string, UTCTime or GeneralizedTime constructed (§10.2, §8.25), a SEQUENCE or SET primitive (§8.9.1-§8.12.1) - or an IMPLICIT tag the page reads in a form other than its type's (§8.14.4: subjectAltName's GeneralNames, authorityKeyIdentifier's members, the unique identifiers)), or whose `keyUsage` is not a DER named bit list (X.690 §10.2, §8.6, §11.2: primitive, one unused-bits octet holding 0-7, the padding bits zero, and no trailing zero bit: the last written bit is set, the encoding a named bit list's fewest bits allow), or carries a critical extension the page does not process (it processes none of nameConstraints, certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy); a certificate outside its validity (5 minutes skew); a leaf whose `keyUsage` omits `digitalSignature`; a leaf whose `extendedKeyUsage` is present - critical or not, since RFC 5280 §4.2.1.12 binds the key whenever the extension is there - and names none of `anyExtendedKeyUsage` (2.5.29.37.0), the ISO/IEC 18013-5 mdoc reader purpose (1.0.18013.5.1.6) or the ISO/IEC TS 23220-4 one (1.0.23220.4.1.6); a certificate after the first that is not a CA (`basicConstraints cA=TRUE`), whose `keyUsage` omits `keyCertSign`, or that permits fewer non-self-issued intermediates below it than the chain has; a certificate whose issuer does not match the next one's subject by RFC 5280 §7.1 (RDN by RDN in order, the same number of attributes in each RDN, attribute types by OID; a PrintableString, UTF8String, BMPString or UniversalString value whose code points are all ASCII after RFC 4518 §2's string preparation in full - transcoded, the §2.2 maps, case folding, insignificant space handling - so the same ASCII text matches across those types and cases; one holding any non-ASCII code point only by exactly the same code points, and nothing at all when it holds a code point RFC 4518 §2.4 prohibits (deviation 6); an IA5String such as domainComponent compared case-insensitively, §7.3; any other string type only by its exact DER; a PrintableString, NumericString or VisibleString holding a character outside its X.680 set, or an IA5String an octet above `0x7F`, matches nothing), the same match deciding whether a certificate is self-issued (§4.1.2.4); a certificate whose signature does not verify with the next one's key (ECDSA P-256/384/521 with SHA-256/384/512, or RSA PKCS#1 v1.5 and PSS with SHA-256/384/512 only, WebCrypto); a JWS `alg` other than ES256/ES384/ES512/PS256/RS256; an RSA key below 2048 bits, whether it signs the request object (RFC 7518 §3.3 requires 2048 for RS256 and PS256) or a certificate in `x5c` (the page's own floor: no RFC sets one there, and WebCrypto would verify a 1024-bit signature) | VP §5.9.3, RFC 5280 §4.1.2.4, §4.2, §4.2.1.3, §6.1.4, §6.1.5, §7.1, §7.3, RFC 4518 §2, RFC 4055 §3.1, RFC 7518 §3.3, X.690 (02/2021) §8, §10.2, §11.6, X.680 (02/2021) §41 |
+| R11 | `response_type` absent or other than `vp_token`; `response_mode` absent (which §8.2 defaults to `fragment`) or other than `direct_post`/`direct_post.jwt` | VP §5.1, §5.6, §8.2 |
 
 **Answered with an error response** (VP §8.5). After the checks above pass, the page shows the error and a button
 "Send error response", which posts `error`, `error_description` and `state` to `response_uri`. These are exactly the
@@ -583,6 +590,11 @@ DeviceResponse = {
   thumbprint is the 32-byte RFC 7638 SHA-256 of the JWK the response is encrypted to, or `null` for `direct_post`.
 - **`vp_token`**: `{ <credential query id>: [ base64url(DeviceResponse) ] }`, with one DeviceResponse holding one
   document per answered query (HAIP §5.3.1).
+- **Order, and how a chosen element is matched.** What this plan requires of the order is only that a namespace's
+  items keep their kept order (the code block's "in kept order", ISO5 9.1.3.4 hashes each item). The page also writes
+  the namespaces in the issuer's own order, because `readIssuerSigned` reads them into a `Map`: that is the page's own
+  choice, not a requirement, and it costs nothing. A chosen element is matched as a `[namespace, elementIdentifier]`
+  pair of members, never as a joined string, so a namespace that holds any separator cannot collide with another pair.
 
 ### 4.8 The response
 
@@ -709,15 +721,23 @@ proxy.
 `-Dwallet.fixture.record=true`, like the golden recorders) writes `docs/design/tools/fixtures/wallet/` through Certify's
 own `MdocFormatter`, with an Annex B IACA and DSC built by `certify-pki`. The bytes are Certify's.
 
-| File | What |
-| --- | --- |
-| `iaca.pem`, `iaca.crl` | the test IACA and its CRL (CRL DP `http://crl.wallet-ci.test/iaca.crl`, which the OIDF job serves; 4.14) |
-| `mdl-a.issuersigned`, `mdl-a.holder.jwk` | an `org.iso.18013.5.1.mDL` with the 15 demo elements of `mdl-demo-1`, and its holder's private JWK (`"comment": "TEST KEY - NOT SECRET"`) |
-| `mdl-b.issuersigned`, `mdl-b.holder.jwk` | a second mDL for another holder ("a key from another credential") |
-| `pid.issuersigned`, `pid.holder.jwk` | an `eu.europa.ec.eudi.pid.1` mdoc with four elements (a query for another doctype; `credential_sets` with two doctypes) |
-| `clock.txt` | an instant inside every fixture's validity, installed as the page's `Date.now()` by the harness |
-| `verifier/` | made by `make-verifier.sh` (OpenSSL; its output committed): a test CA; leaves `verifier.example` and `other.example` (dNSName SANs) with P-256 keys; a P-256 JWE key pair with `kid`; a README with the commands |
-| `hosted/` | the three request objects captured from `verifier-backend.eudiw.dev` on 2026-11-14 (`x509_hash`, ~23 KB, `verifier_info`) and one from `verifier.multipaz.org` (no `aud`, no `state`), for parsing tests under the faked clock |
+| File | What | Recorded by |
+| --- | --- | --- |
+| `iaca.pem` | the test IACA | P5-03b |
+| `iaca.crl` | the IACA's CRL (CRL DP `http://crl.wallet-ci.test/iaca.crl`, which the OIDF job serves; 4.14) | P5-03h, the only run that checks the DSC's revocation |
+| `mdl-a.issuersigned`, `mdl-a.holder.jwk` | an `org.iso.18013.5.1.mDL` with the 15 demo elements of `mdl-demo-1`, and its holder's private JWK (`"comment": "TEST KEY - NOT SECRET"`) | P5-03b |
+| `mdl-b.issuersigned`, `mdl-b.holder.jwk` | a second mDL for another holder (a second credential to choose between) | P5-03d |
+| `pid.issuersigned`, `pid.holder.jwk` | an `eu.europa.ec.eudi.pid.1` mdoc with four elements (a query for another doctype; `credential_sets` with two doctypes) | P5-03d |
+| `clock.txt` | an instant inside every fixture's validity. The harness pins it for the **verifiers** (`expected.json`'s `now`, the `@owf/mdoc` probe's `now` and the Multipaz `atTime`); the **page** is not given it, because the page makes no decision by the clock: it discloses what the user ticks and leaves the time checks to the verifier (P5-03e's expired-credential check is the exception, and it is outside test mode) | P5-03b |
+| `verifier/` | made by `make-verifier.sh` (OpenSSL; its output committed): a test CA with `keyCertSign`; leaves `verifier.example`, `other.example`, an expired one and one not valid yet, with P-256 keys; an intermediate; RSA, P-384 and P-521 chains; an RSA-PSS-signed leaf; a 1024-bit RSA chain; four `ca-variant` certificates for the RFC 5280 §6.1.4 refusals; a self-signed leaf; two intermediates carrying a critical `nameConstraints` and a critical `inhibitAnyPolicy`, each with its leaf; a `keyAgreement`-only leaf; two leaves whose extendedKeyUsage is codeSigning only and the mdoc reader purpose without the critical marking; five leaves whose keyUsage is a BIT STRING DER does not allow (eight unused bits, non-zero padding, a trailing zero octet, no unused-bits octet, an empty bit string declaring unused bits); two leaves that write a BIT STRING (keyUsage) and an OCTET STRING (subjectKeyIdentifier) in the constructed form; `ca-printable` and `ca-multivalued`, the CA's own key under its subject written as PrintableString and with C and O in one RDN, each with a leaf it issues, for RFC 5280 §7.1 name matching; `ca-modifier-letter`, `ca-cjk-compat` and `ca-cjk-unified`, the CA's key under CNs ending in U+1D2C, U+2F868 and U+36FC, with a leaf issued by the first and one by the second, for deviation 6; `unsorted-rdn-issuer-leaf`, whose issuer RDN writes its members out of DER order; an RSA-PSS-over-SHA-1 leaf; a 2048-bit leaf under the 1024-bit CA; a GeneralizedTime certificate; a P-256 JWE key pair with `kid`; a README with the commands. Serials are OpenSSL's default 20 octets, one of them (`other`) with the top bit set | P5-03c (the request objects it signs); P5-03e reads its JWE key |
+| `hosted/` | the request objects **captured once by hand** from `verifier-backend.eudiw.dev` on 2026-11-16 (get and post forms, `x509_hash`, a 20-octet leaf serial, a URI-only SAN, `verifier_info`, ~23 KB) and from `verifier.multipaz.org` (`x509_san_dns`, no `aud`, no `state`, a 13-octet leaf serial, and the `haip-vp://://?` link form), with their init/begin answers and `PROVENANCE.md`; for parsing tests under a faked clock at the capture instant | P5-03c |
+
+**Deferred (owner decision, 2026-11-15).** P5-03b records `iaca.pem`, `mdl-a` and `clock.txt` only. `mdl-b`, `pid`,
+`iaca.crl`, `verifier/` and `make-verifier.sh` move to the slice that first reads each one, in the table's last column,
+and each slice's acceptance checklist names the files it must record before it starts. P5-03b's "a key from another
+credential" negative test therefore does **not** use `mdl-b`: the harness generates a `HOLDER_B` P-256 key, keeps
+`mdl-a`'s record with it and asserts the page refuses to sign, and a sample signed with that key is what both verifiers
+must reject.
 
 The committed fixture keeps the harness and the probes deterministic and offline. The CI interop jobs need fresh MSOs,
 so the recorder also runs in the normal build, writing to `certify-format-mdoc/target/wallet-fixture/` with the real
@@ -942,14 +962,20 @@ P5-03b and P5-03c reuse this reader and store rather than adding to them.
 
 ### P5-03b DeviceResponse and its independent verification
 
-Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures and lockfile excluded.
+Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines planned; about 1,580 built, fixtures and
+lockfile excluded (413 of harness, 294 of probe, 323 of Java verifier, 260 of conformance test, 190 of `mdoc.js`).
+
+**Overrun.** Plan 4.14 names **two** independent verifiers for a DeviceResponse (`@owf/mdoc` in Node, Multipaz in Java),
+and each needs its own crypto context, its own named checks, its own reading of the disclosed set and its own negatives;
+that is the 750-line estimate's blind spot, not one package doing two jobs (owner decision, 2026-11-15, decision log).
 
 **Files.**
 
 - `static/offer/mdoc.js`: `Mdoc.oid4vpSessionTranscript({clientId, nonce, jwkThumbprint, responseUri})` and
   `Mdoc.deviceResponse(record, chosen, sessionTranscript, {alg})` (4.7).
 - New `certify-format-mdoc/src/test/java/io/mosip/certify/format/mdoc/WalletFixtureRecorder.java` and the committed
-  `docs/design/tools/fixtures/wallet/` (4.12), with `make-verifier.sh`.
+  `docs/design/tools/fixtures/wallet/{iaca.pem, mdl-a.issuersigned, mdl-a.holder.jwk, clock.txt}` (4.12). The rest of
+  4.12's files are the later slices' (owner decision, 2026-11-15).
 - `docs/design/tools/check-offer-wallet.mjs`: the presentation sections. It writes each DeviceResponse with its inputs
   to `$WALLET_SAMPLES_DIR` (default `target/wallet-samples/`) as `<name>/{device-response.cbor, transcript.json,
   expected.json, iaca.pem}`.
@@ -960,9 +986,11 @@ Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures
   sample's IACA; it returns the disclosed `(namespace, element)` set and named check results like
   `IndependentMdocVerifier`).
 - New `certify-conformance-mdoc/src/test/java/io/mosip/certify/conformance/mdoc/WalletPresentationConformanceTest.java`.
-- `.github/workflows/rebuild-ci.yml`: after the Node harness, run `npm ci` and `node probe.mjs` in `wallet-probe`, then
-  `mvn -pl certify-conformance-mdoc test -Dtest=WalletPresentationConformanceTest` over the samples. With `CI` set, no
-  samples is a failure.
+- `.github/workflows/rebuild-ci.yml`: after the Node harness, run `npm ci` once for `wallet-probe` (the storage
+  cross-check installs; the probe step reuses it), `node probe.mjs`, then
+  `mvn -pl certify-conformance-mdoc test -Dtest=WalletPresentationConformanceTest -Dwallet.samples.required=true` over
+  the samples. The property is what makes a missing samples directory a failure, and only that step passes it:
+  `mvn verify` runs before the harness, so it must skip there (review round 1, finding 1).
 
 **Acceptance checklist.**
 
@@ -983,6 +1011,9 @@ Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures
   fails the expected check.
 - [ ] `WalletPresentationConformanceTest` verifies the same samples with Multipaz: issuer signature, chain to the IACA,
   device signature over the transcript, digests, docType and the disclosed set.
+- [ ] The order the issuer wrote survives, and a chosen pair is matched by its members: a credential whose namespaces
+  are `"10"` then `"2"` (the order a plain object cannot hold) comes back `"10"` then `"2"`, and `("a\u0000b", "c")`
+  beside `("a", "b\u0000c")` discloses exactly the pair that was chosen (4.7).
 - [ ] I1-I9 hold.
 
 **Negative tests.** Each is a harness check and a sample that both libraries must reject.
@@ -990,10 +1021,35 @@ Branch `wp/p5-03b-device-response`. Depends on P5-03a. About 750 lines, fixtures
 - The transcript used another `nonce`, `client_id`, `response_uri` or thumbprint than the verifier's: the device
   signature fails.
 - One disclosed item is re-encoded (same value, other map key order): the digest does not match.
-- "A key from another credential": `mdl-a`'s record with `mdl-b`'s key is refused by the page before signing. A sample
-  forced past that check fails the device signature.
+- "A key from another credential": the page refuses to sign when the signature it makes does not verify under the
+  record's own public key, and when the record's public key is not the MSO's `deviceKey`. The harness generates a
+  `HOLDER_B` key for this test (`mdl-b` is P5-03d's, 4.12); a sample signed with it fails the device signature in both
+  libraries.
 - An unticked element is absent from the bytes, and both libraries report only the ticked set.
 - Namespaces with no chosen element are omitted, never sent as empty arrays (ISO5 `[+ IssuerSignedItemBytes]`).
+
+**Review round 2.** Opus approved round 1 and left two minors, two nits and one wording nit; each is fixed here,
+with the check that kills its mutant named.
+
+- *A malformed `expected.json` no longer ends the Java run.* Both tests catch `RuntimeException | IOException` per
+  sample, exactly as they already caught `AssertionError`, so a sidecar without the members a sample needs (a
+  `NullPointerException` out of the transcript builder), a `now` that is not an instant and a missing file are that
+  sample's failure. `aMalformedSidecarFailsOnlyItsOwnSample` builds a temporary samples directory holding a good sample
+  and three malformed ones and requires three named failures and the good sample's own outcome.
+- *The namespace order and the pair key are now checked, not just fixed.* The two mutants that survived all 619 harness
+  checks - writing the namespaces in reverse order, and matching a chosen pair with the old `ns + "\u0000" + id` key -
+  each fail a new check in section 21b. That section's credential is built by `buildIssuerSigned`, whose `elements` may
+  now be a `Map`, because no plain object can hold `"10"` before `"2"`.
+- *The probe's trust step proves its own call.* `checkTrustConstraints` runs one refusal through
+  `verifyCertificateChain` itself, on a path `@owf/x509`'s `createCertificate` builds: an anchor, a **non-CA**
+  intermediate it signed, and a leaf that intermediate signed, refused by name; the same shape with a CA intermediate
+  builds a path of three, so the check is not a step that refuses everything. Deleting the `checkPathConstraints` call
+  from `verifyCertificateChain` fails the probe.
+- *Two wording nits.* The probe's rejection comment quotes `@owf/mdoc`'s own message (`Issuer auth signature is
+  invalid`) and leaves "Signature on MSO failed to verify" to Multipaz, which is whose wording it is. `mdoc.js`'s
+  namespace-order comment now says what 4.7 requires (items within a namespace) and that keeping the namespaces' order
+  is the page's own choice, and the record's `kty`/`crv` check moved before `subtle.sign`, so a record whose public key
+  is not an EC P-256 key is refused before the signature it would have to be checked against is made.
 
 **Non-goals.** Requests, verifier authentication, encryption, transport.
 
@@ -1020,22 +1076,35 @@ Branch `wp/p5-03c-request-intake`. Depends on P5-03a; runs in parallel with P5-0
 
 **Acceptance checklist.**
 
-- [ ] Links: each accepted scheme; `https` with parameters; `?…` and `#://?…` same-device forms (the page replaces its
+- [x] The 4.12 fixtures this package reads are recorded first: `verifier/` (built by `make-verifier.sh`, committed with
+  its README) and `hosted/` (the captured EUDI and Multipaz request objects). They were deferred from P5-03b by the
+  owner decision of 2026-11-15, so this slice owns them.
+- [x] Links: each accepted scheme; `https` with parameters; `?…` and `#://?…` same-device forms (the page replaces its
   history entry); `request=` by value; `redirect_uri:` plain parameters; a link without `client_id` (the client_id
   comes from the JAR and a finding is shown).
-- [ ] `request_uri_method=post` sends exactly `wallet_nonce` (form) with the `Accept` header, and checks the echo.
-- [ ] A pasted request object (compact JWS) goes through the same checks as a fetched one.
-- [ ] A request object is fetched at most once per page lifetime: a second scan of the same link says "already
+- [x] `request_uri_method=post` sends exactly `wallet_nonce` (form) with the `Accept` header, and checks the echo.
+- [x] A pasted request object (compact JWS) goes through the same checks as a fetched one.
+- [x] A request object is fetched at most once per page lifetime: a second scan of the same link says "already
   fetched", and nothing is requested.
-- [ ] The captured hosted EUDI JAR (`x509_hash`) and Multipaz JAR (`x509_san_dns`) pass R1-R11 under the faked clock.
+- [x] The captured hosted EUDI JAR (`x509_hash`) and Multipaz JAR (`x509_san_dns`) pass R1-R11 under the faked clock.
   Their cards show the leaf subject, issuer and fingerprints. Multipaz shows the findings "no aud" and "no state".
-- [ ] Each of the four error cases of 4.5 offers "Send error response", and the POST it sends carries `error`,
+- [x] Each of the four error cases of 4.5 offers "Send error response", and the POST it sends carries `error`,
   `error_description` and `state`.
-- [ ] A kept credential whose IssuerAuth carries `x5chain` only in the protected header is refused before its chain is
+- [x] A kept credential whose IssuerAuth carries `x5chain` only in the protected header is refused before its chain is
   read or validated: ISO5 9.1.2.4 puts `x5chain` in the unprotected header. P5-03a still reads it from either bucket
   (it validates no chain) and refuses a label in both; the deferral is the decision log's P5-03a review round 3 row.
   P5-03d's `trusted_authorities` `aki` filter relies on this: it matches the chain this check has placed.
-- [ ] I1-I9 hold. In particular, no flow in this package sends anything to `response_uri` without a press.
+- [x] I1-I9 hold. In particular, no flow in this package sends anything to `response_uri` without a press.
+
+**Ticked by `wp/p5-03c-request-intake`** (review round 1, 2026-11-16), each with the harness check that proves it:
+`check-offer-wallet.mjs` sections 26, 27, 28, 29, 30 and 32. The fixtures item is ticked in review round 2:
+`verifier/` and its `make-verifier.sh` and `hosted/` with `PROVENANCE.md` are committed by this branch's first commit
+(`775a545d`, then the real captures in `b8ff68bd`, and the review round 2 certificates with the checks that read
+them), and the fixtures' `README.md` describes both; P5-03b (`c5dad089`) records only `iaca.pem`, `mdl-a` and
+`clock.txt`. The hosted fixtures are the verifiers' own captured bytes
+(`hosted/PROVENANCE.md`); no test contacts a verifier, and both are read under a faked clock at their capture instant.
+The relay named as a non-goal below is not here at all: `fetchRequestObject` reads the `request_uri` directly, and P5-03f
+brings the relay together with the server half that gives its answers meaning.
 
 **Negative tests.** Each refuses, names the rule, and the fetch log shows no request to `response_uri`.
 
@@ -1053,6 +1122,151 @@ Branch `wp/p5-03c-request-intake`. Depends on P5-03a; runs in parallel with P5-0
 - A request object of 64 KiB + 1, 6 certificates in `x5c`, and DCQL with 21 credential queries (R1, limits).
 - request_uri answering 302 (refused, `redirect: "error"`), 404 and 500 (R1).
 
+**Review round 2.** Opus left one major, nine minors and seven nits; each is fixed here, and the checks that kill
+the reverted fixes are in `check-offer-wallet.mjs` sections 25b, 26, 27, 30 and 32 (49 of the new checks fail on
+`b8ff68bd`'s page scripts).
+
+- *A critical extension the page cannot process ends the path* (RFC 5280 §4.2). nameConstraints, certificatePolicies,
+  policyMappings, policyConstraints and inhibitAnyPolicy are off the list a critical marking may pass with, because the
+  page runs no name-constraint or policy processing. `nc-intermediate` (critical `permitted;DNS:allowed.example`)
+  signing a leaf for `DNS:verifier.example` was accepted and is now R10, as `openssl verify` refuses it;
+  `iap-intermediate` (critical inhibitAnyPolicy) likewise. Neither hosted capture carries one.
+- *Same-device invocation on a localhost page.* The page hands the link reader `openid4vp://?<query>`, not its own
+  `http://localhost…` URL, which is not a wallet invocation scheme.
+- *Strict DER.* `derEcdsaToRaw` refuses `00 00 80`; an extension twice, `cA` or `critical` written as FALSE or as
+  `0x01`, a version written as v1, a version INTEGER other than 0-2, extensions on a v1/v2 certificate, an out-of-range
+  UTCTime or GeneralizedTime field (validated, never normalised by `Date.UTC`), and RSA-PSS parameters that write
+  their DEFAULT (saltLength 20, trailerField 1) or are absent (RFC 4055 §3.1) are refused.
+- *A plain `redirect_uri:` request* no longer shows link-level "does not read" findings for its own parameters; the
+  request check reports a truly unknown one once.
+- *RSA*: the 2048-bit floor applies to a certificate's signer too (`verifyIssuedBy`), and RSA-PSS accepts SHA-256/384/512
+  only, so SHA-1 cannot come back as RSA-PSS (`rsa-pss-sha1-leaf`).
+- *The leaf's keyUsage*, when present, must assert digitalSignature (`keyagreement-leaf`).
+- *PROVENANCE.md* gives the post-form capture its own instant, 05:30:35Z (its `iat`), and section 30 reads it at that
+  instant.
+- *Nits*: a negative serial is kept for display (`serialNegative`) rather than refusing the chain (RFC 5280 §4.1.2.2);
+  the fetched body is decoded with `ignoreBOM: true`, so a byte order mark is refused as not a JWS rather than dropped;
+  a non-200 2xx answer is not called an HTTP error; the RSA-2048 check for the request's key lives only in
+  `verifyJws`; R8's common half and R11 are one function each for the signed and plain paths; a self-issued
+  intermediate does not count against a pathLenConstraint (RFC 5280 §6.1.4 (l)); `fetchRequest` is
+  `fetchRequestObject`, as this section names it.
+- *Also corrected*: the RFC 5280 citations (an unprocessed critical extension is §4.2, §6.1.4 (o) and §6.1.5 (f), not
+  "§6.1.3 (g)", which does not exist; keyCertSign is §6.1.4 (n)), and 4.12's "three serials with the top bit set",
+  which is one (`other`).
+
+**Review round 4.** An independent GPT-6.1 Sol review found one major and two minors in R10 and R1; each is fixed here,
+and `check-offer-wallet.mjs` sections 25b, 26 and 32 hold the checks that fail on `74769308`'s page scripts (15 of the
+section-25b checks, and 4 of the link and paste checks).
+
+- *The leaf's purpose list binds the key whether or not the extension is critical* (major). `certificateFault` ran the
+  RFC 5280 §4.2.1.12 purpose check only when `extKeyUsageCritical` was set, so a correctly signed request whose leaf
+  carried a **non-critical** codeSigning-only extendedKeyUsage was accepted. Section 4.2.1.12 has no criticality
+  condition: "If the extension is present, then the certificate MUST only be used for one of the purposes indicated".
+  Criticality is §4.2's separate question - whether a reader that cannot process the extension must refuse the
+  certificate - and this page does process extendedKeyUsage. A present extension must now name one of `LEAF_PURPOSES`,
+  while a leaf with no extendedKeyUsage is unaffected. New fixtures `codesign-noncrit-leaf` (refused, also through a
+  request object) and `mdocreader-noncrit-leaf` (kept); the decision log's 2026-11-16 row is corrected.
+- *A BIT STRING is validated before keyUsage is interpreted* (minor). The parser skipped the unused-bits octet and read
+  the bits directly, so a keyUsage declaring eight unused bits - and re-signed by the CA, so only the encoding was wrong
+  - still validated. `namedBitString` now requires the primitive form, at least one content octet, an unused-bit count
+  of 0-7 (0 when the bit string is empty), zero padding bits, and no trailing zero octet (X.690 §8.6, §11.2), and it
+  refuses the certificate by name. Five CA-signed fixtures carry the shapes: `keyusage-unused8-leaf`,
+  `keyusage-padding-leaf`, `keyusage-trailing-zero-leaf`, `keyusage-no-count-leaf`, `keyusage-empty-unused-leaf`; the
+  constructed form is reached by an in-place rewrite of `verifier`.
+- *The 8 KiB link limit is not the request-object limit* (minor). `parseLink` applied the 8 KiB invocation-link limit
+  before recognising a standalone compact JWS, so pasting the committed 23,084-byte EUDI request object was refused
+  under R1. A compact JWS is now recognised first and held to the 64 KiB request-object limit; a link keeps 8 KiB, and a
+  JWS over 64 KiB is still refused - through `parseLink` and through the wallet page's paste field.
+
+**Review round 5.** Opus found no major and one minor: `namedBitString` tested the final octet for zero, but X.690
+§11.2.2 removes trailing zero *bits*, so `03 02 00 80` (digitalSignature followed by seven zero bits) and `03 02 06 80`
+(followed by one) were accepted although neither is the DER of that value. The check is now the last written bit, the
+one just above the padding: `((last >> unused) & 1) === 0` refuses the certificate, which covers a zero final octet as
+well. Both shapes are refused as same-length rewrites of `verifier` (`check-offer-wallet.mjs` 918 checks, was 916; the
+round-4 parser accepts both).
+
+**Review round 6 (GPT-6.1 Sol).** An independent GPT-6.1 Sol review found no blocker or major, three minors and a nit;
+each was checked against the clause it cites (X.690 (02/2021), RFC 5280 §4.1.2.4, §7.1 and §7.3, RFC 4518 §2) and is
+fixed here. `check-offer-wallet.mjs` has 1021 checks (was 918); 76 of them fail on `a13a3ee1`'s `x509.js` and `oid4vp.js`
+(38 in section 25b, 33 in the new section 25c, 5 in section 28); 26 of those fail because 13 correctly signed requests
+were accepted (11 certificate shapes and 2 header depths), and the name checks fail the other way, by refusing.
+
+- *A constructed DER value was accepted* (minor). `requireTag` checked a tag's class and number and never its
+  constructed bit, so a certificate whose signatureValue tag read `23` instead of `03` was accepted, as were CA-signed
+  certificates with a constructed BOOLEAN, INTEGER, UTCTime, OBJECT IDENTIFIER, PrintableString or extnValue; OpenSSL
+  3.6 refuses every one. `element` now holds each universal tag to the one form DER allows it, wherever it appears: a
+  BOOLEAN, INTEGER, NULL and OBJECT IDENTIFIER primitive (X.690 §8.2.1, §8.3.1, §8.8.1, §8.19.1), a BIT STRING, OCTET
+  STRING, character string and the two time types primitive (§10.2; the time types are VisibleString underneath,
+  §8.25), a SEQUENCE and a SET constructed (§8.9.1-§8.12.1). The IMPLICIT tags the page reads keep their type's form
+  (§8.14.4): subjectAltName's GeneralNames, authorityKeyIdentifier's members and the unique identifiers. Section 25b
+  refuses ten one-octet rewrites (the outer signatureValue in place, the rest re-signed by the CA, whose signature
+  node:crypto checks) through `X509.parse` and through `checkRequest`, a constructed NULL in an RSA leaf's algorithm,
+  and two CA-signed fixtures recorded by `make-verifier.sh` with a well-formed BER segment inside
+  (`constructed-keyusage-leaf`, `constructed-ski-leaf`); OpenSSL 3.6 accepts those two, since its extension decoder
+  reads BER, and the page holds a certificate to DER as RFC 5280 §4.1 and `x509_hash` require.
+- *Equivalent issuer names were refused* (minor). Chaining and `selfIssued` compared names as DER bytes, so a leaf whose
+  issuer wrote the CA's CN as a PrintableString instead of a UTF8String - accepted by `openssl verify` - was refused
+  under R10. `X509.sameName` is RFC 5280 §7.1's match: the same number of RDNs in the same order, the same number of
+  attributes in each RDN, each paired with one of the same OID and an equal value. Values of PrintableString,
+  UTF8String, BMPString and UniversalString go through RFC 4518 §2: transcode; map (the §2.2 lists exactly, and case
+  folding by the browser's full case mapping, upper then lower twice, code point by code point, with U+0131 kept, which
+  approximates RFC 3454 Table B.2 rather than copying it); NFKC, with folding and NFKC applied twice so compatibility
+  characters fold as B.2 folds them; prohibit (unassigned by the browser's Unicode version rather than Unicode 3.2's
+  Table A.1, Table C.8, private use, non-characters, surrogates, U+FFFD), where a failure matches nothing, as §2 makes
+  it Undefined; bidi ignored, as §2.5 says; and §2.6.1's insignificant space handling. An IA5String (domainComponent)
+  is a case-insensitive exact match (§7.3); TeletexString, NumericString and VisibleString match only their exact DER.
+  The chain link, `selfIssued` and HAIP's self-signed finding all use it. New fixtures `ca-printable` and
+  `printable-issuer-leaf` (accepted both ways), and `ca-multivalued` and `multivalued-issuer-leaf` (refused under `ca`
+  for the RDN grouping alone, accepted under `ca-multivalued`); section 25c also accepts the reviewer's re-encoded
+  issuer and issuers differing in case or spacing, refuses a genuinely different CN and a regrouped issuer (each signed
+  by the CA's key), and checks the preparation itself on RFC 4518's own example, sharp s, final sigma, the micro and
+  Kelvin signs, dotted and dotless I, U+2103 and a private-use code point.
+- *The JOSE header was not held to the JSON-depth limit* (minor). Only the payload was measured, so a correctly signed
+  request with an unknown header member nesting 30 objects was accepted against plan 4.4's 16 levels. The header is
+  measured first and refused under R1 by name; section 28 accepts 16 levels and refuses 17 in each of the header and
+  the payload, and refuses the reviewer's 30.
+- *Nit*: the constructed BIT STRING refusal cited X.690 §8.6.1, which lets BER write a bit string either way; DER's rule
+  is §10.2. The refusal now comes from `element`, cites §10.2, and names the extension (`keyUsage: a BIT STRING is
+  written in the constructed form, and DER writes it primitive (X.690 section 10.2)`); the comment and the test regex
+  follow. Other citations in `x509.js` are corrected on the way: a tag's class is X.690 §8.1.2.2 (not §8.6.2 or §8.6),
+  the restricted character strings are §8.23 (not §8.20), and UniversalString is §8.23.7 (not §8.23.8).
+
+**Review round 7 (GPT-6.1 Sol and Opus).** Two independent reviews of `7cac6085` found one major (GPT) and minors and
+test gaps (both); each fix cites the clause it was checked against (RFC 5280 §7.1, RFC 4518 §2, X.690 (02/2021) §8.14
+and §11.6, X.680 (02/2021) §41.1, §41.2 and §41.4). `check-offer-wallet.mjs` has 1105 checks (was 1021); 28 of them fail
+on `7cac6085`'s `x509.js`, 10 of those because 5 correctly signed requests were accepted. 69 mutants of `x509.js` (every
+line this round adds or a reviewer named as untested, and each of the 21 `UNIVERSAL_FORMS` entries flipped and deleted)
+each fail at least one check.
+
+- *Names prepared with the browser's Unicode* (major). RFC 4518 §2 is defined on Unicode 3.2's tables; the page's NFKC
+  and case folding are the browser's, so an issuer CN ending in U+1D2C (unassigned in 3.2, so RFC 4518 prohibits it)
+  linked to a CA ending in "A", and U+2F868 linked to U+36FC (3.2 maps it to U+2136A). By the owner's direction, a value
+  is prepared only when its code points are all ASCII, where every step is version-independent, and any other value
+  matches only exactly the same code points, and nothing when it holds a prohibited code point (deviation 6). A
+  BMPString's or UniversalString's surrogate units are checked on the octets, and a UTF8String's leading U+FEFF is kept
+  as a code point of the value. New CA-key-signed fixtures `ca-modifier-letter`, `modifier-letter-issuer-leaf`,
+  `ca-cjk-compat`, `ca-cjk-unified` and `cjk-compat-issuer-leaf`: the mismatched chains are refused under R10 (`openssl
+  verify` refuses them too), the exact ones link. The round-6 checks that expected a non-ASCII value to fold (sharp s,
+  U+1E9E, final sigma, MICRO and KELVIN SIGN, U+0130, U+2103, FULLWIDTH A, NO-BREAK SPACE, SOFT HYPHEN) now expect no
+  match.
+- *An RDN's members in any order* (minor). A multi-valued RDN is a SET OF, which DER writes in ascending order of its
+  members' encodings (X.690 §11.6); `name()` refuses any other order. `unsorted-rdn-issuer-leaf` (`SET { O, C }`, signed
+  with the CA's key) is refused; `openssl verify` accepts it, since it compares a re-sorted copy of each name.
+  `multivalued-issuer-leaf` still links under `ca-multivalued`.
+- *A PrintableString outside its character set* (minor). A PrintableString was read as Latin-1, so octet `C9` matched a
+  UTF8String "É". A PrintableString, NumericString or VisibleString holding a character outside its X.680 set, or an
+  IA5String an octet above `0x7F`, now matches nothing; `C9`, NUL, `@` and DELETE are checked, and a CA-signed chain
+  whose issuer CN is a PrintableString holding `C9` is refused.
+- *Test gaps*. New checks for `sameName`'s per-RDN attribute count and single pairing, a directoryName `[4]` and an
+  authorityCertIssuer `[1]` in each form, an authorityKeyIdentifier written as a SET, an issuerUniqueID in each form, an
+  empty RDN, the IA5String refusal, and every `UNIVERSAL_FORMS` entry. The combining-mark rule of RFC 4518 §2.6.1 is
+  gone with the rewrite (no ASCII code point is a combining mark).
+- *Nits*. X.690 (02/2021), read for this round, puts EXPLICIT tagging at §8.14.3 and IMPLICIT at §8.14.4 (its §8.14.1 is
+  about EncodingPrefixedType), so the citations stand, and `requireForm`'s comment now quotes both and names the
+  edition. Table C.8's code points, which RFC 4518 reaches only for completeness after §2.2 and NFKC, now meet a
+  non-ASCII value as written and refuse it. `make-verifier.sh` takes an issuer's key as `<issuer>@<key name>` instead of
+  reading `CAKEY` from the environment.
+
 **Non-goals.** DCQL, consent, the response, the relay (P5-03f), scanning (P5-03g).
 
 ### P5-03d DCQL and consent
@@ -1066,6 +1280,10 @@ Branch `wp/p5-03d-dcql-consent`. Depends on P5-03b and P5-03c. About 600 lines.
 
 **Acceptance checklist.**
 
+- [ ] The 4.12 fixtures this package reads are recorded first: `mdl-b.issuersigned`/`mdl-b.holder.jwk` and
+  `pid.issuersigned`/`pid.holder.jwk`. They were deferred from P5-03b by the owner decision of 2026-11-15, so this
+  slice owns them: the second credential and the second doctype are what `credential_sets`, a query for another
+  doctype and "no matching credential" are about.
 - [ ] The EUDI UI's mDL query and the OIDF `mdl` query match `mdl-a` with exactly the requested rows ticked. No row is
   offered for an element that was not requested.
 - [ ] `claim_sets` `[["age"], ["dob"]]` over `age_over_18`/`birth_date` preselects `age`, and the user can switch to
@@ -1232,6 +1450,9 @@ Branch `wp/p5-03h-conformance`. Depends on P5-03e and P5-03f. About 600 lines, C
 
 **Acceptance checklist.**
 
+- [ ] The 4.12 fixture this package reads is recorded first: `iaca.crl` (CRL DP `http://crl.wallet-ci.test/iaca.crl`,
+  served by the job's static container). It was deferred from P5-03b by the owner decision of 2026-11-15; HAIP needs
+  the DSC's revocation state, and this job is the only run that checks it.
 - [ ] The OIDF `oid4vp-1final-wallet-haip-test-plan` (`iso_mdl`) passes every module that a wallet without the DC API
   can pass, with REVIEW only on the refusal modules, each backed by the harness proof that nothing was sent.
 - [ ] The plain plan passes with `x509_san_dns` + `direct_post`.
@@ -1297,6 +1518,7 @@ with Multipaz and Paradym after P5-03f, and by camera after P5-03g.
 | 3 | Test-mode actions (D-P5-03-7): an expired credential, a credential outside `trusted_authorities`, resending the last response. | VP §6.1 (SHOULD), §14.1 | For testing a verifier's validity, trust and replay checks. Off unless switched on for that presentation. |
 | 4 | With the relay (D-P5-03-4 (a)), the request object and, for allow-listed hosts, the response pass through Certify's server. | VP §5.10, §8.2 (wallet-to-verifier transport) | The JAR is verified in the page, so the relay cannot forge it. A `direct_post.jwt` response is ciphertext to Certify. A `direct_post` response is plaintext in transit and is never logged. |
 | 5 | Software keys in browser storage, with no key or wallet attestation; Safari may clear them. | HAIP §4.4.1, §4.5.1 (issuance side) | A demo wallet. The wallet page says so. |
+| 6 | Certificate names: an attribute value is prepared by RFC 4518 §2 only when every code point of it is ASCII; a value with any other code point matches only a value with exactly the same code points (the string type may differ), and nothing, not even itself, when one of them is unassigned in the browser's Unicode, private use, a surrogate, U+FFFD or in RFC 3454 Table C.8. (P5-03c review round 7.) | RFC 5280 §7.1 ("the values of the attributes are an exact match after processing with the string preparation algorithm"), RFC 4518 §2 | RFC 4518's steps are defined on Unicode 3.2's tables (RFC 3454), and a browser has only its own Unicode version's NFKC and case mapping: they linked an issuer ending in U+1D2C to a CA ending in "A" (U+1D2C is unassigned in 3.2, so RFC 4518 makes that comparison Undefined) and U+2F868 to U+36FC (3.2 maps it to U+2136A). On ASCII every step is version-independent. The page refuses names RFC 4518 matches (`Straße` and `STRASSE`, fullwidth letters, NFC against NFD, a NO-BREAK SPACE, case or spacing next to a non-ASCII letter), and matches more than RFC 4518 only for two values with exactly the same code points, one of them assigned after Unicode 3.2, which every other reader (OpenSSL included) treats as the same name. A refused link shows as R10 "does not link". |
 
 ## 7. Decisions for the owner (rule 8)
 
