@@ -43,11 +43,12 @@ def name(common_name, country="IN"):
 
 def certificate(subject_key, subject, issuer=None, issuer_key=None, ca=False, eku=None, digital_signature=True,
                 serial=None, not_before=None, not_after=None, path_length=None, key_cert_sign=True,
-                basic_constraints_ca=None):
+                basic_constraints_ca=None, extensions=()):
     """A certificate; `ca` adds basicConstraints CA and keyCertSign, `eku` the extended key usage.
 
     `basic_constraints_ca` adds a basicConstraints extension with that cA value next to the default (an explicit
-    cA=FALSE), `path_length` the RFC 5280 4.2.1.9 constraint on a CA, and `key_cert_sign` the key usage bit."""
+    cA=FALSE), `path_length` the RFC 5280 4.2.1.9 constraint on a CA, `key_cert_sign` the key usage bit, and
+    `extensions` further (extension value, critical) pairs."""
     issuer = issuer or subject
     issuer_key = issuer_key or subject_key
     builder = (x509.CertificateBuilder()
@@ -72,7 +73,14 @@ def certificate(subject_key, subject, issuer=None, issuer_key=None, ca=False, ek
                                                       encipher_only=False, decipher_only=False), critical=True)
     if eku is not None:
         builder = builder.add_extension(x509.ExtendedKeyUsage(eku), critical=True)
+    for value, critical in extensions:
+        builder = builder.add_extension(value, critical=critical)
     return builder.sign(issuer_key, hashes.SHA256())
+
+
+def unknown_extension(critical=True):
+    """An extension no profile defines and no path validator knows (an arbitrary OID, its value an ASN.1 NULL)."""
+    return x509.UnrecognizedExtension(x509.ObjectIdentifier("1.2.3.4.5.6.7"), b"\x05\x00"), critical
 
 
 def der(cert):
@@ -196,6 +204,54 @@ class Case(unittest.TestCase):
         value[2] = None
         self.assertProblems(self.report(cbor2.dumps(cbor2.CBORTag(18, value))),
                             {"statusList.envelope": ["detachedPayload"]})
+
+    def test_a_header_or_payload_bstr_must_hold_exactly_one_cbor_item(self):
+        # M-11f review round 5 (minor): cbor2.loads decodes the first item of a bstr and ignores the rest, so an item
+        # appended after the protected header or the claims (and re-signed) passed every check. A protected header is
+        # `bstr .cbor header_map` (RFC 9052 3), one data item; the payload is the CWT Claims Set map (RFC 8392 7.2 step 7)
+        header = cbor2.dumps({1: -7, 16: v.TYP, 33: der(self.f.dsc)}, canonical=True)
+        payload = cbor2.dumps(self.f.claims(), canonical=True)
+        trailing = cbor2.dumps("trailing item")
+
+        def signed(protected, unprotected, claims):
+            signature = self.f.sign(protected, claims, self.f.dsc_key)
+            return cbor2.dumps(cbor2.CBORTag(18, [protected, unprotected, claims, signature]))
+
+        # the hand-built envelope without a trailing item passes, so each case below differs by the item alone
+        self.assertProblems(self.report(signed(header, {}, payload)), {})
+        for case, body in (("protected header", signed(header + trailing, {}, payload)),
+                           ("payload", signed(header, {}, payload + trailing)),
+                           # a bstr unprotected header (RFC 9052 makes it a map; this tool reads a bstr one as well)
+                           ("unprotected header", signed(header, cbor2.dumps({}) + trailing, payload))):
+            report = self.report(body)
+            self.assertProblems(report, {"statusList.envelope": ["notTagged18"]}, case)
+            self.assertIn(f"byte(s) follow the {case}", report.problems["statusList.envelope"][0][1], case)
+
+    def test_crit_must_be_protected_non_empty_and_name_only_processed_parameters(self):
+        # M-11f review round 5 (major): {2: [1001], 1001: true}, re-signed, passed every check, pycose's included.
+        # RFC 9052 3.1: crit is protected, an array of at least one label, a label whose parameter is not in the
+        # protected header is "a fatal error in processing the message", and a critical parameter must be processed
+        base = {1: -7, 16: v.TYP, 33: der(self.f.dsc)}
+        cases = {
+            "an unprocessed label": ({**base, 2: [1001], 1001: True}, {}, "does not process"),
+            "an unprocessed text label": ({**base, 2: ["x-extension"], "x-extension": 1}, {}, "does not process"),
+            "a label not in the protected header": ({**base, 2: [1001]}, {1001: True}, "not in the protected header"),
+            "an empty array": ({**base, 2: []}, {}, "at least one label"),
+            "not an array": ({**base, 2: 16}, {}, "at least one label"),
+            "a float": ({**base, 2: [16.0]}, {}, "not a label"),
+            # True equals 1 to Python, so without its own branch it would read as alg's label and pass
+            "a bool": ({**base, 2: [True]}, {}, "not a label"),
+            "the unprotected header": (base, {2: [16]}, "unprotected header"),
+        }
+        for case, (protected, unprotected, reason) in cases.items():
+            report = self.report(self.f.token(protected=protected, unprotected=unprotected))
+            self.assertProblems(report, {"statusList.envelope": ["notTagged18"]}, case)
+            message = report.problems["statusList.envelope"][0][1]
+            self.assertIn("crit (2)", message, case)
+            self.assertIn(reason, message, case)
+        # a crit that names only parameters this tool processes is accepted: the refusal is the label, not crit itself
+        for crit in ([16], [33], [1, 2, 16, 33]):
+            self.assertProblems(self.report(self.f.token(protected={**base, 2: crit})), {}, crit)
 
     # ---- statusList.typ, statusList.x5chain ---------------------------------------------------------------------
 
@@ -338,6 +394,52 @@ class Case(unittest.TestCase):
         # the same IACA issuing the Document Signer directly is what pathLen 0 allows: the fixture's chain passes
         self.assertEqual([], self.report(self.f.token()).problem_codes("statusList.chain"))
 
+    def test_an_unrecognised_critical_extension_on_the_signer_is_refused(self):
+        # M-11f review round 5 (major): the fixture's Document Signer reissued with one more extension, critical and
+        # unknown, also in the mDL's IssuerAuth so nothing else differs, gave 11 PASS. RFC 5280 4.2 and 6.1.5 (f): a
+        # certificate-using system MUST reject it
+        for critical, expected in ((True, {"statusList.chain": ["untrusted"]}), (False, {})):
+            signer = certificate(self.f.dsc_key, self.f.dsc.subject, issuer=self.f.iaca.subject,
+                                 issuer_key=self.f.iaca_key, eku=[EKU_MDL_DS], extensions=[unknown_extension(critical)])
+            self.mdoc_path.write_bytes(self.f.mdoc(chain=[signer]))
+            report = self.report(self.f.token(protected={1: -7, 16: v.TYP, 33: der(signer)}))
+            # a non-critical extension it does not recognise MAY be ignored (4.2), so only the critical one is refused
+            self.assertProblems(report, expected, critical)
+            if critical:
+                message = report.problems["statusList.chain"][0][1]
+                self.assertIn("1.2.3.4.5.6.7", message)
+                self.assertIn("(the signer)", message)
+
+    def test_an_unrecognised_critical_extension_on_an_intermediate_is_refused(self):
+        # RFC 5280 6.1.4 (o): an IACA -> an intermediate CA -> the signer, the same chain with and without the extension
+        root_key, intermediate_key, leaf_key = key(), key(), key()
+        root = certificate(root_key, name("An IACA"), ca=True)
+        root_path = self.directory / "intermediate-iaca.pem"
+        root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+        for critical, expected in ((True, {"statusList.chain": ["untrusted"]}), (False, {})):
+            intermediate = certificate(intermediate_key, name("An Intermediate CA"), issuer=root.subject,
+                                       issuer_key=root_key, ca=True, extensions=[unknown_extension(critical)])
+            leaf = certificate(leaf_key, name("A Signer Under It"), issuer=intermediate.subject,
+                               issuer_key=intermediate_key, eku=[EKU_MDL_DS])
+            self.mdoc_path.write_bytes(self.f.mdoc(chain=[leaf, intermediate]))
+            body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(leaf), der(intermediate)]},
+                                key_for_signature=leaf_key)
+            report = v.verify(body, v.MEDIA_TYPE, URI, IDX, root_path, self.mdoc_path, 0, NOW)
+            self.assertProblems(report, expected, critical)
+            if critical:
+                self.assertIn("CN=An Intermediate CA,C=IN (an intermediate) carries the critical extension 1.2.3.4.5.6.7",
+                              report.problems["statusList.chain"][0][1])
+
+    def test_an_unrecognised_critical_extension_on_the_iaca_is_refused(self):
+        # the IACA's basicConstraints, keyUsage, pathLenConstraint and validity are enforced as constraints, so a
+        # critical one the tool cannot process is a constraint it cannot honour
+        iaca = certificate(self.f.iaca_key, self.f.iaca.subject, ca=True, path_length=0,
+                           extensions=[unknown_extension()])
+        self.iaca_path.write_bytes(iaca.public_bytes(serialization.Encoding.PEM))
+        report = self.report(self.f.token())
+        self.assertProblems(report, {"statusList.chain": ["untrusted"]})
+        self.assertIn("(the IACA) carries the critical extension 1.2.3.4.5.6.7", report.problems["statusList.chain"][0][1])
+
     # ---- statusList.issuanceChain, statusList.mso, statusList.signerPurpose -------------------------------------
 
     def test_a_list_signed_by_another_key_than_the_mdls_is_refused(self):
@@ -426,6 +528,39 @@ class Case(unittest.TestCase):
                           self.iaca_path, None, 0, NOW)
         self.assertEqual([], report.problem_codes("statusList.claims"))
 
+    def test_an_nbf_is_held_to_the_evaluation_time_with_iats_allowance(self):
+        # M-11f review round 5 (major): an nbf an hour ahead exited 0 with every check passing. RFC 8392 3.1.5 through
+        # RFC 7519 4.1.5: the time MUST be after or equal to nbf, with the same 5 s allowance iat has (Multipaz's)
+        at = int(NOW.timestamp())
+        boundary = at + v.IAT_FUTURE_ALLOWANCE
+        for nbf, expected in ((at - 3600, {}), (at, {}), (boundary - 1, {}),  # before the boundary
+                              (boundary, {}), (float(boundary), {}),  # at it: after-or-equal, within the allowance
+                              (boundary + 0.5, {"statusList.claims": ["iatFuture"]}),  # after it
+                              (boundary + 1, {"statusList.claims": ["iatFuture"]}),
+                              (at + 3600, {"statusList.claims": ["iatFuture"]})):
+            report = self.report(self.f.token(claims=self.f.claims({5: nbf})))
+            self.assertProblems(report, expected, nbf)
+            if expected:
+                self.assertIn("nbf (5)", report.problems["statusList.claims"][0][1], nbf)
+                self.assertIn("not yet valid", report.problems["statusList.claims"][0][1], nbf)
+        # the boundary moves with the evaluation time, not with the wall clock
+        late = self.report(self.f.token(claims=self.f.claims({5: at + 3600})), at=NOW + timedelta(hours=1))
+        self.assertProblems(late, {})
+
+    def test_a_malformed_nbf_is_refused(self):
+        # a NumericDate is an integer or a floating-point number without tag 1 (RFC 8392 2); a bool, a negative or a
+        # non-finite one is refused too (NaN compares false with every time, so it would pass a comparison)
+        at = int(NOW.timestamp())
+        for nbf in ("1700000000", str(at), b"\x01", None, [at], {}, True, cbor2.CBORTag(1, at), -1, -0.5,
+                    float("nan"), float("inf"), float("-inf")):
+            claims = self.f.claims()
+            claims[5] = nbf  # set directly: claims() drops a None, and a CBOR null is one of the cases
+            report = self.report(self.f.token(claims=claims))
+            self.assertProblems(report, {"statusList.claims": ["iatFuture"]}, repr(nbf))
+            self.assertIn("is not a NumericDate", report.problems["statusList.claims"][0][1], repr(nbf))
+        # 0 is the epoch, a NumericDate, and long past
+        self.assertProblems(self.report(self.f.token(claims=self.f.claims({5: 0}))), {})
+
     def test_the_list_is_held_to_bits_1_zlib_and_the_idx(self):
         cases = {
             "missing": {65533: None},
@@ -495,6 +630,41 @@ class Case(unittest.TestCase):
                 printed = output.getvalue()
                 self.assertEqual(1, exit_status, (status, extra, printed))
                 self.assertIn("FAIL statusList.mso:malformed", printed)
+
+    def test_the_command_line_exits_1_on_each_round_5_reproduction(self):
+        # the four reproductions of the M-11f round 5 review, each of which exited 0 with 11 PASS lines
+        header = cbor2.dumps({1: -7, 16: v.TYP, 33: der(self.f.dsc)})
+        claims = cbor2.dumps(self.f.claims())
+        trailing = cbor2.dumps("trailing item")
+
+        def signed(protected, payload):
+            return cbor2.dumps(cbor2.CBORTag(18, [protected, {}, payload, self.f.sign(protected, payload,
+                                                                                      self.f.dsc_key)]))
+
+        signer = certificate(self.f.dsc_key, self.f.dsc.subject, issuer=self.f.iaca.subject, issuer_key=self.f.iaca_key,
+                             eku=[EKU_MDL_DS], extensions=[unknown_extension()])
+        cases = {
+            "future-nbf": (self.f.token(claims=self.f.claims({5: int((NOW + timedelta(hours=1)).timestamp())})),
+                           self.f.mdoc(), "FAIL statusList.claims:iatFuture"),
+            "unknown-cose-crit": (self.f.token(protected={1: -7, 16: v.TYP, 33: der(self.f.dsc), 2: [1001], 1001: True}),
+                                  self.f.mdoc(), "FAIL statusList.envelope:notTagged18"),
+            "trailing-claims-cbor": (signed(header, claims + trailing), self.f.mdoc(),
+                                     "FAIL statusList.envelope:notTagged18"),
+            "trailing-protected-cbor": (signed(header + trailing, claims), self.f.mdoc(),
+                                        "FAIL statusList.envelope:notTagged18"),
+            "unknown-x509-critical": (self.f.token(protected={1: -7, 16: v.TYP, 33: der(signer)}),
+                                      self.f.mdoc(chain=[signer]), "FAIL statusList.chain:untrusted"),
+        }
+        for case, (body, mdoc, line) in cases.items():
+            listed = self.directory / f"{case}.cwt"
+            listed.write_bytes(body)
+            self.mdoc_path.write_bytes(mdoc)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = v.main(["--list", str(listed), "--content-type", v.MEDIA_TYPE, "--mdoc", str(self.mdoc_path),
+                                 "--iaca", str(self.iaca_path), "--at", NOW.isoformat()])
+            self.assertEqual(1, status, (case, output.getvalue()))
+            self.assertIn(line, output.getvalue(), case)
 
     def test_an_unreadable_mdoc_is_named_in_the_checks_it_leaves_undecided(self):
         self.mdoc_path.write_bytes(b"not an IssuerSigned")

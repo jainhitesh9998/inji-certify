@@ -26,16 +26,23 @@ Which parts of the M-11b table are decided:
                              credential, but a status reference that cannot be established is this list's finding)
   statusList.http            Content-Type is application/statuslist+cwt (parameters ignored; TSL 8.2)
   statusList.envelope        exactly tag 18 (not 61, not 17/MAC0), a COSE_Sign1 of four elements, a payload present,
-                             a protected header, an unprotected header and a payload that are maps
+                             a protected header, an unprotected header and a payload that are maps, each bstr exactly
+                             one CBOR data item (RFC 9052 3's `bstr .cbor`), and a crit (2) that is protected, a
+                             non-empty array of labels, each present in the protected header and one this tool
+                             processes (RFC 9052 3.1: alg, crit, typ, x5chain)
   statusList.typ             the protected typ (16) is application/statuslist+cwt
   statusList.x5chain         the protected x5chain (33): present, no self-signed certificate, RFC 5280 serials
   statusList.signature       pycose and the raw Sig_structure check
   statusList.chain           each certificate issued by the next, the top by the IACA (cryptography
                              verify_directly_issued_by), every certificate that issues another one in the path a CA
                              (RFC 5280 6.1.4: basicConstraints cA=TRUE, keyUsage keyCertSign when keyUsage is
-                             present, pathLenConstraint respected), every certificate valid at the evaluation time
+                             present, pathLenConstraint respected), every certificate valid at the evaluation time, and
+                             no critical extension but basicConstraints, keyUsage and extendedKeyUsage on any of them or
+                             on the IACA (RFC 5280 4.2, 6.1.4 (o), 6.1.5 (f))
   statusList.issuanceChain   the token's x5chain is the mDL's IssuerAuth x5chain, certificate for certificate
-  statusList.claims          sub = the uri, iat, exp, ttl, exp not after the signer's notAfter
+  statusList.claims          sub = the uri, iat, exp, ttl, exp not after the signer's notAfter, and an nbf (5), when
+                             present, a NumericDate not after the evaluation time plus iat's allowance (reported as
+                             iatFuture: the M-11b table has no nbf code)
   statusList.list            bits 1, the zlib lst, idx in range, the status at idx
   statusList.signerPurpose   EKU 1.3.6.1.5.5.7.3.45 and digitalSignature when the signer is not the mDL's own key
 
@@ -47,6 +54,7 @@ and no index is defaulted, so `statusList.list` is skipped rather than judged at
 """
 import argparse
 import io
+import math
 import sys
 import zlib
 from datetime import datetime, timezone
@@ -56,6 +64,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.x509.oid import ExtensionOID
 from pycose.keys import CoseKey
 from pycose.messages import Sign1Message
 
@@ -63,8 +72,23 @@ MEDIA_TYPE = "application/statuslist+cwt"
 TYP = "application/statuslist+cwt"
 # TSL section 10, IANA SMI PKIX extended key purpose 45; Credo assertStatusListSignerKeyPurpose.ts:14-25
 EKU_STATUS_SIGNING = x509.ObjectIdentifier("1.3.6.1.5.5.7.3.45")
-# Multipaz validateCwt's own allowance for a list's iat (validateCwt.kt): 5 s, not the smoke run's 60.
+# Multipaz validateCwt's own allowance for a list's iat (validateCwt.kt): 5 s, not the smoke run's 60. A present nbf is
+# held to the same clock and the same allowance (RFC 7519 4.1.5 allows "some small leeway"); Multipaz 0.102.0's
+# validateCwt does not read nbf at all.
 IAT_FUTURE_ALLOWANCE = 5
+# The protected header parameters this tool reads and decides, which are the only labels a crit (2) may name here
+# (RFC 9052 3.1: "the only requirement is that the header parameter is processed"): alg by both signature oracles, crit
+# by read_token, typ by statusList.typ, x5chain by statusList.x5chain and statusList.chain.
+PROCESSED_HEADER_LABELS = {1: "alg", 2: "crit", 16: "typ", 33: "x5chain"}
+# The certificate extensions this tool recognises and processes on every certificate of the path and on the IACA, the
+# only ones it accepts marked critical (RFC 5280 4.2, 6.1.4 (o), 6.1.5 (f)): basicConstraints (6.1.4 (k)-(m) in
+# issuer_problems), keyUsage (6.1.4 (n) in issuer_problems, digitalSignature in statusList.signerPurpose) and
+# extendedKeyUsage (the status-signing purpose in statusList.signerPurpose, TSL 10; a list signed by the mDL's own
+# Document Signer uses that certificate for the purpose ISO2 12.3.6.3 gives it, M-11 section 1.2). They are the only ones
+# certify-pki's IsoMdocProfiles (its reading of the ISO/IEC 18013-5:2021 Annex B profiles) and the recorded M-11e samples
+# mark critical.
+PROCESSED_EXTENSIONS = {ExtensionOID.BASIC_CONSTRAINTS: "basicConstraints", ExtensionOID.KEY_USAGE: "keyUsage",
+                        ExtensionOID.EXTENDED_KEY_USAGE: "extendedKeyUsage"}
 # COSE algorithm identifiers (RFC 9053 sections 2 and 3) and the hash each signs with.
 ALGORITHMS = {-7: hashes.SHA256, -35: hashes.SHA384, -36: hashes.SHA512}
 MEDIA_TYPE_JWT = "application/statuslist+jwt"
@@ -210,24 +234,72 @@ def read_token(body):
         shape.append(("detachedPayload", "the payload is detached; a Status List Token carries its claims"))
     record = TokenShape(body, tags, protected, unprotected, payload, signature)
     try:
-        record.header = cbor2.loads(protected if isinstance(protected, (bytes, bytearray)) else b"")
-        record.unprotected_header = cbor2.loads(unprotected) if isinstance(unprotected, (bytes, bytearray)) \
-            else unprotected if unprotected is not None else {}
+        record.header = loads_whole(protected if isinstance(protected, (bytes, bytearray)) else b"", "protected header")
+        record.unprotected_header = loads_whole(unprotected, "unprotected header") \
+            if isinstance(unprotected, (bytes, bytearray)) else unprotected if unprotected is not None else {}
     except Exception as e:  # noqa: BLE001
-        shape.append(("notTagged18", f"the protected or unprotected header is not CBOR: {e}"))
+        shape.append(("notTagged18", f"the protected or unprotected header is not one CBOR data item: {e}"))
         return record, shape
     if not isinstance(record.header, dict) or not isinstance(record.unprotected_header, dict):
         shape.append(("notTagged18", "the protected or unprotected header is not a map"))
         return record, shape
+    for problem in crit_problems(record.header, record.unprotected_header):
+        shape.append(("notTagged18", problem))
     if payload is not None:
         try:
-            record.claims = cbor2.loads(payload)
+            record.claims = loads_whole(payload, "payload")
         except Exception as e:  # noqa: BLE001
-            shape.append(("notTagged18", f"the payload is not CBOR: {e}"))
+            shape.append(("notTagged18", f"the payload is not one CBOR data item: {e}"))
             return record, shape
         if not isinstance(record.claims, dict):
             shape.append(("notTagged18", "the payload is not a map"))
     return record, shape
+
+
+def loads_whole(data, what):
+    """The one CBOR data item `data` carries, which must be all of it. `cbor2.loads` decodes the first item and ignores
+    what follows, so an item appended after a header or the claims went unseen (M-11f review round 5). A protected header
+    is `bstr .cbor header_map` (RFC 9052 section 3): one encoded data item (RFC 8610 3.8.4), not the sequence `.cborseq`
+    describes; the payload is the CWT Claims Set, which RFC 8392 7.2 step 7 requires to be a valid CBOR map. The outer
+    token is held to the same rule in `read_token`."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError(f"the {what} is not a bstr")
+    stream = io.BytesIO(bytes(data))
+    value = cbor2.CBORDecoder(stream).decode()
+    if stream.tell() != len(data):
+        raise ValueError(f"{len(data) - stream.tell()} byte(s) follow the {what}'s data item")
+    return value
+
+
+def crit_problems(header, unprotected):
+    """RFC 9052 3.1's crit (2), [problem, ...]: "When present, the "crit" header parameter MUST be placed in the
+    protected-header-parameters bucket. The array MUST have at least one value in it."; its values are labels
+    (`label = int / tstr`, 1.5); "If the "crit" value list includes a label for which the header parameter is not in the
+    protected-header-parameters bucket, this is a fatal error in processing the message"; and a header parameter it names
+    must be processed, so a label outside PROCESSED_HEADER_LABELS is refused (RFC 8392 7.2 step 4 likewise rejects a CWT
+    whose header carries a parameter not understood and supported). pycose 1.1.0 checks none of this."""
+    if 2 in unprotected:
+        return ["crit (2) is in the unprotected header; RFC 9052 3.1: when present it MUST be placed in the "
+                "protected-header-parameters bucket"]
+    if 2 not in header:
+        return []
+    crit = header[2]
+    if not isinstance(crit, list) or not crit:
+        return [f"crit (2) is {crit!r}, not an array of at least one label (RFC 9052 3.1: \"The array MUST have at least "
+                f"one value in it\")"]
+    problems = []
+    for label in crit:
+        # bool before int: True is an int equal to 1 to Python, so it would otherwise read as alg's label
+        if isinstance(label, bool) or not isinstance(label, (int, str)):
+            problems.append(f"crit (2) lists {label!r}, which is not a label (RFC 9052 1.5: int / tstr)")
+        elif label not in header:
+            problems.append(f"crit (2) lists {label!r}, which is not in the protected header: \"a fatal error in "
+                            f"processing the message\" (RFC 9052 3.1)")
+        elif label not in PROCESSED_HEADER_LABELS:
+            problems.append(f"crit (2) lists {label!r}, a header parameter this tool does not process (it processes "
+                            f"{sorted(PROCESSED_HEADER_LABELS)}); RFC 9052 3.1 requires a critical header parameter to "
+                            f"be processed, so the message is refused")
+    return problems
 
 
 def verify_http(content_type, report):
@@ -374,6 +446,24 @@ def issuer_problems(certificate, below):
     return problems
 
 
+def critical_extension_problems(certificate, role):
+    """RFC 5280 4.2: "A certificate-using system MUST reject the certificate if it encounters a critical extension it
+    does not recognize or a critical extension that contains information that it cannot process" (6.1.4 (o) for an
+    intermediate, 6.1.5 (f) for the signer). The IACA is held to it too: this tool enforces its basicConstraints,
+    keyUsage, pathLenConstraint and validity as constraints, so a critical one it cannot process is a constraint it
+    cannot honour. [problem, ...]."""
+    subject = certificate.subject.rfc4514_string()
+    try:
+        extensions = list(certificate.extensions)
+    except Exception as e:  # noqa: BLE001 - a duplicated or undecodable extension: none of them can be processed
+        return [f"{subject} ({role}) has extensions that cannot be read ({e}), so its critical ones cannot be processed "
+                f"(RFC 5280 4.2)"]
+    return [f"{subject} ({role}) carries the critical extension {extension.oid.dotted_string}, which this tool does not "
+            f"process (it processes {', '.join(PROCESSED_EXTENSIONS.values())}); RFC 5280 4.2, 6.1.4 (o) and 6.1.5 (f) "
+            f"require a certificate-using system to reject it"
+            for extension in extensions if extension.critical and extension.oid not in PROCESSED_EXTENSIONS]
+
+
 def verify_chain(token, iaca, at, report):
     """The signer's chain to the IACA the mdoc trusts (ISO2 12.3.6.2): each certificate issued by the next, the top by
     the configured IACA, every certificate that issues another one in the path a CA (RFC 5280 6.1.4), every certificate
@@ -397,7 +487,9 @@ def verify_chain(token, iaca, at, report):
         # the issuer signs a certificate in the path, so it must be one: `below` counts the intermediate certificates
         # between it and the leaf, which is what pathLenConstraint limits (RFC 5280 4.2.1.9)
         untrusted.extend(issuer_problems(issuer, below=index))
-    for certificate in certificates + [iaca]:
+    roles = ["the signer"] + ["an intermediate"] * (len(certificates) - 1) + ["the IACA"]
+    for certificate, role in zip(certificates + [iaca], roles):
+        untrusted.extend(critical_extension_problems(certificate, role))
         if not (certificate.not_valid_before_utc <= at <= certificate.not_valid_after_utc):
             # cryptography normalises the deprecated naive accessors to the new UTC ones; the checks read the new ones
             untrusted.append(f"{certificate.subject.rfc4514_string()} is not valid at {at.isoformat()} "
@@ -445,6 +537,21 @@ def verify_claims(token, uri, at, report):
                           f"(Multipaz validateCwt's clock allowance)")
         if isinstance(exp, int) and not isinstance(exp, bool) and iat > exp:
             report.failed("statusList.claims", "iatAfterExp", f"iat (6) {iat} is after exp (4) {exp}")
+    if 5 in claims:
+        # nbf (RFC 8392 3.1.5, through RFC 7519 4.1.5: "the current date/time MUST be after or equal to the not-before
+        # date/time"), which TSL 5.2 rule 3 and 8.3 step 3a bring in. The M-11b table has no nbf code, and one would
+        # change the Java harness's table too (ProblemCodeRegistryTest), so both refusals are iatFuture: a list that is
+        # not yet valid at the evaluation time, the same finding as an iat ahead of it.
+        nbf = claims[5]
+        if not numeric_date(nbf):
+            report.failed("statusList.claims", "iatFuture",
+                          f"nbf (5) {nbf!r} is not a NumericDate (RFC 8392 2 and 3.1.5: an integer or a floating-point "
+                          f"number, without tag 1; this tool also refuses a negative or non-finite one), so the time "
+                          f"the list is valid from cannot be read")
+        elif nbf > at.timestamp() + IAT_FUTURE_ALLOWANCE:
+            report.failed("statusList.claims", "iatFuture",
+                          f"nbf (5) {nbf} is more than {IAT_FUTURE_ALLOWANCE} s ahead of {int(at.timestamp())}: the "
+                          f"list is not yet valid (RFC 8392 3.1.5 through RFC 7519 4.1.5; the allowance is iat's)")
     if not isinstance(exp, int) or isinstance(exp, bool):
         report.failed("statusList.claims", "expMissing",
                       f"exp (4) {exp!r} is missing; ISO2 12.3.6.3 makes an mDoc's list carry it")
@@ -462,6 +569,17 @@ def verify_claims(token, uri, at, report):
                           f"path reaches it (ISO2 12.3.6.3)")
     if not report.problems["statusList.claims"]:
         report.done("statusList.claims", f"sub {sub}, iat {iat}, exp {exp}, ttl {ttl}")
+
+
+def numeric_date(value):
+    """A NumericDate as RFC 8392 section 2 defines it: an integer or a floating-point number (the claim table of 3.1), with
+    tag 1 omitted (a tag 1 decodes to a datetime here, which is neither). A bool is not one although Python makes it an
+    int, and this tool refuses a negative or a non-finite one: NaN compares false with every time, so it would pass."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return value >= 0
 
 
 def verify_list(token, uri, idx, expected_status, report):

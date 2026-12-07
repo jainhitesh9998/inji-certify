@@ -1409,8 +1409,6 @@ venv's requirements a second time, and G49's "extra decoding per allocation" is 
 **Review round 3 (GPT-6.1 Sol: one major, four minors and a nit; all fixed in `wp/m-11f-smoke-docs`).** Each fix carries a
 test that fails without it, each negative control run by reverting the fix in the tree.
 
-**Review round 4 (2026-12-06; Opus: no blocker or major, two minors and two nits, fixed by the coordinator; the GPT-6.1 Sol re-review stopped on Codex credits and is re-run before merge).** An `--mdoc` whose MSO names no `status.status_list` (absent, or an IdentifierList only) now fails `statusList.mso:malformed` in `verify_status_list.py`: the run was handed a list to check against that credential, so a SKIP there let the CLI exit 0 for a list that is not its list, even with `--idx`/`--uri` given (`test_the_command_line_fails_an_mdoc_that_names_no_status_list`). The Java harness's sample-side `statusList.mso`, which has no list in hand, keeps treating an absent reference as valid. The fixture IACA now has pathLen 0 like the real one, so the passing fixture chain proves an IACA with pathLen 0 may issue the Document Signer directly (a mutant counting the Document Signer as an intermediate now fails). The SKIP texts of `statusList.list`, `statusList.issuanceChain` and `statusList.signerPurpose` say when an `--mdoc` was given but unreadable. Python suite 122 tests; reverting the verifier fails 3 of the new checks.
-
 - **(a, major)** `verify_status_list.py` skipped `statusList.mso` when the `--mdoc` it was handed could not be read, so
 the index defaulted to 0, the expected uri stayed unset, the issuance-chain comparison was skipped and the CLI could exit
 0 for a list it had never tied to a credential. An explicitly supplied `--mdoc` that cannot be parsed is now
@@ -1442,6 +1440,64 @@ extension is present, and `pathLenConstraint` counted in the non-self-issued int
 with the CA walk removed. The fixtures gained `path_length`, `key_cert_sign` and `basic_constraints_ca` to build them.
 - **(f, nit)** The six committed `docs/design/tools/__pycache__/*.pyc` files are removed, and `__pycache__/` and `*.pyc`
 are in `.gitignore`.
+
+**Review round 4 (2026-12-06; Opus: no blocker or major, two minors and two nits, fixed by the coordinator; the GPT-6.1 Sol re-review stopped on Codex credits and is re-run before merge).** An `--mdoc` whose MSO names no `status.status_list` (absent, or an IdentifierList only) now fails `statusList.mso:malformed` in `verify_status_list.py`: the run was handed a list to check against that credential, so a SKIP there let the CLI exit 0 for a list that is not its list, even with `--idx`/`--uri` given (`test_the_command_line_fails_an_mdoc_that_names_no_status_list`). The Java harness's sample-side `statusList.mso`, which has no list in hand, keeps treating an absent reference as valid. The fixture IACA now has pathLen 0 like the real one, so the passing fixture chain proves an IACA with pathLen 0 may issue the Document Signer directly (a mutant counting the Document Signer as an intermediate now fails). The SKIP texts of `statusList.list`, `statusList.issuanceChain` and `statusList.signerPurpose` say when an `--mdoc` was given but unreadable. Python suite 122 tests; reverting the verifier fails 3 of the new checks.
+
+**Review round 5 (GPT-6.1 Sol, 2026-12-07, on `6359267e`: no blocker, three majors and a minor; all fixed in
+`wp/m-11f-smoke-docs`).** Each reproduction exited 0 with 11 PASS lines on `6359267e`; each claim was checked against
+the primary text before the fix. The M-11b table has no code for these findings, and a new code would change
+`IndependentStatusListVerifier.PROBLEM_CODES` too (`ProblemCodeRegistryTest` holds the two tables equal). So each finding
+is reported under the existing code that names its consequence, and the message names the rule. No Java change was made.
+
+- **(a, major) A future `nbf` was ignored.** RFC 8392 3.1.5 takes `nbf` from RFC 7519 4.1.5 ("the current date/time MUST
+be after or equal to the not-before date/time"), and TSL 5.2 rule 3 and 8.3 step 3a make a list's verifier apply it.
+`verify_claims` now holds a present claim 5 to the evaluation time with the 5 s allowance it already gives `iat`
+(Multipaz's; Multipaz 0.102.0's `validateCwt` does not read `nbf`). It also refuses a value that is not a NumericDate
+(RFC 8392 2: an integer or a float, without tag 1): a bool, a negative value and a non-finite value are refused too, NaN
+because it compares false with every time. Both are `statusList.claims:iatFuture`, the code for a list not yet valid.
+Tests: `test_an_nbf_is_held_to_the_evaluation_time_with_iats_allowance` covers values before the boundary, at `at + 5`
+(int and float), at `+5.5`, `+6` and an hour ahead, and checks that the boundary moves with `--at`.
+`test_a_malformed_nbf_is_refused` covers 13 values, with 0 accepted. The JWT form has no path in this tool: a JWT body is
+refused as `notTagged18` (ISO2 12.3.6.3), so RFC 7519's `nbf` and RFC 7515 4.1.11's `crit` have nothing to apply to.
+- **(b, major) Unsupported critical COSE header parameters were accepted, and pycose 1.1.0 accepted them as well.**
+RFC 9052 3.1 requires `crit` to be protected and to be a non-empty array of labels. A listed label whose parameter is not
+in the protected bucket is "a fatal error in processing the message", and a critical parameter must be processed.
+`crit_problems` refuses each case as `statusList.envelope:notTagged18`. The labels this tool processes are alg, crit, typ
+and x5chain (`PROCESSED_HEADER_LABELS`). Test: `test_crit_must_be_protected_non_empty_and_name_only_processed_parameters`
+refuses an unprocessed integer label, an unprocessed text label, a label present only in the unprotected header, `[]`, a
+non-array, a float, `true` (equal to 1 to Python) and `crit` in the unprotected header. `[16]`, `[33]` and
+`[1, 2, 16, 33]` pass.
+- **(c, major) Critical certificate extensions were ignored.** RFC 5280 4.2 says a certificate-using system "MUST reject
+the certificate if it encounters a critical extension it does not recognize"; 6.1.4 (o) and 6.1.5 (f) apply this to path
+validation. The chain check now refuses, as `statusList.chain:untrusted`, any critical extension other than
+basicConstraints, keyUsage and extendedKeyUsage (`PROCESSED_EXTENSIONS`). These are the extensions `issuer_problems` and
+`statusList.signerPurpose` decide, and the only ones `IsoMdocProfiles` (certify-pki's ISO/IEC 18013-5:2021 Annex B
+profiles) and the recorded M-11e samples mark critical. The rule applies to the signer, to each intermediate and to the IACA, whose constraints the tool
+enforces. Tests: `test_an_unrecognised_critical_extension_on_the_signer_is_refused`,
+`test_an_unrecognised_critical_extension_on_an_intermediate_is_refused` and
+`test_an_unrecognised_critical_extension_on_the_iaca_is_refused`. The signer and intermediate tests also check that the
+same extension marked non-critical passes, which RFC 5280 4.2 allows a verifier to ignore. The fixtures are built by the
+suite's own `certificate()`, which gained an `extensions` parameter.
+- **(d, minor) Trailing CBOR items in an embedded bstr were ignored**, because `cbor2.loads` decodes the first item only.
+`loads_whole` requires each of these bstrs to be consumed whole, as `read_token` already required of the token: the
+protected header (RFC 9052 3's `bstr .cbor header_map`, one data item per RFC 8610 3.8.4), the payload (RFC 8392 7.2
+step 7) and an unprotected header sent as a bstr. A leftover is `statusList.envelope:notTagged18`. Test:
+`test_a_header_or_payload_bstr_must_hold_exactly_one_cbor_item`. Also,
+`test_the_command_line_exits_1_on_each_round_5_reproduction` runs the review's reproductions through `main`.
+
+Evidence:
+- The Python suite has 130 tests (122 + 8), all green.
+- Run against `6359267e`'s `verify_status_list.py`, all 8 new tests fail.
+- 25 mutants were run, one per new check and per sub-condition: each `crit` rule, each NumericDate rule, the `>=` and
+no-allowance boundaries, each bstr, each certificate role and the "critical" qualifier itself. All 25 were killed.
+- The three recorded M-11e samples still exit 0.
+
+Not changed here, and open on the same points:
+- The Java harness: `IndependentStatusListVerifier` reads no `nbf`, and neither does Multipaz's `validateCwt`. Its
+`crit` and critical-extension handling was not examined.
+- `smoke_mdl.py`'s `decode_status_list_cwt`: it uses `cbor2.loads` on the header and the payload and checks neither `nbf`
+nor `crit`.
+- `verify_mdoc.py`'s `check_chain`: it has no critical-extension rule.
 
 ### M-11g (optional) Status-list signer profile and CLI (certify-pki, certify-cli)
 
