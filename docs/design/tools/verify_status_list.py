@@ -68,7 +68,7 @@ message that names the rule, because a new code would change `IndependentStatusL
   statusList.claims:iatFuture       also covers nbf (5): one ahead of the evaluation time plus the allowance, and one
                                     that is not a NumericDate
 
-Follow-up (G50 in docs/design/20-mdl-issuer.md): nbfFuture/nbfInvalid and critUnsupported codes to be added with the
+Follow-up (G52 in docs/design/20-mdl-issuer.md): nbfFuture/nbfInvalid and critUnsupported codes to be added with the
 next Java ProblemCodeRegistry change, in both tables at once.
 """
 import argparse
@@ -663,7 +663,7 @@ def verify_claims(token, uri, at, report):
         report.failed("statusList.claims", "subMismatch",
                       f"sub (2) {sub!r} is not the uri the credential names {uri!r} (TSL 8.3 step 4a)")
     # iat and exp are NumericDates (RFC 8392 3.1.6, 3.1.4), so a finite float is one as much as an integer is, as for
-    # nbf below (M-11f review round 7; the Java harness reads them as integers only, G50)
+    # nbf below (M-11f review round 7; the Java harness reads them as integers only, G52)
     if not numeric_date(iat):
         report.failed("statusList.claims", "iatMissing",
                       f"iat (6) {iat!r} is missing or not a NumericDate (RFC 8392 2: an integer or a floating-point "

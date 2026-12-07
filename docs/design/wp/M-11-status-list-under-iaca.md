@@ -1492,7 +1492,7 @@ Evidence:
 no-allowance boundaries, each bstr, each certificate role and the "critical" qualifier itself. All 25 were killed.
 - The three recorded M-11e samples still exit 0.
 
-Not changed here, and open on the same points (G50 in `20-mdl-issuer.md` since review round 7):
+Not changed here, and open on the same points (G52 in `20-mdl-issuer.md` since review round 7):
 - The Java harness: `IndependentStatusListVerifier` checks none of `nbf`, `crit` or critical certificate extensions, and
 neither does Multipaz's `validateCwt`, which its `fromCwt` call runs (round 7 review). In default mode
 `IndependentMdocVerifier`'s JDK PKIX step (`CertPathValidator`, `IndependentMdocVerifier.java:1043-1049`) refuses an
@@ -1552,8 +1552,8 @@ dedicated signer).
 the envelope catch-all (anything that leaves no COSE_Sign1 of a Status List Token this tool can process, now including an
 unknown header parameter or value). It also says `statusList.claims:iatFuture` covers `nbf`, both a future one and one
 that is not a NumericDate. It records the follow-up: nbfFuture/nbfInvalid and critUnsupported codes to be added with the
-next Java `ProblemCodeRegistry` change, in both tables at once (G50).
-- **(5) G50** in `20-mdl-issuer.md` records the open points the review found outside this tool: the Java harness and
+next Java `ProblemCodeRegistry` change, in both tables at once (G52).
+- **(5) G52** in `20-mdl-issuer.md` records the open points the review found outside this tool: the Java harness and
 Multipaz check none of `nbf`, `crit` or critical extensions (PKIX in `IndependentMdocVerifier` covers the shared chain
 only); `smoke_mdl.py`'s `decode_status_list_cwt` has no `nbf`, `crit` or whole-item checks; `verify_mdoc.py`'s
 `check_chain` has no critical-extension rule; and `verify_status_list.py`'s `mdoc_issuer_auth` reads the mDL with plain
@@ -1566,7 +1566,7 @@ extendedKeyUsage is processed: only in `verify_signer_purpose`, on a dedicated s
 TSL 10). It is recognised and deliberately not constrained on the mDL's own Document Signer (ISO2 12.3.6.3, D-M11-1
 (a)), and not constrained on an intermediate or the IACA (RFC 5280 6.1 has no EKU step). `iat` and `exp` are now
 NumericDates like `nbf`, so a finite float is accepted and held to the same rules (`:668`, `:694`). The Java harness
-reads them as integers only, which G50 records. Tests: `test_each_critical_extension_refusal_cites_the_rule_for_its_position`
+reads them as integers only, which G52 records. Tests: `test_each_critical_extension_refusal_cites_the_rule_for_its_position`
 and `test_iat_and_exp_may_be_finite_floats` (11 cases: whole and fractional floats, `iatFuture`, `iatAfterExp`,
 `expired`, `expAfterSigner`, NaN, infinity, `true`, tag 1). The `nbf` message no longer says a negative value is
 refused (round 6).
