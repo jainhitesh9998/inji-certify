@@ -27,22 +27,27 @@ Which parts of the M-11b table are decided:
   statusList.http            Content-Type is application/statuslist+cwt (parameters ignored; TSL 8.2)
   statusList.envelope        exactly tag 18 (not 61, not 17/MAC0), a COSE_Sign1 of four elements, a payload present,
                              a protected header, an unprotected header and a payload that are maps, each bstr exactly
-                             one CBOR data item (RFC 9052 3's `bstr .cbor`), and a crit (2) that is protected, a
-                             non-empty array of labels, each present in the protected header and one this tool
-                             processes (RFC 9052 3.1: alg, crit, typ, x5chain)
+                             one CBOR data item (RFC 9052 3's `bstr .cbor`); in either header bucket only parameters
+                             this tool understands (RFC 8392 7.2 step 4: alg, crit, content type, kid, typ, x5chain,
+                             see PROCESSED_HEADER_LABELS), a kid (4) that is a bstr and a content type (3) that is a
+                             CoAP Content-Format or a media type and not a nested CWT; and a crit (2) that is
+                             protected, a non-empty array of labels, each present in the protected header and one this
+                             tool processes (RFC 9052 3.1)
   statusList.typ             the protected typ (16) is application/statuslist+cwt
   statusList.x5chain         the protected x5chain (33): present, no self-signed certificate, RFC 5280 serials
   statusList.signature       pycose and the raw Sig_structure check
   statusList.chain           each certificate issued by the next, the top by the IACA (cryptography
                              verify_directly_issued_by), every certificate that issues another one in the path a CA
                              (RFC 5280 6.1.4: basicConstraints cA=TRUE, keyUsage keyCertSign when keyUsage is
-                             present, pathLenConstraint respected), every certificate valid at the evaluation time, and
-                             no critical extension but basicConstraints, keyUsage and extendedKeyUsage on any of them or
-                             on the IACA (RFC 5280 4.2, 6.1.4 (o), 6.1.5 (f))
+                             present, pathLenConstraint respected), every certificate valid at the evaluation time, no
+                             certificate whose extensions do not parse, and no critical extension but
+                             basicConstraints, keyUsage and extendedKeyUsage on the signer or an intermediate (RFC 5280
+                             4.2, 6.1.4 (o), 6.1.5 (f)) or on the IACA (this tool's trust-anchor policy, RFC 5937)
   statusList.issuanceChain   the token's x5chain is the mDL's IssuerAuth x5chain, certificate for certificate
-  statusList.claims          sub = the uri, iat, exp, ttl, exp not after the signer's notAfter, and an nbf (5), when
-                             present, a NumericDate not after the evaluation time plus iat's allowance (reported as
-                             iatFuture: the M-11b table has no nbf code)
+  statusList.claims          sub = the uri, iat and exp NumericDates (an integer or a finite float, RFC 8392 2), ttl,
+                             exp not after the signer's notAfter, and an nbf (5), when present, a NumericDate not after
+                             the evaluation time plus iat's allowance (reported as iatFuture: the M-11b table has no nbf
+                             code)
   statusList.list            bits 1, the zlib lst, idx in range, the status at idx
   statusList.signerPurpose   EKU 1.3.6.1.5.5.7.3.45 and digitalSignature when the signer is not the mDL's own key
 
@@ -51,10 +56,25 @@ Printed SKIP, with the reason, and never counted as a pass: the `duplicateKey` w
 `--iaca` is not skipped: with no trust point supplied the signer cannot be judged, which is a FAIL (`noAnchorSupplied`,
 the Java harness's code). An `--mdoc` this run was given and cannot read is neither: `statusList.mso:malformed` fails,
 and no index is defaulted, so `statusList.list` is skipped rather than judged at an index nothing named.
+
+Findings the M-11b table has no code for are reported under the existing code that names their consequence, with a
+message that names the rule, because a new code would change `IndependentStatusListVerifier.PROBLEM_CODES` too:
+
+  statusList.envelope:notTagged18   the envelope catch-all: besides a tag stack other than [18], a body that is not
+                                    CBOR or not a four-element COSE_Sign1, bytes after the token or after a header or
+                                    payload item, a header or payload that is not a map, a crit that breaks RFC 9052
+                                    3.1, and a header parameter or value this tool does not understand (RFC 8392 7.2
+                                    step 4)
+  statusList.claims:iatFuture       also covers nbf (5): one ahead of the evaluation time plus the allowance, and one
+                                    that is not a NumericDate
+
+Follow-up (G50 in docs/design/20-mdl-issuer.md): nbfFuture/nbfInvalid and critUnsupported codes to be added with the
+next Java ProblemCodeRegistry change, in both tables at once.
 """
 import argparse
 import io
 import math
+import re
 import sys
 import zlib
 from datetime import datetime, timezone
@@ -76,17 +96,46 @@ EKU_STATUS_SIGNING = x509.ObjectIdentifier("1.3.6.1.5.5.7.3.45")
 # held to the same clock and the same allowance (RFC 7519 4.1.5 allows "some small leeway"); Multipaz 0.102.0's
 # validateCwt does not read nbf at all.
 IAT_FUTURE_ALLOWANCE = 5
-# The protected header parameters this tool reads and decides, which are the only labels a crit (2) may name here
-# (RFC 9052 3.1: "the only requirement is that the header parameter is processed"): alg by both signature oracles, crit
-# by read_token, typ by statusList.typ, x5chain by statusList.x5chain and statusList.chain.
-PROCESSED_HEADER_LABELS = {1: "alg", 2: "crit", 16: "typ", 33: "x5chain"}
-# The certificate extensions this tool recognises and processes on every certificate of the path and on the IACA, the
-# only ones it accepts marked critical (RFC 5280 4.2, 6.1.4 (o), 6.1.5 (f)): basicConstraints (6.1.4 (k)-(m) in
-# issuer_problems), keyUsage (6.1.4 (n) in issuer_problems, digitalSignature in statusList.signerPurpose) and
-# extendedKeyUsage (the status-signing purpose in statusList.signerPurpose, TSL 10; a list signed by the mDL's own
-# Document Signer uses that certificate for the purpose ISO2 12.3.6.3 gives it, M-11 section 1.2). They are the only ones
-# certify-pki's IsoMdocProfiles (its reading of the ISO/IEC 18013-5:2021 Annex B profiles) and the recorded M-11e samples
-# mark critical.
+# The COSE header parameters this tool understands, in either bucket: RFC 8392 7.2 step 4 accepts a CWT only when "the
+# resulting COSE Header includes only parameters and values whose syntax and semantics are both understood and
+# supported or that are specified as being ignored when not understood", so any other label is refused rather than
+# ignored. They are also the only labels a crit (2) may name here (RFC 9052 3.1: "the only requirement is that the
+# header parameter is processed"). Each with where it is processed:
+#   alg (1)           both signature oracles (an algorithm outside ALGORITHMS is invalid:authlete)
+#   crit (2)          crit_problems
+#   content type (3)  content_type_problem: a CoAP Content-Format or a media type (RFC 9052 3.1), never the nested
+#                     CWT (61, application/cwt), whose unwrapping (RFC 8392 7.2) this tool does not do and which a
+#                     Status List Token, whose payload is the claims set (TSL 5.2), never is
+#   kid (4)           a bstr (RFC 9052 3's Generic_Headers). It is only a hint: the key that verifies the token is
+#                     always the x5chain leaf (ISO2 12.3.6.3, TSL 5.2), never one looked up by kid, so a kid can name
+#                     no other key and is not compared with anything ("Key identifier values are hints about which
+#                     key to use", RFC 9052 3.1)
+#   typ (16)          statusList.typ
+#   x5chain (33)      statusList.x5chain, statusList.chain and the signature oracles
+# Refused, so that a token carrying one fails instead of passing with it unread: IV (5) and Partial IV (6), which
+# RFC 9052 uses for encryption and which mean nothing to a COSE_Sign1; counter signature (7, RFC 8152, which RFC 9052
+# 3.1 asks implementations to understand: understood here, and refused because this tool does not verify a
+# countersignature) and its RFC 9338 successors (11, 12); x5bag (32), x5t (34) and x5u (35) (RFC 9360), which this
+# tool does not read: the signer is the x5chain leaf, and a thumbprint or a URI it does not check against that leaf
+# would be a parameter it accepts without supporting; and every other integer or text label.
+PROCESSED_HEADER_LABELS = {1: "alg", 2: "crit", 3: "content type", 4: "kid", 16: "typ", 33: "x5chain"}
+# RFC 6838 4.2's restricted-name, for a content type's type-name and subtype-name (RFC 9052 3.1).
+RESTRICTED_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}"
+MEDIA_TYPE_SYNTAX = re.compile(rf"{RESTRICTED_NAME}/{RESTRICTED_NAME}(\s*;.*)?", re.DOTALL)
+# The certificate extensions this tool recognises, the only ones it accepts marked critical on the signer and an
+# intermediate (RFC 5280 4.2, 6.1.4 (o), 6.1.5 (f)) and on the IACA (this tool's trust-anchor policy, RFC 5937: the
+# IACA's basicConstraints, keyUsage, pathLenConstraint and validity are enforced as constraints). Where each is processed:
+#   basicConstraints  issuer_problems, on every certificate that issues another in the path, the IACA included
+#                     (RFC 5280 6.1.4 (k)-(m))
+#   keyUsage          issuer_problems for keyCertSign on the same certificates (6.1.4 (n)), and verify_signer_purpose
+#                     for digitalSignature on the leaf of a dedicated signer
+#   extendedKeyUsage  read in one place only, verify_signer_purpose, on the leaf of a dedicated signer, which must carry
+#                     1.3.6.1.5.5.7.3.45 (TSL 10). On the mDL's own Document Signer it is recognised and deliberately
+#                     not constrained: ISO2 12.3.6.3 lets that certificate sign the list whatever purpose its EKU
+#                     names (M-11 section 1.2, D-M11-1 (a)). On an intermediate or the IACA it is recognised and, as
+#                     in RFC 5280's path validation (section 6.1 has no EKU step), not constrained.
+# They are the only ones certify-pki's IsoMdocProfiles (its reading of the ISO/IEC 18013-5:2021 Annex B profiles) and
+# the recorded M-11e samples mark critical.
 PROCESSED_EXTENSIONS = {ExtensionOID.BASIC_CONSTRAINTS: "basicConstraints", ExtensionOID.KEY_USAGE: "keyUsage",
                         ExtensionOID.EXTENDED_KEY_USAGE: "extendedKeyUsage"}
 # COSE algorithm identifiers (RFC 9053 sections 2 and 3) and the hash each signs with.
@@ -243,7 +292,7 @@ def read_token(body):
     if not isinstance(record.header, dict) or not isinstance(record.unprotected_header, dict):
         shape.append(("notTagged18", "the protected or unprotected header is not a map"))
         return record, shape
-    for problem in crit_problems(record.header, record.unprotected_header):
+    for problem in header_problems(record.header, record.unprotected_header):
         shape.append(("notTagged18", problem))
     if payload is not None:
         try:
@@ -276,8 +325,7 @@ def crit_problems(header, unprotected):
     protected-header-parameters bucket. The array MUST have at least one value in it."; its values are labels
     (`label = int / tstr`, 1.5); "If the "crit" value list includes a label for which the header parameter is not in the
     protected-header-parameters bucket, this is a fatal error in processing the message"; and a header parameter it names
-    must be processed, so a label outside PROCESSED_HEADER_LABELS is refused (RFC 8392 7.2 step 4 likewise rejects a CWT
-    whose header carries a parameter not understood and supported). pycose 1.1.0 checks none of this."""
+    must be processed, so a label outside PROCESSED_HEADER_LABELS is refused. pycose 1.1.0 checks none of this."""
     if 2 in unprotected:
         return ["crit (2) is in the unprotected header; RFC 9052 3.1: when present it MUST be placed in the "
                 "protected-header-parameters bucket"]
@@ -289,8 +337,8 @@ def crit_problems(header, unprotected):
                 f"one value in it\")"]
     problems = []
     for label in crit:
-        # bool before int: True is an int equal to 1 to Python, so it would otherwise read as alg's label
-        if isinstance(label, bool) or not isinstance(label, (int, str)):
+        # is_label: True is an int equal to 1 to Python, so it would otherwise read as alg's label
+        if not is_label(label):
             problems.append(f"crit (2) lists {label!r}, which is not a label (RFC 9052 1.5: int / tstr)")
         elif label not in header:
             problems.append(f"crit (2) lists {label!r}, which is not in the protected header: \"a fatal error in "
@@ -300,6 +348,67 @@ def crit_problems(header, unprotected):
                             f"{sorted(PROCESSED_HEADER_LABELS)}); RFC 9052 3.1 requires a critical header parameter to "
                             f"be processed, so the message is refused")
     return problems
+
+
+def is_label(value):
+    """A COSE label (RFC 9052 1.5: `label = int / tstr`). A bool is not one, although Python makes True an int equal
+    to 1, and neither is a float, although 16.0 finds the key 16 in a Python dict: either would read as a parameter the
+    wire does not carry."""
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def header_problems(header, unprotected):
+    """RFC 8392 7.2 step 4 over both header buckets, [problem, ...]: crit (crit_problems), then every label in either
+    bucket, which must be one of PROCESSED_HEADER_LABELS, then the values of kid (4) and content type (3), the two
+    understood parameters no other check reads. A label crit lists and crit_problems has refused is not reported twice."""
+    problems = crit_problems(header, unprotected)
+    crit = header.get(2) if 2 not in unprotected else None
+    refused_by_crit = {label for label in crit if is_label(label) and label not in PROCESSED_HEADER_LABELS} \
+        if isinstance(crit, list) else set()
+    understood = ", ".join(f"{name} ({label})" for label, name in PROCESSED_HEADER_LABELS.items())
+    for bucket, parameters in (("protected", header), ("unprotected", unprotected)):
+        for label, value in parameters.items():
+            if not is_label(label):
+                problems.append(f"the {bucket} header has the key {label!r}, which is not a label (RFC 9052 1.5: int / "
+                                f"tstr)")
+            elif label in refused_by_crit:
+                continue
+            elif label not in PROCESSED_HEADER_LABELS:
+                problems.append(f"the {bucket} header carries the parameter {label!r}, which this tool does not "
+                                f"understand (it understands {understood}); RFC 8392 7.2 step 4 accepts a CWT only when "
+                                f"its COSE header includes only parameters whose syntax and semantics are understood and "
+                                f"supported, so the token is refused rather than the parameter ignored")
+            elif label == 4 and not isinstance(value, (bytes, bytearray)):
+                problems.append(f"kid (4) in the {bucket} header is {value!r}, not a bstr (RFC 9052 3's "
+                                f"Generic_Headers); the key is the x5chain leaf's, and kid is read only as a hint")
+            elif label == 3:
+                problem = content_type_problem(value)
+                if problem:
+                    problems.append(f"content type (3) in the {bucket} header {problem}")
+    return problems
+
+
+def content_type_problem(value):
+    """Why a content type (3) is not one this tool understands, or None. RFC 9052 3.1: an unsigned integer from the CoAP
+    Content-Formats registry (0-65535, RFC 7252 12.3) or a text value of the form type-name/subtype-name (RFC 6838 4.2),
+    parameters allowed, without leading or trailing whitespace. The CWT content type (61, application/cwt) marks a
+    nested CWT (RFC 8392 7.2), which a Status List Token is not and this tool does not unwrap."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return f"is {value!r}, not a uint or a tstr (RFC 9052 3.1)"
+    if isinstance(value, int):
+        if not 0 <= value <= 0xFFFF:
+            return f"is {value}, not a CoAP Content-Format (an unsigned integer up to 65535, RFC 7252 12.3)"
+        nested = value == 61
+    else:
+        if value != value.strip():
+            return f"is {value!r}: leading and trailing whitespace is not permitted (RFC 9052 3.1)"
+        if not MEDIA_TYPE_SYNTAX.fullmatch(value):
+            return f"is {value!r}, not a media type of the form type-name/subtype-name (RFC 9052 3.1, RFC 6838 4.2)"
+        nested = value.split(";", 1)[0].strip().lower() == "application/cwt"
+    if nested:
+        return (f"is {value!r}, the CWT content type: it marks a nested CWT (RFC 8392 7.2), which this tool does not "
+                f"unwrap and a Status List Token, whose payload is its claims set (TSL 5.2), is not")
+    return None
 
 
 def verify_http(content_type, report):
@@ -446,28 +555,44 @@ def issuer_problems(certificate, below):
     return problems
 
 
+# Why a critical extension this tool does not process is refused, by the certificate's position in the path.
+CRITICAL_EXTENSION_RULES = {
+    "the signer": "RFC 5280 4.2 and 6.1.5 (f) require a certificate-using system to reject it",
+    "an intermediate": "RFC 5280 4.2 and 6.1.4 (o) require a certificate-using system to reject it",
+    "the IACA": "this tool's trust-anchor policy (RFC 5937) enforces the IACA's basicConstraints, keyUsage, "
+                "pathLenConstraint and validity as constraints, so a critical extension it cannot process is a "
+                "constraint it cannot honour",
+}
+
+
+def unreadable_extensions(certificate):
+    """Why a certificate's extensions cannot be read, or None. `cryptography` parses them on first use and raises
+    (ValueError) for one whose value does not decode, so a certificate is checked here before anything reads them: an
+    unchecked read raised out of the tool (M-11f review round 7)."""
+    try:
+        list(certificate.extensions)
+    except Exception as e:  # noqa: BLE001 - an undecodable or a duplicated extension: none of them can be processed
+        return str(e) or type(e).__name__
+    return None
+
+
 def critical_extension_problems(certificate, role):
     """RFC 5280 4.2: "A certificate-using system MUST reject the certificate if it encounters a critical extension it
     does not recognize or a critical extension that contains information that it cannot process" (6.1.4 (o) for an
-    intermediate, 6.1.5 (f) for the signer). The IACA is held to it too: this tool enforces its basicConstraints,
-    keyUsage, pathLenConstraint and validity as constraints, so a critical one it cannot process is a constraint it
-    cannot honour. [problem, ...]."""
+    intermediate, 6.1.5 (f) for the signer). The IACA is held to it by this tool's trust-anchor policy (RFC 5937), which
+    enforces its extensions as constraints. The certificate's extensions are readable (unreadable_extensions). [problem,
+    ...]."""
     subject = certificate.subject.rfc4514_string()
-    try:
-        extensions = list(certificate.extensions)
-    except Exception as e:  # noqa: BLE001 - a duplicated or undecodable extension: none of them can be processed
-        return [f"{subject} ({role}) has extensions that cannot be read ({e}), so its critical ones cannot be processed "
-                f"(RFC 5280 4.2)"]
     return [f"{subject} ({role}) carries the critical extension {extension.oid.dotted_string}, which this tool does not "
-            f"process (it processes {', '.join(PROCESSED_EXTENSIONS.values())}); RFC 5280 4.2, 6.1.4 (o) and 6.1.5 (f) "
-            f"require a certificate-using system to reject it"
-            for extension in extensions if extension.critical and extension.oid not in PROCESSED_EXTENSIONS]
+            f"process (it processes {', '.join(PROCESSED_EXTENSIONS.values())}); {CRITICAL_EXTENSION_RULES[role]}"
+            for extension in certificate.extensions
+            if extension.critical and extension.oid not in PROCESSED_EXTENSIONS]
 
 
 def verify_chain(token, iaca, at, report):
     """The signer's chain to the IACA the mdoc trusts (ISO2 12.3.6.2): each certificate issued by the next, the top by
     the configured IACA, every certificate that issues another one in the path a CA (RFC 5280 6.1.4), every certificate
-    valid at the evaluation time."""
+    valid at the evaluation time, readable extensions and no critical one this tool does not process."""
     if iaca is None:
         report.failed("statusList.chain", "noAnchorSupplied",
                       "no --iaca was given, so there is no trust point to judge the signer against (D16)")
@@ -476,20 +601,29 @@ def verify_chain(token, iaca, at, report):
         report.skipped("statusList.chain", "no readable x5chain")
         return
     certificates = [x509.load_der_x509_certificate(der) for der in token.x5chain]
+    path = certificates + [iaca]
+    roles = ["the signer"] + ["an intermediate"] * (len(certificates) - 1) + ["the IACA"]
+    unreadable = [unreadable_extensions(certificate) for certificate in path]
     untrusted = []
     for index, certificate in enumerate(certificates):
-        issuer = certificates[index + 1] if index + 1 < len(certificates) else iaca
+        issuer = path[index + 1]
         try:
             certificate.verify_directly_issued_by(issuer)
         except Exception as e:  # noqa: BLE001 - a name or a signature that does not match
             untrusted.append(f"{certificate.subject.rfc4514_string()} is not issued by "
                              f"{issuer.subject.rfc4514_string()}: {e}")
         # the issuer signs a certificate in the path, so it must be one: `below` counts the intermediate certificates
-        # between it and the leaf, which is what pathLenConstraint limits (RFC 5280 4.2.1.9)
-        untrusted.extend(issuer_problems(issuer, below=index))
-    roles = ["the signer"] + ["an intermediate"] * (len(certificates) - 1) + ["the IACA"]
-    for certificate, role in zip(certificates + [iaca], roles):
-        untrusted.extend(critical_extension_problems(certificate, role))
+        # between it and the leaf, which is what pathLenConstraint limits (RFC 5280 4.2.1.9). An issuer whose
+        # extensions cannot be read is reported once, below, as a certificate that cannot be validated.
+        if unreadable[index + 1] is None:
+            untrusted.extend(issuer_problems(issuer, below=index))
+    for certificate, role, reason in zip(path, roles, unreadable):
+        if reason is not None:
+            untrusted.append(f"{certificate.subject.rfc4514_string()} ({role}) has extensions that cannot be read "
+                             f"({reason}), so neither its basicConstraints and keyUsage nor its critical extensions "
+                             f"can be processed and the path cannot be validated (RFC 5280 4.2, 6.1)")
+        else:
+            untrusted.extend(critical_extension_problems(certificate, role))
         if not (certificate.not_valid_before_utc <= at <= certificate.not_valid_after_utc):
             # cryptography normalises the deprecated naive accessors to the new UTC ones; the checks read the new ones
             untrusted.append(f"{certificate.subject.rfc4514_string()} is not valid at {at.isoformat()} "
@@ -528,14 +662,18 @@ def verify_claims(token, uri, at, report):
     elif uri is not None and sub != uri:
         report.failed("statusList.claims", "subMismatch",
                       f"sub (2) {sub!r} is not the uri the credential names {uri!r} (TSL 8.3 step 4a)")
-    if not isinstance(iat, int) or isinstance(iat, bool):
-        report.failed("statusList.claims", "iatMissing", f"iat (6) {iat!r} is missing or not an integer")
+    # iat and exp are NumericDates (RFC 8392 3.1.6, 3.1.4), so a finite float is one as much as an integer is, as for
+    # nbf below (M-11f review round 7; the Java harness reads them as integers only, G50)
+    if not numeric_date(iat):
+        report.failed("statusList.claims", "iatMissing",
+                      f"iat (6) {iat!r} is missing or not a NumericDate (RFC 8392 2: an integer or a floating-point "
+                      f"number, without tag 1; a bool or a non-finite one is refused too)")
     else:
         if iat > at.timestamp() + IAT_FUTURE_ALLOWANCE:
             report.failed("statusList.claims", "iatFuture",
                           f"iat (6) {iat} is more than {IAT_FUTURE_ALLOWANCE} s ahead of {int(at.timestamp())} "
                           f"(Multipaz validateCwt's clock allowance)")
-        if isinstance(exp, int) and not isinstance(exp, bool) and iat > exp:
+        if numeric_date(exp) and iat > exp:
             report.failed("statusList.claims", "iatAfterExp", f"iat (6) {iat} is after exp (4) {exp}")
     if 5 in claims:
         # nbf (RFC 8392 3.1.5, through RFC 7519 4.1.5: "the current date/time MUST be after or equal to the not-before
@@ -546,15 +684,16 @@ def verify_claims(token, uri, at, report):
         if not numeric_date(nbf):
             report.failed("statusList.claims", "iatFuture",
                           f"nbf (5) {nbf!r} is not a NumericDate (RFC 8392 2 and 3.1.5: an integer or a floating-point "
-                          f"number, without tag 1; this tool also refuses a negative or non-finite one), so the time "
-                          f"the list is valid from cannot be read")
+                          f"number, without tag 1; a bool or a non-finite one is refused too), so the time the list "
+                          f"is valid from cannot be read")
         elif nbf > at.timestamp() + IAT_FUTURE_ALLOWANCE:
             report.failed("statusList.claims", "iatFuture",
                           f"nbf (5) {nbf} is more than {IAT_FUTURE_ALLOWANCE} s ahead of {int(at.timestamp())}: the "
                           f"list is not yet valid (RFC 8392 3.1.5 through RFC 7519 4.1.5; the allowance is iat's)")
-    if not isinstance(exp, int) or isinstance(exp, bool):
+    if not numeric_date(exp):
         report.failed("statusList.claims", "expMissing",
-                      f"exp (4) {exp!r} is missing; ISO2 12.3.6.3 makes an mDoc's list carry it")
+                      f"exp (4) {exp!r} is missing or not a NumericDate (RFC 8392 2); ISO2 12.3.6.3 makes an mDoc's "
+                      f"list carry it")
     elif exp <= at.timestamp():
         report.failed("statusList.claims", "expired",
                       f"exp (4) {exp} is not after the evaluation time {int(at.timestamp())} "
@@ -563,7 +702,7 @@ def verify_claims(token, uri, at, report):
         report.failed("statusList.claims", "ttlInvalid", f"ttl (65534) {ttl!r} is not a positive integer")
     if token.x5chain:
         not_after = token.leaf().not_valid_after_utc
-        if isinstance(exp, int) and not isinstance(exp, bool) and exp > not_after.timestamp():
+        if numeric_date(exp) and exp > not_after.timestamp():
             report.failed("statusList.claims", "expAfterSigner",
                           f"exp (4) {exp} is after the signer's notAfter {int(not_after.timestamp())}: no verifier's "
                           f"path reaches it (ISO2 12.3.6.3)")
@@ -639,6 +778,14 @@ def verify_signer_purpose(token, issuer_auth_chain, report, mdoc_given=False):
     credential_leaf = issuer_auth_chain[0]
     if leaf.public_key().public_numbers() == credential_leaf.public_key().public_numbers():
         report.done("statusList.signerPurpose", "the list is signed by the mDL's own Document Signer")
+        return
+    reason = unreadable_extensions(leaf)
+    if reason is not None:
+        # statusList.chain reports the certificate as untrusted; here neither purpose can be established
+        message = (f"the signer's extensions cannot be read ({reason}), so neither its keyUsage nor its extended key "
+                   f"usage can be established")
+        report.failed("statusList.signerPurpose", "kuMissing", message)
+        report.failed("statusList.signerPurpose", "ekuMissing", message)
         return
     try:
         usage = leaf.extensions.get_extension_for_class(x509.KeyUsage).value

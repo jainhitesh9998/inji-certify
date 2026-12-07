@@ -1492,12 +1492,100 @@ Evidence:
 no-allowance boundaries, each bstr, each certificate role and the "critical" qualifier itself. All 25 were killed.
 - The three recorded M-11e samples still exit 0.
 
-Not changed here, and open on the same points:
-- The Java harness: `IndependentStatusListVerifier` reads no `nbf`, and neither does Multipaz's `validateCwt`. Its
-`crit` and critical-extension handling was not examined.
+Not changed here, and open on the same points (G50 in `20-mdl-issuer.md` since review round 7):
+- The Java harness: `IndependentStatusListVerifier` checks none of `nbf`, `crit` or critical certificate extensions, and
+neither does Multipaz's `validateCwt`, which its `fromCwt` call runs (round 7 review). In default mode
+`IndependentMdocVerifier`'s JDK PKIX step (`CertPathValidator`, `IndependentMdocVerifier.java:1043-1049`) refuses an
+unrecognised critical extension on the chain the mDL and its list share, so a list signed by the mDL's own Document
+Signer is covered there; a dedicated status-list signer's chain is not.
 - `smoke_mdl.py`'s `decode_status_list_cwt`: it uses `cbor2.loads` on the header and the payload and checks neither `nbf`
 nor `crit`.
 - `verify_mdoc.py`'s `check_chain`: it has no critical-extension rule.
+
+**Review round 6 (GPT-6.1 Sol re-review of round 5, 2026-12-07: no blocker or major, one minor; fixed in `822200dc`).**
+A negative `nbf` is a valid NumericDate (RFC 8392 2 takes the CBOR numeric-date form, which RFC 7049 2.4.1 allows to be
+negative), so `numeric_date` no longer refuses it; round 5's "a negative value ... refused" no longer holds.
+
+**Review round 7 (Opus re-review of `822200dc`, 2026-12-07: no blocker or major, three minors and three nits; all fixed
+in `wp/m-11f-smoke-docs`).** Each finding was reproduced on `822200dc` with the reviewer's probes and checked against
+RFC 9052 3 and 3.1 and RFC 8392 7.2. No problem code was added and no Java changed: the findings report under the
+existing codes, a mapping the module docstring now states (below).
+
+- **(1, minor) RFC 8392 7.2 step 4 was cited, not enforced.** A COSE header parameter the tool does not understand
+passed when no `crit` named it: protected `{1001: true}` and unprotected `{1001: true}` each exited 0 with 11 PASS
+lines. Step 4 accepts a CWT only when its header "includes only parameters and values whose syntax and semantics are both
+understood and supported or that are specified as being ignored when not understood". `header_problems`
+(`verify_status_list.py:361`) now holds every label in either bucket to an explicit allow-list,
+`PROCESSED_HEADER_LABELS` (`:122`), whose comment says where each one is processed: alg (1, both signature oracles),
+crit (2, `crit_problems`), content type (3, `content_type_problem`), kid (4, a bstr), typ (16, `statusList.typ`) and
+x5chain (33, `statusList.x5chain`, `statusList.chain`, the oracles). It refuses everything else, giving the reason
+for each refused label: IV (5) and Partial IV (6) belong to encryption; counter signature (7) is understood but its
+countersignature is not verified, and its RFC 9338 successors (11, 12) are refused with it; x5bag, x5t and x5u (32, 34,
+35) are not read, because the signer is the x5chain leaf; every other integer or text label is refused too. A map key
+that is not a label (`16.0`, which finds typ's 16 in a Python dict, or `true`, which equals alg's 1) is refused as well.
+A label `crit` names and `crit_problems` has already refused is not reported twice. The three recorded Certify samples
+carry protected `{1, 16, 33}` and an empty unprotected header, and they still pass. Test:
+`test_a_header_parameter_this_tool_does_not_understand_is_refused` covers 11 labels across both buckets and both
+non-label keys.
+- **(2, minor) `crit` naming an RFC 9052 parameter was refused.** `crit: [4]` with a kid present failed, although RFC
+9052 3.1 says the parameters it defines "should be understood by all implementations". kid (4) and content type (3) are
+now processed, and each has a real processing step. kid must be a bstr (RFC 9052 3's `Generic_Headers`). It is only a hint: the key that
+verifies the token is always the x5chain leaf's, never one looked up by kid. Content type must be a CoAP
+Content-Format (0-65535, RFC 7252 12.3) or a media type of the form type-name/subtype-name (RFC 6838 4.2), without
+leading or trailing whitespace (RFC 9052 3.1). The CWT content type (61, `application/cwt`, in any case) is refused: it
+marks a nested CWT (RFC 8392 7.2), which this tool does not unwrap and which a Status List Token is not. Tests:
+`test_crit_may_name_kid_and_content_type_which_this_tool_processes` (nine accepted headers, including Content-Formats 0
+and 65535 and a media type with a parameter) and `test_kid_must_be_a_bstr_and_content_type_a_coap_format_or_a_media_type`
+(14 refused values).
+- **(3, minor) A crash on an issuer certificate whose extensions do not parse.** `issuer_problems` read the IACA's
+extensions before `critical_extension_problems` caught the parse error, so an IACA carrying
+`UnrecognizedExtension(NAME_CONSTRAINTS, b"\x05\x00")` raised `ValueError` out of the tool. `verify_chain` (`:593`) now
+reads every certificate's extensions once (`unreadable_extensions`, `:569`) before anything else uses them. A certificate
+whose extensions cannot be read is `statusList.chain:untrusted`, once, at every position: signer, intermediate, IACA.
+`issuer_problems` and the critical-extension rule are not run on it. The same read guards `verify_signer_purpose`
+(`:783`), which raised for a dedicated signer: its `kuMissing` and `ekuMissing` cannot be established there. Tests:
+`test_an_iaca_whose_extensions_do_not_parse_is_untrusted_not_a_crash` (also on the command line: exit 1 and the FAIL
+line), `test_an_intermediate_whose_extensions_do_not_parse_is_untrusted` and
+`test_a_signer_whose_extensions_do_not_parse_fails_the_chain_and_its_purpose` (the mDL's own Document Signer and a
+dedicated signer).
+- **(4, minor) The code mapping is documented.** The module docstring (`:60`) says `statusList.envelope:notTagged18` is
+the envelope catch-all (anything that leaves no COSE_Sign1 of a Status List Token this tool can process, now including an
+unknown header parameter or value). It also says `statusList.claims:iatFuture` covers `nbf`, both a future one and one
+that is not a NumericDate. It records the follow-up: nbfFuture/nbfInvalid and critUnsupported codes to be added with the
+next Java `ProblemCodeRegistry` change, in both tables at once (G50).
+- **(5) G50** in `20-mdl-issuer.md` records the open points the review found outside this tool: the Java harness and
+Multipaz check none of `nbf`, `crit` or critical extensions (PKIX in `IndependentMdocVerifier` covers the shared chain
+only); `smoke_mdl.py`'s `decode_status_list_cwt` has no `nbf`, `crit` or whole-item checks; `verify_mdoc.py`'s
+`check_chain` has no critical-extension rule; and `verify_status_list.py`'s `mdoc_issuer_auth` reads the mDL with plain
+`cbor2.loads`. The round 5 sentence that the Java side's handling "was not examined" is replaced above with these
+findings.
+- **(6, nits)** The IACA's critical-extension refusal cites "this tool's trust-anchor policy (RFC 5937)" and no longer
+cites RFC 5280 6.1.4 (o)/6.1.5 (f): those two are path steps for an intermediate and the target, and they are now cited
+per position (`CRITICAL_EXTENSION_RULES`, `:560`). The `PROCESSED_EXTENSIONS` comment (`:133`) says where
+extendedKeyUsage is processed: only in `verify_signer_purpose`, on a dedicated signer's leaf (status-signing purpose,
+TSL 10). It is recognised and deliberately not constrained on the mDL's own Document Signer (ISO2 12.3.6.3, D-M11-1
+(a)), and not constrained on an intermediate or the IACA (RFC 5280 6.1 has no EKU step). `iat` and `exp` are now
+NumericDates like `nbf`, so a finite float is accepted and held to the same rules (`:668`, `:694`). The Java harness
+reads them as integers only, which G50 records. Tests: `test_each_critical_extension_refusal_cites_the_rule_for_its_position`
+and `test_iat_and_exp_may_be_finite_floats` (11 cases: whole and fractional floats, `iatFuture`, `iatAfterExp`,
+`expired`, `expAfterSigner`, NaN, infinity, `true`, tag 1). The `nbf` message no longer says a negative value is
+refused (round 6).
+
+`test_the_command_line_exits_1_on_each_round_7_reproduction` runs the review's three reproductions through `main`.
+
+Evidence:
+- The Python suite has 139 tests (130 + 9), all green.
+- Run against `822200dc`'s `verify_status_list.py`, all 9 new tests fail (6 assertion failures, 3 `ValueError`
+crashes), and the 46 older tests pass.
+- 31 mutants were run, one per new check and sub-condition: the allow-list and each bucket, the label-type rule (bool,
+float), kid and content type in the processed set, the kid type, each content-type rule (type, bool, both bounds,
+whitespace, syntax, 61, `application/cwt`, its case), the crit de-duplication, each unreadable-extension guard
+(issuer, report, reader, signer purpose and its two codes), iat and exp as floats in each comparison, and each citation.
+All 31 were killed.
+- The three recorded M-11e samples (`certify-service/target/mdoc-samples/MdocStatusListSampleTest-{oid4vci,d13,revoked}`)
+exit 0 through the `rebuild-ci.yml` loop with `--at 1794739000`, inside their window. They were recorded on 2026-11-15,
+so at today's clock they fail `statusList.claims:expired`, as they did on `822200dc`; CI records fresh samples on each
+run.
 
 ### M-11g (optional) Status-list signer profile and CLI (certify-pki, certify-cli)
 

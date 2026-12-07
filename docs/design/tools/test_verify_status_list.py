@@ -10,6 +10,7 @@ describe — so a token that passes is one this tool's own reading accepts, and 
 """
 import cbor2
 import contextlib
+import hashlib
 import io
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtensionOID, NameOID
 
 import verify_status_list as v
 
@@ -81,6 +82,12 @@ def certificate(subject_key, subject, issuer=None, issuer_key=None, ca=False, ek
 def unknown_extension(critical=True):
     """An extension no profile defines and no path validator knows (an arbitrary OID, its value an ASN.1 NULL)."""
     return x509.UnrecognizedExtension(x509.ObjectIdentifier("1.2.3.4.5.6.7"), b"\x05\x00"), critical
+
+
+def undecodable_extension():
+    """A nameConstraints extension whose value is an ASN.1 NULL, not the SEQUENCE RFC 5280 4.2.1.10 defines:
+    `cryptography` builds it, and raises ValueError when the certificate's extensions are read (M-11f review round 7)."""
+    return x509.UnrecognizedExtension(ExtensionOID.NAME_CONSTRAINTS, b"\x05\x00"), False
 
 
 def der(cert):
@@ -252,6 +259,85 @@ class Case(unittest.TestCase):
         # a crit that names only parameters this tool processes is accepted: the refusal is the label, not crit itself
         for crit in ([16], [33], [1, 2, 16, 33]):
             self.assertProblems(self.report(self.f.token(protected={**base, 2: crit})), {}, crit)
+
+    def test_a_header_parameter_this_tool_does_not_understand_is_refused(self):
+        # M-11f review round 7 (minor): RFC 8392 7.2 step 4 was cited but not enforced, so a protected {1001: true},
+        # signed and with no crit, passed every check, and so did the same parameter unprotected. A label outside
+        # PROCESSED_HEADER_LABELS, in either bucket, is now refused; each token is otherwise the fixture's
+        base = {1: -7, 16: v.TYP, 33: der(self.f.dsc)}
+        cases = {
+            "an unknown integer label, protected": ({**base, 1001: True}, {}, "1001"),
+            "an unknown integer label, unprotected": (base, {1001: True}, "1001"),
+            "an unknown text label, protected": ({**base, "x-extension": 1}, {}, "'x-extension'"),
+            "an unknown text label, unprotected": (base, {"x-extension": 1}, "'x-extension'"),
+            "a private-use label": ({**base, -70000: b"\x00"}, {}, "-70000"),
+            "IV (5)": (base, {5: bytes(12)}, "5"),
+            "Partial IV (6)": (base, {6: b"\x01"}, "6"),
+            "counter signature (7)": (base, {7: [b"", {}, bytes(64)]}, "7"),
+            "x5bag (32)": ({**base, 32: der(self.f.iaca)}, {}, "32"),
+            "x5t (34), even when it is the leaf's": ({**base, 34: [-16, hashlib.sha256(der(self.f.dsc)).digest()]}, {},
+                                                     "34"),
+            "x5u (35)": ({**base, 35: "https://credentials.example/dsc.pem"}, {}, "35"),
+        }
+        for case, (protected, unprotected, label) in cases.items():
+            report = self.report(self.f.token(protected=protected, unprotected=unprotected))
+            self.assertProblems(report, {"statusList.envelope": ["notTagged18"]}, case)
+            message = report.problems["statusList.envelope"][0][1]
+            self.assertIn(f"header carries the parameter {label}, which this tool does not understand", message, case)
+            self.assertIn("RFC 8392 7.2 step 4", message, case)
+            self.assertIn("unprotected" if unprotected else "the protected header", message, case)
+        # a key that is not a label: 16.0 finds typ's 16 in a Python dict and True alg's 1, so either would otherwise read
+        # as a parameter the wire does not carry
+        for case, (protected, unprotected) in {"a float key equal to typ's label": ({1: -7, 33: der(self.f.dsc),
+                                                                                    16.0: v.TYP}, {}),
+                                               "a bool key equal to alg's label": (base, {True: -7})}.items():
+            report = self.report(self.f.token(protected=protected, unprotected=unprotected))
+            self.assertProblems(report, {"statusList.envelope": ["notTagged18"]}, case)
+            self.assertIn("which is not a label", report.problems["statusList.envelope"][0][1], case)
+
+    def test_crit_may_name_kid_and_content_type_which_this_tool_processes(self):
+        # M-11f review round 7 (minor): crit [4] with a kid present was refused, although RFC 9052 3.1 defines kid and
+        # content type for every implementation to understand. Both are now processed (kid a bstr, only a hint: the key
+        # is the x5chain leaf's; content type a CoAP Content-Format or a media type), so crit may name them
+        base = {1: -7, 16: v.TYP, 33: der(self.f.dsc)}
+        cases = {
+            "crit [4], kid protected": ({**base, 2: [4], 4: b"k1"}, {}),
+            "crit [3], content type protected": ({**base, 2: [3], 3: "application/cbor"}, {}),
+            "crit [3, 4], CoAP Content-Format 60": ({**base, 2: [3, 4], 3: 60, 4: b"k1"}, {}),
+            "crit over every understood label": ({**base, 2: [1, 2, 3, 4, 16, 33], 3: 60, 4: b"k1"}, {}),
+            "kid unprotected, no crit": (base, {4: b"a kid that names no key here"}),
+            "content type unprotected": (base, {3: "application/cbor"}),
+            "a media type with a parameter": ({**base, 3: 'application/cose; cose-type="cose-sign1"'}, {}),
+            "the smallest Content-Format": ({**base, 3: 0}, {}),
+            "the largest Content-Format": ({**base, 3: 65535}, {}),
+        }
+        for case, (protected, unprotected) in cases.items():
+            self.assertProblems(self.report(self.f.token(protected=protected, unprotected=unprotected)), {}, case)
+
+    def test_kid_must_be_a_bstr_and_content_type_a_coap_format_or_a_media_type(self):
+        # the processing step behind accepting kid (4) and content type (3): a value the tool does not understand is
+        # refused, in either bucket, with or without crit (RFC 9052 3 and 3.1, RFC 8392 7.2 step 4)
+        base = {1: -7, 16: v.TYP, 33: der(self.f.dsc)}
+        cases = {
+            "a text kid, critical": ({**base, 2: [4], 4: "k1"}, {}, "kid (4) in the protected header"),
+            "an integer kid, unprotected": (base, {4: 7}, "kid (4) in the unprotected header"),
+            "a bstr content type": ({**base, 3: b"application/cbor"}, {}, "not a uint or a tstr"),
+            "a bool content type": (base, {3: True}, "not a uint or a tstr"),
+            "a float content type": ({**base, 3: 60.0}, {}, "not a uint or a tstr"),
+            "a negative content type": ({**base, 3: -1}, {}, "not a CoAP Content-Format"),
+            "a content type above 65535": ({**base, 3: 65536}, {}, "not a CoAP Content-Format"),
+            "leading whitespace": ({**base, 3: " application/cbor"}, {}, "whitespace is not permitted"),
+            "trailing whitespace": (base, {3: "application/cbor "}, "whitespace is not permitted"),
+            "no subtype": ({**base, 3: "cbor"}, {}, "type-name/subtype-name"),
+            "an empty subtype": ({**base, 3: "application/"}, {}, "type-name/subtype-name"),
+            "the CWT Content-Format": ({**base, 2: [3], 3: 61}, {}, "nested CWT"),
+            "the CWT media type": ({**base, 3: "application/cwt"}, {}, "nested CWT"),
+            "the CWT media type, other case, a parameter": (base, {3: "Application/CWT; x=1"}, "nested CWT"),
+        }
+        for case, (protected, unprotected, reason) in cases.items():
+            report = self.report(self.f.token(protected=protected, unprotected=unprotected))
+            self.assertProblems(report, {"statusList.envelope": ["notTagged18"]}, case)
+            self.assertIn(reason, report.problems["statusList.envelope"][0][1], case)
 
     # ---- statusList.typ, statusList.x5chain ---------------------------------------------------------------------
 
@@ -440,6 +526,86 @@ class Case(unittest.TestCase):
         self.assertProblems(report, {"statusList.chain": ["untrusted"]})
         self.assertIn("(the IACA) carries the critical extension 1.2.3.4.5.6.7", report.problems["statusList.chain"][0][1])
 
+    def test_each_critical_extension_refusal_cites_the_rule_for_its_position(self):
+        # M-11f review round 7 (nit): RFC 5280 6.1.4 (o) and 6.1.5 (f) are path-validation steps for an intermediate and
+        # the target; the IACA is refused by this tool's own trust-anchor policy (RFC 5937), which says so
+        root_key, intermediate_key, leaf_key = key(), key(), key()
+        root = certificate(root_key, name("An IACA"), ca=True, extensions=[unknown_extension()])
+        intermediate = certificate(intermediate_key, name("An Intermediate CA"), issuer=root.subject,
+                                   issuer_key=root_key, ca=True, extensions=[unknown_extension()])
+        leaf = certificate(leaf_key, name("A Signer Under It"), issuer=intermediate.subject,
+                           issuer_key=intermediate_key, eku=[EKU_MDL_DS], extensions=[unknown_extension()])
+        root_path = self.directory / "citing-iaca.pem"
+        root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+        self.mdoc_path.write_bytes(self.f.mdoc(chain=[leaf, intermediate]))
+        body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(leaf), der(intermediate)]}, key_for_signature=leaf_key)
+        report = v.verify(body, v.MEDIA_TYPE, URI, IDX, root_path, self.mdoc_path, 0, NOW)
+        self.assertProblems(report, {"statusList.chain": ["untrusted"] * 3})
+        messages = {message.split(" carries")[0].split("(")[-1].rstrip(")"): message
+                    for _, message in report.problems["statusList.chain"]}
+        self.assertEqual({"the signer", "an intermediate", "the IACA"}, set(messages), messages)
+        self.assertIn("RFC 5280 4.2 and 6.1.5 (f)", messages["the signer"])
+        self.assertIn("RFC 5280 4.2 and 6.1.4 (o)", messages["an intermediate"])
+        self.assertIn("this tool's trust-anchor policy (RFC 5937)", messages["the IACA"])
+        self.assertNotIn("6.1.4 (o)", messages["the IACA"])
+        self.assertNotIn("6.1.5 (f)", messages["the IACA"])
+
+    def test_an_iaca_whose_extensions_do_not_parse_is_untrusted_not_a_crash(self):
+        # M-11f review round 7 (minor): issuer_problems read the IACA's extensions before anything caught a parse error,
+        # so an IACA with an undecodable extension raised ValueError out of the tool, on the command line a traceback
+        iaca = certificate(self.f.iaca_key, self.f.iaca.subject, ca=True, path_length=0,
+                           extensions=[undecodable_extension()])
+        self.iaca_path.write_bytes(iaca.public_bytes(serialization.Encoding.PEM))
+        report = self.report(self.f.token())
+        self.assertProblems(report, {"statusList.chain": ["untrusted"]})
+        self.assertIn("(the IACA) has extensions that cannot be read", report.problems["statusList.chain"][0][1])
+        listed = self.directory / "unreadable-iaca.cwt"
+        listed.write_bytes(self.f.token())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = v.main(["--list", str(listed), "--content-type", v.MEDIA_TYPE, "--mdoc", str(self.mdoc_path),
+                             "--iaca", str(self.iaca_path), "--at", NOW.isoformat()])
+        self.assertEqual(1, status, output.getvalue())
+        self.assertIn("FAIL statusList.chain:untrusted: CN=Lorem Ipsum Demo IACA,C=IN (the IACA) has extensions that "
+                      "cannot be read", output.getvalue())
+
+    def test_an_intermediate_whose_extensions_do_not_parse_is_untrusted(self):
+        # the same defect one position down: the intermediate issues the signer, so issuer_problems read it first
+        root_key, intermediate_key, leaf_key = key(), key(), key()
+        root = certificate(root_key, name("An IACA"), ca=True)
+        root_path = self.directory / "unreadable-intermediate-iaca.pem"
+        root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+        intermediate = certificate(intermediate_key, name("An Intermediate CA"), issuer=root.subject,
+                                   issuer_key=root_key, ca=True, extensions=[undecodable_extension()])
+        leaf = certificate(leaf_key, name("A Signer Under It"), issuer=intermediate.subject,
+                           issuer_key=intermediate_key, eku=[EKU_MDL_DS])
+        self.mdoc_path.write_bytes(self.f.mdoc(chain=[leaf, intermediate]))
+        body = self.f.token(protected={1: -7, 16: v.TYP, 33: [der(leaf), der(intermediate)]}, key_for_signature=leaf_key)
+        report = v.verify(body, v.MEDIA_TYPE, URI, IDX, root_path, self.mdoc_path, 0, NOW)
+        self.assertProblems(report, {"statusList.chain": ["untrusted"]})
+        self.assertIn("CN=An Intermediate CA,C=IN (an intermediate) has extensions that cannot be read",
+                      report.problems["statusList.chain"][0][1])
+
+    def test_a_signer_whose_extensions_do_not_parse_fails_the_chain_and_its_purpose(self):
+        # the leaf: the mDL's own Document Signer is refused by the chain alone; a dedicated signer's purpose is read
+        # from the same extensions, which raised out of verify_signer_purpose
+        own = certificate(self.f.dsc_key, self.f.dsc.subject, issuer=self.f.iaca.subject, issuer_key=self.f.iaca_key,
+                          eku=[EKU_MDL_DS], extensions=[undecodable_extension()])
+        self.mdoc_path.write_bytes(self.f.mdoc(chain=[own]))
+        report = self.report(self.f.token(protected={1: -7, 16: v.TYP, 33: der(own)}))
+        self.assertProblems(report, {"statusList.chain": ["untrusted"]})
+        self.assertIn("(the signer) has extensions that cannot be read", report.problems["statusList.chain"][0][1])
+        signer_key = key()
+        dedicated = certificate(signer_key, name("A Status List Signer"), issuer=self.f.iaca.subject,
+                                issuer_key=self.f.iaca_key, eku=[EKU_STATUS_SIGNING],
+                                extensions=[undecodable_extension()])
+        self.mdoc_path.write_bytes(self.f.mdoc())
+        report = self.report(self.f.token(protected={1: -7, 16: v.TYP, 33: der(dedicated)},
+                                          key_for_signature=signer_key))
+        self.assertProblems(report, {"statusList.chain": ["untrusted"], "statusList.issuanceChain": ["differs"],
+                                     "statusList.signerPurpose": ["kuMissing", "ekuMissing"]})
+        self.assertIn("extensions cannot be read", report.problems["statusList.signerPurpose"][0][1])
+
     # ---- statusList.issuanceChain, statusList.mso, statusList.signerPurpose -------------------------------------
 
     def test_a_list_signed_by_another_key_than_the_mdls_is_refused(self):
@@ -563,6 +729,28 @@ class Case(unittest.TestCase):
         for nbf in (0, -1, -0.5, -86400 * 365):
             self.assertProblems(self.report(self.f.token(claims=self.f.claims({5: nbf}))), {}, repr(nbf))
 
+    def test_iat_and_exp_may_be_finite_floats(self):
+        # M-11f review round 7 (nit): iat and exp as floats failed iatMissing and expMissing, although RFC 8392 2 makes
+        # a NumericDate an integer or a floating-point number, as nbf already was. A float is held to the same rules
+        at = NOW.timestamp()
+        not_after = self.f.dsc.not_valid_after_utc.timestamp()
+        cases = (
+            ({6: float(int(at)), 4: float(int(at) + 7200)}, {}),
+            ({6: at - 0.5, 4: at + 0.5}, {}),  # the fraction is kept: exp half a second after the evaluation time
+            ({6: at + 5.5}, {"statusList.claims": ["iatFuture"]}),
+            ({6: at + 4.5, 4: at + 4.0}, {"statusList.claims": ["iatAfterExp"]}),
+            ({6: at - 3600, 4: float(at)}, {"statusList.claims": ["expired"]}),
+            ({6: at - 3600, 4: at - 0.5}, {"statusList.claims": ["expired"]}),
+            ({4: not_after + 0.5}, {"statusList.claims": ["expAfterSigner"]}),
+            ({6: float("nan")}, {"statusList.claims": ["iatMissing"]}),
+            ({6: True}, {"statusList.claims": ["iatMissing"]}),
+            ({4: float("inf")}, {"statusList.claims": ["expMissing"]}),
+            ({4: cbor2.CBORTag(1, int(at) + 7200)}, {"statusList.claims": ["expMissing"]}),
+        )
+        for override, expected in cases:
+            report = self.report(self.f.token(claims=self.f.claims(override)))
+            self.assertProblems(report, expected, repr(override))
+
     def test_the_list_is_held_to_bits_1_zlib_and_the_idx(self):
         cases = {
             "missing": {65533: None},
@@ -665,6 +853,30 @@ class Case(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 status = v.main(["--list", str(listed), "--content-type", v.MEDIA_TYPE, "--mdoc", str(self.mdoc_path),
                                  "--iaca", str(self.iaca_path), "--at", NOW.isoformat()])
+            self.assertEqual(1, status, (case, output.getvalue()))
+            self.assertIn(line, output.getvalue(), case)
+
+    def test_the_command_line_exits_1_on_each_round_7_reproduction(self):
+        # the M-11f round 7 review's reproductions: the first two exited 0 with 11 PASS lines, the third was a traceback
+        base = {1: -7, 16: v.TYP, 33: der(self.f.dsc)}
+        unreadable_iaca = certificate(self.f.iaca_key, self.f.iaca.subject, ca=True, path_length=0,
+                                      extensions=[undecodable_extension()])
+        cases = {
+            "unknown-protected-parameter": (self.f.token(protected={**base, 1001: True}), self.f.iaca,
+                                            "FAIL statusList.envelope:notTagged18"),
+            "unknown-unprotected-parameter": (self.f.token(unprotected={1001: True}), self.f.iaca,
+                                              "FAIL statusList.envelope:notTagged18"),
+            "undecodable-iaca-extension": (self.f.token(), unreadable_iaca, "FAIL statusList.chain:untrusted"),
+        }
+        for case, (body, iaca, line) in cases.items():
+            listed = self.directory / f"{case}.cwt"
+            listed.write_bytes(body)
+            anchor = self.directory / f"{case}.iaca.pem"
+            anchor.write_bytes(iaca.public_bytes(serialization.Encoding.PEM))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = v.main(["--list", str(listed), "--content-type", v.MEDIA_TYPE, "--mdoc", str(self.mdoc_path),
+                                 "--iaca", str(anchor), "--at", NOW.isoformat()])
             self.assertEqual(1, status, (case, output.getvalue()))
             self.assertIn(line, output.getvalue(), case)
 
